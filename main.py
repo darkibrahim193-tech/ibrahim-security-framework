@@ -107,23 +107,29 @@ def show_banner():
 
 
 def show_menu():
-    """Print the categorized, bordered menu table."""
+    """Print the categorized, bordered menu table.
+
+    Two columns only (No. + Module) so the table fits narrow phone
+    screens - the category is shown as a section header row instead
+    of its own column, which used to push the numbers off-screen.
+    """
     table = Table(
         title="[bold red]— ISF MAIN MENU —[/bold red]",
         show_header=True,
         header_style="bold white on red",
         border_style="red",
+        expand=False,
+        padding=(0, 1),
     )
     table.add_column("No.", style="bold yellow", width=5, justify="center")
-    table.add_column("Module", style="bold white", width=30)
-    table.add_column("Category", style="white", width=20)
+    table.add_column("Module", style="bold white", no_wrap=True)
     current_category = None
     for number, name, category, _ in MENU:
         color = CATEGORY_COLORS.get(category, "white")
         if category != current_category:
-            table.add_row("", f"[bold {color}]── {category} ──[/bold {color}]", "")
+            table.add_row("", f"[bold {color}]── {category} ──[/bold {color}]")
             current_category = category
-        table.add_row(number, name, f"[{color}]{category}[/{color}]")
+        table.add_row(number, name)
     console.print(table)
 
 
