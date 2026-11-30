@@ -82,6 +82,15 @@ ibrahim-security-framework/
 │   ├── security_tools.py   # Hashes, password gen, Base64, MAC
 │   └── system_tools.py     # System info, VPN / proxy check
 ├── requirements.txt
+├── requirements-dev.txt  # pytest (for tests only)
+├── tests/                # Automated tests (pytest, fully mocked)
+│   ├── conftest.py
+│   ├── test_main.py
+│   ├── test_network_tools.py
+│   ├── test_osint_tools.py
+│   ├── test_web_tools.py
+│   ├── test_security_tools.py
+│   └── test_system_tools.py
 ├── LICENSE
 └── README.md
 ```
@@ -90,6 +99,15 @@ ibrahim-security-framework/
 
 - Python 3.8+
 - `rich`, `pyfiglet`, `requests` (see `requirements.txt`)
+
+## Running the tests
+
+```bash
+pip install -r requirements-dev.txt
+python3 -m pytest tests/ -v
+```
+
+All tests are mocked — no live network access is needed.
 
 ## License and disclaimer
 
