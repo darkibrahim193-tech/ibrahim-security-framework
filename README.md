@@ -41,7 +41,7 @@ Website   : https://darkibrahim193-tech.github.io/
 - **New tools** — Hash Identifier, JWT Decoder, WHOIS, Technology Detector, CORS Checker, Open Redirect Checker
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
-- **Tested** — pytest suite with mocked network calls, plus GitHub Actions CI
+- **Tested** — 99 automated tests (pytest) + GitHub Actions CI
 
 ## Tools
 
@@ -182,7 +182,7 @@ ISF-v5.0.0-Premium/
 │       ├── security.py     # Hashes, password, Base64, MAC, hash-id, JWT
 │       ├── system.py       # System info, VPN check
 │       └── new_tools.py    # WHOIS, tech detector, CORS, open redirect
-├── tests/                  # pytest, fully mocked (no live network)
+├── tests/                  # pytest test suite (99 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -207,7 +207,7 @@ pip install pytest
 python3 -m pytest tests/ -v
 ```
 
-All tests are mocked — no live network access is needed.
+99 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 
