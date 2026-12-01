@@ -1,0 +1,285 @@
+"""ISF OSINT plugins: IP tracker, my IP, phone info, username search.
+
+``parse_phone_basic`` is the pure fallback used when the optional
+``phonenumbers`` library is not installed; the full path uses
+``phonenumbers`` when it is available.
+"""
+
+from __future__ import annotations
+
+import re
+import socket
+from typing import Optional
+
+import requests
+
+try:
+    import phonenumbers
+    from phonenumbers import carrier as pn_carrier
+    from phonenumbers import geocoder as pn_geocoder
+    from phonenumbers import timezone as pn_timezone
+except ImportError:  # phonenumbers is optional at runtime
+    phonenumbers = None
+    pn_carrier = None
+    pn_geocoder = None
+    pn_timezone = None
+
+from isf.core.report import ToolResult
+from isf.core.utils import get_public_ip, get_session, is_valid_host
+from isf.plugins import Plugin, ToolContext
+
+COUNTRY_CODES = {
+    "880": "Bangladesh",
+    "91": "India",
+    "92": "Pakistan",
+    "1": "USA / Canada",
+    "44": "United Kingdom",
+    "61": "Australia",
+    "81": "Japan",
+    "82": "South Korea",
+    "33": "France",
+    "49": "Germany",
+    "7": "Russia / Kazakhstan",
+    "971": "UAE",
+    "966": "Saudi Arabia",
+    "20": "Egypt",
+    "234": "Nigeria",
+    "27": "South Africa",
+}
+
+BD_OPERATORS = {
+    "13": "Grameenphone", "14": "Grameenphone", "15": "Teletalk",
+    "16": "Robi", "17": "Grameenphone", "18": "Robi", "19": "Banglalink",
+}
+
+
+def parse_phone_basic(number: str) -> dict[str, str]:
+    """Validate a phone number and guess country/operator (pure function).
+
+    Used when ``phonenumbers`` is not installed. Returns a dict with
+    ``valid`` ("yes"/"no"), ``digits``, ``country`` and ``operator``.
+    """
+    clean = re.sub(r"[\s\-()]", "", (number or "").strip())
+    result: dict[str, str] = {"valid": "no", "digits": clean, "country": "", "operator": ""}
+    if not re.match(r"^\+?[1-9]\d{7,14}$", clean):
+        return result
+    digits = clean.lstrip("+")
+    result["valid"] = "yes"
+    result["digits"] = digits
+    for code in sorted(COUNTRY_CODES, key=len, reverse=True):
+        if digits.startswith(code):
+            result["country"] = "{} (+{})".format(COUNTRY_CODES[code], code)
+            break
+    if digits.startswith("880") and len(digits) == 13:
+        prefix = digits[3:5]
+        if prefix in BD_OPERATORS:
+            result["operator"] = "{} (Bangladesh)".format(BD_OPERATORS[prefix])
+    return result
+
+
+def _ip_api_lookup(ctx: ToolContext, ip: str) -> Optional[dict]:
+    """Query ip-api.com for one IP; returns the JSON dict or None."""
+    session = get_session(timeout=ctx.timeout)
+    try:
+        response = session.get("http://ip-api.com/json/{}".format(ip), timeout=ctx.timeout)
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        ctx.console.print("[red][!] Lookup service unreachable (no internet?).[/red]")
+        return None
+    if data.get("status") != "success":
+        ctx.console.print("[red][!] Lookup failed: {}[/red]".format(data.get("message", "unknown error")))
+        return None
+    return data
+
+
+def run_ip_tracker(ctx: ToolContext) -> Optional[ToolResult]:
+    """[05] Fetch geolocation info for an IP address (ip-api.com)."""
+    ip = ctx.target or ctx.ask("\n[?] Enter IP address to track: ", key="target")
+    ip = (ip or "").strip()
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+        ctx.console.print("[red][!] Invalid IPv4 format.[/red]")
+        return None
+    ctx.console.print("[cyan][*] Looking up {} ...[/cyan]".format(ip))
+    data = _ip_api_lookup(ctx, ip)
+    if data is None:
+        return None
+    fields = [
+        ("IP", data.get("query")), ("Country", data.get("country")),
+        ("Country Code", data.get("countryCode")), ("Region", data.get("regionName")),
+        ("City", data.get("city")), ("ZIP", data.get("zip")),
+        ("Timezone", data.get("timezone")), ("ISP", data.get("isp")),
+        ("Organization", data.get("org")), ("AS", data.get("as")),
+        ("Latitude", data.get("lat")), ("Longitude", data.get("lon")),
+    ]
+    rows = [{"label": label, "value": str(value)}
+            for label, value in fields if value not in (None, "")]
+    if data.get("lat") is not None:
+        rows.append({"label": "Map",
+                     "value": "https://www.google.com/maps?q={},{}".format(data.get("lat"), data.get("lon"))})
+    return ToolResult("ip-tracker", "IP Tracker", ip, rows,
+                      "Geolocation for {}: {}, {}.".format(ip, data.get("city"), data.get("country")))
+
+
+def run_my_ip(ctx: ToolContext) -> Optional[ToolResult]:
+    """[06] Show local and public IP information."""
+    rows: list[dict[str, str]] = []
+    try:
+        hostname = socket.gethostname()
+        rows.append({"label": "Hostname", "value": hostname})
+        try:
+            rows.append({"label": "Local IP", "value": socket.gethostbyname(hostname)})
+        except socket.gaierror:
+            rows.append({"label": "Local IP", "value": "could not resolve"})
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(("8.8.8.8", 80))
+            rows.append({"label": "LAN IP", "value": sock.getsockname()[0]})
+            sock.close()
+        except OSError:
+            pass
+    except OSError as exc:
+        ctx.console.print("[red][!] Error: {}[/red]".format(exc))
+        return None
+    ctx.console.print("[cyan][*] Fetching public IP ...[/cyan]")
+    public_ip = get_public_ip()
+    if not public_ip:
+        ctx.console.print("[red][!] Could not determine public IP (no internet?).[/red]")
+        return ToolResult("my-ip", "My IP Info", "", rows, "Public IP could not be determined.")
+    rows.append({"label": "Public IP", "value": public_ip})
+    data = _ip_api_lookup(ctx, public_ip)
+    if data:
+        rows.append({"label": "Country", "value": str(data.get("country", ""))})
+        rows.append({"label": "City", "value": str(data.get("city", ""))})
+        rows.append({"label": "ISP", "value": str(data.get("isp", ""))})
+    return ToolResult("my-ip", "My IP Info", public_ip, rows,
+                      "Your public IP is {}.".format(public_ip))
+
+
+def run_phone_info(ctx: ToolContext) -> Optional[ToolResult]:
+    """[07] Phone number info: country, carrier, line type, timezone."""
+    number = ctx.target or ctx.ask(
+        "\n[?] Enter phone number (e.g. +8801XXXXXXXXX): ", key="target"
+    )
+    number = (number or "").strip()
+    if not number:
+        ctx.console.print("[red][!] No number entered.[/red]")
+        return None
+    if phonenumbers is not None:
+        try:
+            parsed = phonenumbers.parse(number, None)
+        except Exception:
+            ctx.console.print("[red][!] Invalid format. Use international format, e.g. +8801XXXXXXXXX[/red]")
+            return None
+        region = pn_geocoder.description_for_number(parsed, "en") or ""
+        country = pn_geocoder.country_name_for_number(parsed, "en") or region
+        carrier_name = pn_carrier.name_for_number(parsed, "en") or "unknown"
+        number_type = phonenumbers.number_type(parsed)
+        type_names = {
+            phonenumbers.PhoneNumberType.MOBILE: "Mobile",
+            phonenumbers.PhoneNumberType.FIXED_LINE: "Fixed line",
+            phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE: "Fixed or mobile",
+            phonenumbers.PhoneNumberType.VOIP: "VoIP",
+            phonenumbers.PhoneNumberType.PREMIUM_RATE: "Premium rate",
+            phonenumbers.PhoneNumberType.TOLL_FREE: "Toll free",
+        }
+        zones = pn_timezone.time_zones_for_number(parsed)
+        rows = [
+            {"label": "Number", "value": phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)},
+            {"label": "Valid", "value": "Yes" if phonenumbers.is_valid_number(parsed) else "No"},
+            {"label": "Possible", "value": "Yes" if phonenumbers.is_possible_number(parsed) else "No"},
+            {"label": "Country", "value": country},
+            {"label": "Region", "value": region},
+            {"label": "Carrier", "value": carrier_name},
+            {"label": "Line type", "value": type_names.get(number_type, "Unknown")},
+            {"label": "Timezone", "value": ", ".join(zones) if zones else "unknown"},
+            {"label": "Country code", "value": "+{}".format(parsed.country_code)},
+        ]
+        return ToolResult("phone-info", "Phone Info", number, rows,
+                          "Phone number parsed with phonenumbers.")
+    ctx.console.print(
+        "[yellow][!] 'phonenumbers' is not installed - using basic check.[/yellow]\n"
+        "[dim]Install it with: pip install phonenumbers[/dim]"
+    )
+    basic = parse_phone_basic(number)
+    if basic["valid"] != "yes":
+        ctx.console.print("[red][!] Invalid format. Use international format, e.g. +8801XXXXXXXXX[/red]")
+        return None
+    rows = [
+        {"label": "Number", "value": "+" + basic["digits"]},
+        {"label": "Valid", "value": "Yes"},
+        {"label": "Digits", "value": str(len(basic["digits"]))},
+        {"label": "Country", "value": basic["country"] or "Unknown country code"},
+    ]
+    if basic["operator"]:
+        rows.append({"label": "Operator", "value": basic["operator"]})
+    return ToolResult("phone-info", "Phone Info", number, rows,
+                      "Basic phone check (install 'phonenumbers' for carrier/line-type).")
+
+
+def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:
+    """[08] Check if a username exists on GitHub."""
+    username = ctx.target or ctx.ask("\n[?] Enter username to search: ", key="target")
+    username = (username or "").strip()
+    if not username:
+        ctx.console.print("[red][!] No username entered.[/red]")
+        return None
+    if not re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$", username):
+        ctx.console.print("[red][!] Invalid GitHub username format.[/red]")
+        return None
+    ctx.console.print("[cyan][*] Checking GitHub for '{}' ...[/cyan]".format(username))
+    session = get_session(timeout=ctx.timeout)
+    try:
+        response = session.get(
+            "https://api.github.com/users/{}".format(username), timeout=ctx.timeout
+        )
+    except requests.exceptions.ConnectionError:
+        ctx.console.print("[red][!] No internet connection.[/red]")
+        return None
+    except requests.exceptions.Timeout:
+        ctx.console.print("[red][!] Request timed out.[/red]")
+        return None
+    except requests.RequestException as exc:
+        ctx.console.print("[red][!] Request failed: {}[/red]".format(exc))
+        return None
+    if response.status_code == 404:
+        return ToolResult("username-search", "Username Search (GitHub)", username,
+                          [{"label": "Username", "value": username},
+                           {"label": "Exists", "value": "No"}],
+                          "Username '{}' does NOT exist on GitHub.".format(username))
+    if response.status_code == 403:
+        ctx.console.print("[yellow][!] GitHub API rate limit reached. Try again later.[/yellow]")
+        return None
+    try:
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        ctx.console.print("[red][!] Error: {}[/red]".format(exc))
+        return None
+    fields = [
+        ("Name", data.get("name")), ("Bio", data.get("bio")),
+        ("Profile", data.get("html_url")), ("Public Repos", data.get("public_repos")),
+        ("Followers", data.get("followers")), ("Following", data.get("following")),
+        ("Location", data.get("location")), ("Company", data.get("company")),
+        ("Blog", data.get("blog")), ("Created", data.get("created_at")),
+    ]
+    rows = [{"label": "Username", "value": username}, {"label": "Exists", "value": "Yes"}]
+    rows += [{"label": label, "value": str(value)}
+             for label, value in fields if value not in (None, "")]
+    return ToolResult("username-search", "Username Search (GitHub)", username, rows,
+                      "Username '{}' EXISTS on GitHub.".format(username))
+
+
+PLUGINS = [
+    Plugin("ip-tracker", "IP Tracker", "OSINT",
+           "Geolocation, ISP and map link for an IP address.",
+           run_ip_tracker, ["-t/--target"]),
+    Plugin("my-ip", "My IP Info", "OSINT",
+           "Show local, LAN and public IP with ISP info.",
+           run_my_ip, []),
+    Plugin("phone-info", "Phone Info", "OSINT",
+           "Country, carrier, line type and timezone for a phone number.",
+           run_phone_info, ["-t/--target"]),
+    Plugin("username-search", "Username Search (GitHub)", "OSINT",
+           "Check if a username exists on GitHub and show its profile.",
+           run_username_search, ["-t/--target"]),
+]

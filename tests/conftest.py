@@ -1,9 +1,6 @@
-"""Shared pytest configuration for the ISF test-suite.
+"""Pytest configuration: make the project root importable."""
 
-Makes the repository root importable so tests can do
-``from plugins import ...`` and ``import main``.
-"""
+import os
 import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

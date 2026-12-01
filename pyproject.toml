@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isf"
+version = "5.0.0"
+description = "IBRAHIM SECURITY FRAMEWORK (ISF) - Terminal Cybersecurity Toolkit by DARK IBRAHIM"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "DARK IBRAHIM" },
+]
+requires-python = ">=3.9"
+dependencies = [
+    "rich>=13.0",
+    "pyfiglet>=0.9",
+    "requests>=2.28",
+    "dnspython>=2.0",
+    "phonenumbers>=8.13",
+    "PyYAML>=6.0",
+]
+
+[project.urls]
+Homepage = "https://darkibrahim193-tech.github.io/"
+Repository = "https://github.com/darkibrahim193-tech/ibrahim-security-framework"
+Telegram = "https://t.me/Hunter_1B4H14"
+
+[project.scripts]
+isf = "isf.main:main"
+
+[tool.setuptools.packages.find]
+include = ["isf*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

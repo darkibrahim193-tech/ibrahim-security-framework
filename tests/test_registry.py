@@ -1,0 +1,86 @@
+"""Tests for the plugin registry and auto-discovery.
+
+No network calls. The registry is the source of truth for the menu
+and the CLI, so these tests guard the 25-tool contract.
+"""
+
+from isf.plugins import MENU_ORDER, Plugin, get_plugin, get_plugins
+
+EXPECTED_SLUGS = {
+    "ip-ping", "port-scan", "dns-lookup", "header-analyzer",
+    "ip-tracker", "my-ip", "phone-info", "username-search", "whois",
+    "url-scan", "admin-finder", "subdomain-finder", "ssl-info",
+    "tech-detect", "cors-check", "open-redirect",
+    "md5", "sha256", "password-gen", "base64", "mac-lookup",
+    "hash-id", "jwt-decode",
+    "sysinfo", "vpn-check",
+}
+
+EXPECTED_CATEGORIES = {
+    "Network Scanner", "OSINT", "Web Utilities",
+    "Security Utilities", "System Info",
+}
+
+
+def test_exactly_25_tools_registered():
+    plugins = get_plugins()
+    assert len(plugins) == 25
+
+
+def test_all_expected_slugs_present():
+    slugs = {p.slug for p in get_plugins()}
+    assert slugs == EXPECTED_SLUGS
+
+
+def test_slugs_are_unique():
+    plugins = get_plugins()
+    assert len({p.slug for p in plugins}) == len(plugins)
+
+
+def test_every_plugin_has_run_function_and_metadata():
+    for plugin in get_plugins():
+        assert callable(plugin.run), plugin.slug
+        assert plugin.name, plugin.slug
+        assert plugin.description, plugin.slug
+        assert plugin.category in EXPECTED_CATEGORIES, plugin.slug
+        assert isinstance(plugin.cli_flags, list), plugin.slug
+
+
+def test_menu_order_covers_every_slug_once():
+    assert len(MENU_ORDER) == 25
+    assert set(MENU_ORDER) == EXPECTED_SLUGS
+
+
+def test_menu_order_matches_registry_order():
+    slugs = [p.slug for p in get_plugins()]
+    assert slugs == list(MENU_ORDER)
+
+
+def test_get_plugin_by_slug():
+    plugin = get_plugin("port-scan")
+    assert plugin is not None
+    assert isinstance(plugin, Plugin)
+    assert plugin.name == "Port Scanner"
+    assert "--ports" in plugin.cli_flags
+    assert "--top100" in plugin.cli_flags
+
+
+def test_get_plugin_unknown_slug_returns_none():
+    assert get_plugin("does-not-exist") is None
+
+
+def test_categories_appear_in_v4_order():
+    seen: list[str] = []
+    for plugin in get_plugins():
+        if plugin.category not in seen:
+            seen.append(plugin.category)
+    assert seen == [
+        "Network Scanner", "OSINT", "Web Utilities",
+        "Security Utilities", "System Info",
+    ]
+
+
+def test_new_tools_are_registered():
+    for slug in ("hash-id", "jwt-decode", "whois", "tech-detect",
+                 "cors-check", "open-redirect"):
+        assert get_plugin(slug) is not None, slug
