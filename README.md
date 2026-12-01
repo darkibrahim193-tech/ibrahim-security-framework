@@ -192,7 +192,13 @@ ISF-v5.0.0-Premium/
 
 ## Screenshots
 
-Screenshots of the menu, a port scan and an HTML report go in `docs/` (add your own screenshots there — none are bundled with this release).
+### Main menu
+
+![ISF v5.0.0 main menu](docs/screenshot-menu.png)
+
+### Security Header Analyzer — scan result
+
+![Security Header Analyzer scan result](docs/screenshot-scan.png)
 
 ## Running the tests
 
