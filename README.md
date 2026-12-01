@@ -10,6 +10,7 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Version](https://img.shields.io/badge/version-5.0.0-red)
 ![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
+[![CI](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml)
 ![Role](https://img.shields.io/badge/role-Cyber%20Security%20Expert-orange)
 [![GitHub](https://img.shields.io/badge/GitHub-darkibrahim193--tech-black?logo=github)](https://github.com/darkibrahim193-tech)
 [![Telegram](https://img.shields.io/badge/Telegram-@Hunter_1B4H14-blue?logo=telegram)](https://t.me/Hunter_1B4H14)
@@ -72,7 +73,8 @@ Website   : https://darkibrahim193-tech.github.io/
 | 23 | JWT Decoder | Security Utilities | Decode JWT header/payload (signature NOT verified) |
 | 24 | System Info | System Info | OS, CPU, Python version, host details |
 | 25 | Check VPN / Proxy | System Info | VPN/proxy heuristic via public IP and ISP data |
-| 26 | Exit Toolkit | System | Quit ISF |
+
+**System command:** `26` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
 
 ## Installation
 
