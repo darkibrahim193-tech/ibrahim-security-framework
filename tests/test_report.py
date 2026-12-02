@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from isf import __version__
 from isf.core.report import ToolResult, report_filename, save_report
 
 
@@ -31,7 +32,7 @@ def test_save_json_report(tmp_path):
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["tool"] == "port-scan"
     assert data["target"] == "example.com"
-    assert data["version"] == "5.0.0"
+    assert data["version"] == __version__
     assert len(data["results"]) == 2
     assert data["results"][0]["port"] == 80
 

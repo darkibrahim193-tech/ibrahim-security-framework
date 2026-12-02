@@ -13,6 +13,7 @@ flags it understands.
 from __future__ import annotations
 
 import importlib
+import logging
 import pkgutil
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -20,6 +21,10 @@ from typing import Any, Callable, Optional
 from rich.console import Console
 
 from isf.core.report import ToolResult
+
+# Plain named logger (no handler attached here): isf.main attaches the
+# file handler via setup_logger(); until then warnings go to stderr.
+logger = logging.getLogger("isf")
 
 # Display order of categories in the menu.
 CATEGORY_ORDER = (
@@ -133,7 +138,9 @@ def discover() -> dict[str, Plugin]:
     """Import every plugin module and collect its ``PLUGINS`` list.
 
     Safe to call more than once; modules are imported once by Python
-    and re-registration is skipped.
+    and re-registration is skipped. A module that fails to import is
+    logged (module name + error) and skipped — the rest of the
+    framework keeps working, but the failure is never silent.
     """
     import isf.plugins as package
 
@@ -141,12 +148,20 @@ def discover() -> dict[str, Plugin]:
         module_name = "isf.plugins.{}".format(module_info.name)
         try:
             module = importlib.import_module(module_name)
-        except Exception:
-            # A broken optional plugin must never break the whole menu.
+        except Exception as exc:
+            logger.warning(
+                "Plugin module %s failed to load and was skipped: %s: %s",
+                module_name, type(exc).__name__, exc,
+            )
             continue
         for plugin in getattr(module, "PLUGINS", []):
-            if plugin.slug not in REGISTRY:
-                REGISTRY[plugin.slug] = plugin
+            if plugin.slug in REGISTRY:
+                logger.warning(
+                    "Duplicate plugin slug %r in %s - keeping the first one.",
+                    plugin.slug, module_name,
+                )
+                continue
+            REGISTRY[plugin.slug] = plugin
     return REGISTRY
 
 

@@ -2,13 +2,13 @@
 
 <img src="logo.jpg" alt="DARK IBRAHIM Logo" width="400">
 
-# IBRAHIM SECURITY FRAMEWORK (ISF) v5.0.0 PREMIUM EDITION
+# IBRAHIM SECURITY FRAMEWORK (ISF) v5.0.2 PREMIUM EDITION
 
 **Terminal Cybersecurity Toolkit — 25 Tools, CLI + Menu, Reports**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.0.0-red)
+![Version](https://img.shields.io/badge/version-5.0.2-red)
 ![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
 [![CI](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml)
 ![Role](https://img.shields.io/badge/role-Cyber%20Security%20Expert-orange)
@@ -27,7 +27,7 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What is ISF?
 
-**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 5.0.0 PREMIUM EDITION packs **25 fully working tools** across 5 categories into one clean menu — network scanning, OSINT, web utilities, security utilities and system info — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT report export, themes, menu search and a plugin system that discovers new tools automatically.
+**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 5.0.2 PREMIUM EDITION packs **25 fully working tools** across 5 categories into one clean menu — network scanning, OSINT, web utilities, security utilities and system info — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT report export, themes, menu search and a plugin system that discovers new tools automatically.
 
 > **Authorized testing only.** Use ISF only on systems you own or are authorized to test. DARK IBRAHIM is not responsible for any misuse.
 
@@ -42,7 +42,18 @@ Website   : https://darkibrahim193-tech.github.io/
 - **New tools** — Hash Identifier, JWT Decoder, WHOIS, Technology Detector, CORS Checker, Open Redirect Checker
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
-- **Tested** — 99 automated tests (pytest) + GitHub Actions CI
+- **SSRF protection (v5.0.2)** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, redirects are re-validated, responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
+- **Tested** — 350 automated tests (pytest) + GitHub Actions CI
+
+## What's new in v5.0.2
+
+- **SSRF protection** on all six URL-fetching tools (Header Analyzer, URL Scanner, Admin Finder, Technology Detector, CORS Checker, Open Redirect Checker) — centralized `safe_fetch()` with DNS resolution, redirect re-validation, hop and body-size limits.
+- **DNS Lookup works on Termux / Kali NetHunter rootless** — when the system resolver cannot be configured (no `/etc/resolv.conf`), ISF falls back to public resolvers (8.8.8.8, 1.1.1.1) and tells you it did.
+- **JWT Decoder** no longer crashes on oversized `exp`/`iat`/`nbf` values; malformed tokens fail cleanly. The decoder still only decodes — the signature is **NOT** verified.
+- **Bangladesh operator fix** — the 014 prefix is now correctly identified as Banglalink.
+- **Kali install fixed (PEP 668)** — the recommended install now uses a virtual environment; bare `pip install` is refused on modern Kali/Debian.
+- **Reliability** — real DNS timeouts, atomic config writes, shared IP-lookup code, plugin import failures are logged instead of swallowed, untrusted terminal output is escaped.
+- **Security** — the update checker and every other network call use HTTPS; WHOIS referrals are validated and the raw reply (which can contain registrant PII) is never stored in reports.
 
 ## Tools
 
@@ -78,31 +89,76 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## Installation
 
-### Kali Linux
+ISF is **completely free** — no paid version, no license key, no feature locks.
+
+### Recommended install — virtual environment (all Linux)
+
+Modern Kali and Debian refuse a bare `pip install` (PEP 668 — the system Python is externally managed). The safe way is a virtual environment. No root access is needed.
 
 ```bash
 git clone https://github.com/darkibrahim193-tech/ibrahim-security-framework.git
 cd ibrahim-security-framework
+```
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+source .venv/bin/activate
+```
+
+```bash
 pip install -r requirements.txt
+```
+
+```bash
 python3 main.py
 ```
 
-Or install it as a global command:
+Or install it as a command inside the same environment:
 
 ```bash
 pip install .
+```
+
+```bash
 isf
 ```
 
-### Termux (Android)
+> Do **not** use `pip install --break-system-packages` — it can break your system Python. The virtual environment above is the supported method. If your system Python refuses `python3 -m venv`, install the venv package for your distro first (`sudo apt install python3-venv` on Kali/Debian, `sudo pacman -S python-virtualenv` on Arch).
+
+### Termux / Kali NetHunter rootless (Android, ARM64)
 
 ```bash
 pkg install python git
+```
+
+```bash
 git clone https://github.com/darkibrahim193-tech/ibrahim-security-framework.git
+```
+
+```bash
 cd ibrahim-security-framework
+```
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+source .venv/bin/activate
+```
+
+```bash
 pip install -r requirements.txt
+```
+
+```bash
 python3 main.py
 ```
+
+Termux has no `/etc/resolv.conf`, so the DNS Lookup tool automatically uses public resolvers (8.8.8.8 / 1.1.1.1) there — no root needed.
 
 ### Windows
 
@@ -114,6 +170,28 @@ python main.py
 ```
 
 Python 3.9 or newer is required.
+
+### Platforms
+
+| Platform | Status |
+|---|---|
+| Kali Linux (x86_64) | Supported — use the virtual-environment install above |
+| Debian-based Linux (x86_64) | Supported — same install |
+| Arch Linux (x86_64) | Supported — same install |
+| Termux on Android (ARM64/aarch64) | Supported — see the Termux section |
+| Kali NetHunter rootless (Android) | Supported — DNS Lookup uses the public-resolver fallback |
+| Linux x86_64 (other distros) | Supported — same install |
+| Windows | Supported — see the Windows section |
+
+Only the platforms in this table were actually tested (Linux x86_64 in a virtual environment; Termux behaviour is covered by automated tests for the resolver fallback, not by a live Termux run). If you run ISF on another platform and it works, please let us know.
+
+### Optional dependencies
+
+`PyYAML` and `phonenumbers` are optional. If they are missing, ISF still runs: the config file is read with a small built-in parser, and Phone Info falls back to a basic check (country + operator for Bangladeshi numbers). Install them for the full experience:
+
+```bash
+pip install PyYAML phonenumbers
+```
 
 ## Usage
 
@@ -137,6 +215,7 @@ isf --tool port-scan -t example.com --top100 --banner
 isf --tool dns-lookup -t example.com
 isf --tool header-analyzer -t https://example.com --html
 isf --tool subdomain-finder -t example.com --wordlist mywords.txt
+isf --tool url-scan -t http://127.0.0.1:8000 --allow-private
 isf --tool hash-id --hash 5d41402abc4b2a76b9719d911017c592
 isf --tool jwt-decode --token eyJhbGciOi...
 isf --tool md5 --text hello
@@ -162,13 +241,14 @@ Run history is kept in `~/.isf/history.log` and the session log in `~/.isf/isf.l
 ## Project Structure
 
 ```
-ISF-v5.0.0-Premium/
+ISF-v5.0.2/
 ├── main.py                 # Shim: `python3 main.py` still works
 ├── pyproject.toml          # pip install . -> global `isf` command
 ├── requirements.txt
+├── requirements-dev.txt    # pytest + coverage (development only)
 ├── logo.jpg
 ├── isf/
-│   ├── __init__.py         # VERSION = "5.0.0"
+│   ├── __init__.py         # VERSION = "5.0.2"
 │   ├── __main__.py
 │   ├── main.py             # Menu + CLI entry point
 │   ├── core/
@@ -184,7 +264,7 @@ ISF-v5.0.0-Premium/
 │       ├── security.py     # Hashes, password, Base64, MAC, hash-id, JWT
 │       ├── system.py       # System info, VPN check
 │       └── new_tools.py    # WHOIS, tech detector, CORS, open redirect
-├── tests/                  # pytest test suite (99 tests)
+├── tests/                  # pytest test suite (338 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -196,7 +276,7 @@ ISF-v5.0.0-Premium/
 
 ### Main menu
 
-![ISF v5.0.0 main menu](docs/screenshot-menu.png)
+![ISF v5.0.2 main menu](docs/screenshot-menu.png)
 
 ### Security Header Analyzer — scan result
 
@@ -205,11 +285,28 @@ ISF-v5.0.0-Premium/
 ## Running the tests
 
 ```bash
-pip install pytest
+pip install -r requirements-dev.txt
+```
+
+```bash
 python3 -m pytest tests/ -v
 ```
 
-99 automated tests — the suite runs fully offline, no network access needed.
+350 automated tests — the suite runs fully offline, no network access needed.
+
+## Known limitations
+
+Honest notes, so you know what ISF can and cannot do:
+
+- **These are learning tools, not enterprise scanners.** ISF does not replace Nmap, Burp Suite, nuclei or a professional vulnerability scanner. Its checks are simple on purpose.
+- **Port scan presets** — `--top1000` scans the 1000 lowest well-known ports (1–1000), not a ranked "top 1000" list.
+- **SSRF protection** — `safe_fetch()` resolves the hostname immediately before each request and re-validates after every redirect, but it does not pin the TCP connection to the validated IP. A DNS record that changes between the validation and the connection (DNS rebinding) is a small residual window; the guard makes it hard, not impossible.
+- **`--allow-private` disables the SSRF guard for that run** — only use it for your own local services (e.g. `http://127.0.0.1:8000`).
+- **Phone Info without `phonenumbers`** — falls back to a basic check (country + Bangladeshi operator only); install `phonenumbers` for carrier and line-type details.
+- **DNS Lookup on Termux** uses public resolvers (8.8.8.8 / 1.1.1.1) — your DNS queries go to Google/Cloudflare in that case.
+- **Username Search** only checks GitHub.
+- **VPN check** is a basic heuristic (hosting/proxy flags from a free IP lookup), not proof of VPN use.
+- **Tests are automated with mocked network calls** — they prove the logic works, but they do not replace testing against a real target you own.
 
 ## License and disclaimer
 

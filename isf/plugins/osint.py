@@ -25,7 +25,7 @@ except ImportError:  # phonenumbers is optional at runtime
     pn_timezone = None
 
 from isf.core.report import ToolResult
-from isf.core.utils import get_public_ip, get_session, is_valid_host
+from isf.core.utils import get_public_ip, get_session, ip_api_lookup, is_valid_host, is_valid_ipv4
 from isf.plugins import Plugin, ToolContext
 
 COUNTRY_CODES = {
@@ -48,7 +48,7 @@ COUNTRY_CODES = {
 }
 
 BD_OPERATORS = {
-    "13": "Grameenphone", "14": "Grameenphone", "15": "Teletalk",
+    "13": "Grameenphone", "14": "Banglalink", "15": "Teletalk",
     "16": "Robi", "17": "Grameenphone", "18": "Robi", "19": "Banglalink",
 }
 
@@ -78,17 +78,16 @@ def parse_phone_basic(number: str) -> dict[str, str]:
 
 
 def _ip_api_lookup(ctx: ToolContext, ip: str) -> Optional[dict]:
-    """Query ip-api.com for one IP; returns the JSON dict or None."""
-    session = get_session(timeout=ctx.timeout)
-    try:
-        response = session.get("http://ip-api.com/json/{}".format(ip), timeout=ctx.timeout)
-        data = response.json()
-    except (requests.RequestException, ValueError):
-        ctx.console.print("[red][!] Lookup service unreachable (no internet?).[/red]")
-        return None
-    if data.get("status") != "success":
-        ctx.console.print("[red][!] Lookup failed: {}[/red]".format(data.get("message", "unknown error")))
-        return None
+    """Query ip-api.com for one IP; returns the JSON dict or None.
+
+    Thin wrapper around the shared ``ip_api_lookup`` in core/utils —
+    it only adds the friendly console messages.
+    """
+    data = ip_api_lookup(ip, timeout=ctx.timeout)
+    if data is None:
+        ctx.console.print(
+            "[red][!] Lookup failed or service unreachable (no internet?).[/red]"
+        )
     return data
 
 
@@ -96,8 +95,8 @@ def run_ip_tracker(ctx: ToolContext) -> Optional[ToolResult]:
     """[05] Fetch geolocation info for an IP address (ip-api.com)."""
     ip = ctx.target or ctx.ask("\n[?] Enter IP address to track: ", key="target")
     ip = (ip or "").strip()
-    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
-        ctx.console.print("[red][!] Invalid IPv4 format.[/red]")
+    if not is_valid_ipv4(ip):
+        ctx.console.print("[red][!] Invalid IPv4 address (octets must be 0-255).[/red]")
         return None
     ctx.console.print("[cyan][*] Looking up {} ...[/cyan]".format(ip))
     data = _ip_api_lookup(ctx, ip)
@@ -131,10 +130,9 @@ def run_my_ip(ctx: ToolContext) -> Optional[ToolResult]:
         except socket.gaierror:
             rows.append({"label": "Local IP", "value": "could not resolve"})
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.connect(("8.8.8.8", 80))
-            rows.append({"label": "LAN IP", "value": sock.getsockname()[0]})
-            sock.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("8.8.8.8", 80))
+                rows.append({"label": "LAN IP", "value": sock.getsockname()[0]})
         except OSError:
             pass
     except OSError as exc:
@@ -167,7 +165,7 @@ def run_phone_info(ctx: ToolContext) -> Optional[ToolResult]:
     if phonenumbers is not None:
         try:
             parsed = phonenumbers.parse(number, None)
-        except Exception:
+        except phonenumbers.NumberParseException:
             ctx.console.print("[red][!] Invalid format. Use international format, e.g. +8801XXXXXXXXX[/red]")
             return None
         region = pn_geocoder.description_for_number(parsed, "en") or ""

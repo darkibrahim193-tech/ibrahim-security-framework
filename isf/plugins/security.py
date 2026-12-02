@@ -72,6 +72,15 @@ def _b64url_decode(segment: str) -> bytes:
     return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
+def _format_ts(value) -> str:
+    """Format a JWT numeric timestamp, or 'invalid timestamp' if it is
+    out of range (e.g. a huge ``exp`` that overflows ``time_t``)."""
+    try:
+        return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OverflowError, OSError, ValueError):
+        return "invalid timestamp"
+
+
 def decode_jwt(token: str) -> dict:
     """Decode a JWT into header/payload dicts (signature NOT verified).
 
@@ -97,11 +106,15 @@ def decode_jwt(token: str) -> dict:
     warnings.append("Signature was NOT verified - this tool only decodes the token.")
     exp = payload.get("exp")
     if isinstance(exp, (int, float)):
-        exp_dt = datetime.fromtimestamp(exp, tz=timezone.utc)
-        if exp_dt < datetime.now(timezone.utc):
-            warnings.append("Token EXPIRED on {}.".format(exp_dt.strftime("%Y-%m-%d %H:%M:%S UTC")))
+        try:
+            exp_dt = datetime.fromtimestamp(exp, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            warnings.append("Token 'exp' value is out of range (invalid expiry).")
         else:
-            warnings.append("Token expires on {}.".format(exp_dt.strftime("%Y-%m-%d %H:%M:%S UTC")))
+            if exp_dt < datetime.now(timezone.utc):
+                warnings.append("Token EXPIRED on {}.".format(exp_dt.strftime("%Y-%m-%d %H:%M:%S UTC")))
+            else:
+                warnings.append("Token expires on {}.".format(exp_dt.strftime("%Y-%m-%d %H:%M:%S UTC")))
     return {
         "header": header,
         "payload": payload,
@@ -142,8 +155,12 @@ def run_password_gen(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         length = int(str(raw).strip() or 16)
     except ValueError:
-        ctx.console.print("[red][!] Length must be a number.[/red]")
-        return None
+        try:
+            # Accept whole-number decimals such as "16.0".
+            length = int(float(str(raw).strip()))
+        except (TypeError, ValueError):
+            ctx.console.print("[red][!] Length must be a whole number.[/red]")
+            return None
     if length < 8:
         ctx.console.print("[yellow][!] Too short - using minimum length 8.[/yellow]")
         length = 8
@@ -185,7 +202,10 @@ def run_base64(ctx: ToolContext) -> Optional[ToolResult]:
         return ToolResult("base64", "Base64 Encoder / Decoder", "",
                           [{"label": "Base64", "value": str(data)}, {"label": "Text", "value": decoded}],
                           "Decoded from Base64.")
-    ctx.console.print("[red][!] Invalid choice. Use 1/encode or 2/decode.[/red]")
+    ctx.console.print(
+        "[red][!] Invalid choice. Use 1/encode or 2/decode "
+        "(in CLI mode: --mode encode --text hello).[/red]"
+    )
     return None
 
 
@@ -259,9 +279,7 @@ def run_jwt_decode(ctx: ToolContext) -> Optional[ToolResult]:
     for key, value in decoded["payload"].items():
         display = value
         if key in ("exp", "iat", "nbf") and isinstance(value, (int, float)):
-            display = "{} ({})".format(
-                value, datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-            )
+            display = "{} ({})".format(value, _format_ts(value))
         rows.append({"label": "Payload: " + key, "value": str(display)})
     rows.append({"label": "Signature present", "value": "Yes" if decoded["signature_present"] else "No"})
     for warning in decoded["warnings"]:

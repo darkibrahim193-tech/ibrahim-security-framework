@@ -25,8 +25,9 @@ Plugin("my-tool", "My Tool", "Web Utilities",
 ```
 
 4. Use the shared helpers from `isf/core/utils.py` (`get_session`,
-   `get_public_ip`, `validate_host`, `parse_port_range`) — do not
-   re-implement them.
+   `get_public_ip`, `validate_host`, `parse_port_range`, `safe_fetch`) — do not
+   re-implement them. **Any tool that fetches a user-supplied URL must use
+   `safe_fetch()`** — never `requests.get()` directly on user input.
 5. Wrap every network call in `try/except` and print a friendly message.
    A tool must never crash the menu.
 
@@ -35,8 +36,11 @@ Plugin("my-tool", "My Tool", "Web Utilities",
 - Python 3.9+ compatible, type hints on public functions, docstrings
   everywhere, no placeholders or TODOs.
 - Pure logic (validators, graders, parsers) must go in testable functions
-  and get a pytest test in `tests/` — all tests are mocked, no live
-  network calls.
+  and get a pytest test in `tests/` — all tests use mocked network calls,
+  no live network access.
+- If your tool declares CLI flags in its `Plugin` entry, make sure the
+  argument parser in `isf/main.py` defines them (`validate_plugin_cli_flags`
+  checks this and warns on drift).
 - Only these libraries: `rich`, `pyfiglet`, `requests`, `dnspython`,
   `phonenumbers`, `PyYAML` (plus the standard library).
 - Keep the DARK IBRAHIM branding and the authorized-testing-only
@@ -51,5 +55,5 @@ python3 -m pytest tests/ -v
 
 ## Reporting bugs
 
-Open a GitHub issue at https://github.com/darkibrahim193-tech
+Open a GitHub issue at https://github.com/darkibrahim193-tech/ibrahim-security-framework/issues
 with the ISF version, the tool name, and the exact error message.

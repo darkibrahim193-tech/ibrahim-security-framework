@@ -12,6 +12,7 @@ for the flat ``key: value`` format is used, so ISF still works.
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +33,11 @@ DEFAULTS: dict[str, Any] = {
 }
 
 # Theme name -> Rich colour map used by the banner and menu.
+# Only ``accent`` is read by the UI; keep the map minimal.
 THEMES: dict[str, dict[str, str]] = {
-    "dark": {"accent": "red", "banner": "red", "text": "white", "dim": "grey50"},
-    "hacker": {"accent": "green", "banner": "green", "text": "bright_green", "dim": "grey50"},
-    "minimal": {"accent": "white", "banner": "white", "text": "white", "dim": "grey70"},
+    "dark": {"accent": "red"},
+    "hacker": {"accent": "green"},
+    "minimal": {"accent": "white"},
 }
 
 
@@ -150,11 +152,15 @@ def load_config(path: Path | str | None = None) -> dict[str, Any]:
 
 
 def save_config(config: dict[str, Any], path: Path | str | None = None) -> bool:
-    """Save the config file. Returns True on success, False otherwise.
+    """Save the config file atomically. Returns True on success.
 
-    Never raises, so a read-only home directory cannot crash ISF.
+    Writes to a temporary file in the same directory and renames it
+    into place, so a crash mid-write can never leave a truncated
+    ``config.yaml`` behind. Never raises, so a read-only home
+    directory cannot crash ISF.
     """
     config_path = Path(path) if path is not None else get_config_path()
+    tmp_path: Path | None = None
     try:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         clean = _coerce(config)
@@ -162,9 +168,29 @@ def save_config(config: dict[str, Any], path: Path | str | None = None) -> bool:
             text = yaml.safe_dump(clean, sort_keys=False, allow_unicode=True)
         else:
             text = _dump_simple_yaml(clean)
-        config_path.write_text(text, encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=config_path.name + ".", dir=str(config_path.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, config_path)
         return True
     except (OSError, UnicodeError):
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
 
 
@@ -172,11 +198,3 @@ def get_theme(config: dict[str, Any]) -> dict[str, str]:
     """Return the colour map for the configured theme name."""
     name = str(config.get("theme", "dark"))
     return THEMES.get(name, THEMES["dark"])
-
-
-def get_env_flag(name: str, default: bool = False) -> bool:
-    """Read an optional boolean flag from an environment variable."""
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.strip().lower() in ("1", "true", "yes", "on")

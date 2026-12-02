@@ -14,13 +14,25 @@ import socket
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 
 from isf.core.report import ToolResult
-from isf.core.utils import get_session, normalize_domain, normalize_url, resolve_host
+from isf.core.utils import (
+    SSRFBlockedError,
+    get_session,
+    normalize_domain,
+    normalize_url,
+    resolve_host,
+    safe_fetch,
+)
 from isf.plugins import Plugin, ToolContext
+
+#: Maximum words accepted from a custom subdomain wordlist.
+MAX_WORDLIST_WORDS = 10_000
 
 ADMIN_PATHS = [
     "/admin", "/admin.php", "/admin/", "/administrator", "/administrator/",
@@ -81,7 +93,15 @@ def run_url_scan(ctx: ToolContext) -> Optional[ToolResult]:
     ctx.console.print("[cyan][*] Checking {} ...[/cyan]".format(url))
     session = get_session(timeout=ctx.timeout)
     try:
-        response = session.get(url, timeout=ctx.timeout, allow_redirects=True)
+        response = safe_fetch(
+            session, url, timeout=ctx.timeout,
+            allow_private=bool(ctx.options.get("allow_private", False)),
+        )
+    except SSRFBlockedError as exc:
+        return ToolResult("url-scan", "URL Scanner", url,
+                          [{"label": "URL", "value": url},
+                           {"label": "Result", "value": "BLOCKED - {}".format(exc)}],
+                          "BLOCKED - Fetch refused by SSRF protection: {}.".format(exc))
     except requests.exceptions.ConnectionError:
         return ToolResult("url-scan", "URL Scanner", url,
                           [{"label": "URL", "value": url},
@@ -118,12 +138,19 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
         return None
     base_url = base_url.rstrip("/")
     session = get_session(timeout=ctx.timeout)
+    allow_private = bool(ctx.options.get("allow_private", False))
     random_path = "/isf-random-" + secrets.token_hex(4)
     try:
-        baseline = session.get(base_url + random_path, timeout=ctx.timeout, allow_redirects=False)
+        baseline = safe_fetch(
+            session, base_url + random_path, timeout=ctx.timeout,
+            allow_private=allow_private, follow_redirects=False,
+        )
         baseline_status = baseline.status_code
         baseline_length = len(baseline.content or b"")
         baseline_fp = _fingerprint(baseline.content or b"")
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+        return None
     except requests.RequestException:
         ctx.console.print("[red][!] Could not reach the target site.[/red]")
         return None
@@ -134,10 +161,13 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
 
     def _probe(path: str) -> tuple[str, Optional[int], int, str]:
         try:
-            response = session.get(base_url + path, timeout=5, allow_redirects=False)
+            response = safe_fetch(
+                session, base_url + path, timeout=5,
+                allow_private=allow_private, follow_redirects=False,
+            )
             body = response.content or b""
             return path, response.status_code, len(body), _fingerprint(body)
-        except requests.RequestException:
+        except (SSRFBlockedError, requests.RequestException):
             return path, None, 0, ""
 
     found: list[dict[str, str]] = []
@@ -174,8 +204,11 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     # --- Passive source: crt.sh certificate transparency logs ---
     ctx.console.print("[cyan][*] Querying crt.sh for {} ...[/cyan]".format(domain))
     try:
-        response = session.get(
-            "https://crt.sh/?q=%25.{}&output=json".format(domain), timeout=ctx.timeout
+        response = safe_fetch(
+            session,
+            "https://crt.sh/?q=%25.{}&output=json".format(quote(domain, safe="")),
+            timeout=ctx.timeout,
+            allow_private=bool(ctx.options.get("allow_private", False)),
         )
         if response.status_code == 200:
             for entry in response.json():
@@ -184,6 +217,8 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
                     host = line.strip().lstrip("*.")
                     if host and host.endswith("." + domain):
                         found.setdefault(host, {"subdomain": host, "source": "crt.sh", "ip": ""})
+    except SSRFBlockedError as exc:
+        ctx.console.print("[yellow][!] crt.sh blocked by SSRF protection ({}) - continuing with wordlist only.[/yellow]".format(exc))
     except (requests.RequestException, ValueError):
         ctx.console.print("[yellow][!] crt.sh unavailable - continuing with wordlist only.[/yellow]")
 
@@ -208,6 +243,13 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
             with open(wordlist_path, encoding="utf-8", errors="ignore") as handle:
                 custom = [line.strip() for line in handle if line.strip() and not line.startswith("#")]
             if custom:
+                if len(custom) > MAX_WORDLIST_WORDS:
+                    ctx.console.print(
+                        "[yellow][!] Wordlist capped at {} words (file has {}).[/yellow]".format(
+                            MAX_WORDLIST_WORDS, len(custom)
+                        )
+                    )
+                    custom = custom[:MAX_WORDLIST_WORDS]
                 words = custom
                 ctx.console.print("[cyan][*] Using custom wordlist: {} ({} words)[/cyan]".format(wordlist_path, len(words)))
         except OSError as exc:
@@ -262,10 +304,13 @@ def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
     subject = dict(item[0] for item in cert.get("subject", []))
     issuer = dict(item[0] for item in cert.get("issuer", []))
     try:
-        expiry = datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z")
-        expiry = expiry.replace(tzinfo=timezone.utc)
+        # parsedate_to_datetime understands English month names
+        # regardless of the system locale (strptime %b does not).
+        expiry = parsedate_to_datetime(cert["notAfter"])
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
         days_left = (expiry - datetime.now(timezone.utc)).days
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TypeError):
         days_left = -1
     if days_left < 0:
         validity = "Certificate EXPIRED {} day(s) ago!".format(-days_left)

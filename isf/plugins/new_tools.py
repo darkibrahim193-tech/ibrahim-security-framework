@@ -1,4 +1,4 @@
-"""ISF new tools (v5.0.0): WHOIS, Technology Detector, CORS Checker and
+"""ISF new tools: WHOIS, Technology Detector, CORS Checker and
 Open Redirect Checker.
 
 Pure helpers — ``parse_whois``, ``detect_tech``, ``check_cors`` and
@@ -9,6 +9,7 @@ These tools only test targets the user owns or is authorized to test.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import socket
 from typing import Optional
@@ -17,7 +18,15 @@ from urllib.parse import parse_qsl, urlparse, urlencode
 import requests
 
 from isf.core.report import ToolResult
-from isf.core.utils import get_session, normalize_domain, normalize_url
+from isf.core.utils import (
+    SSRFBlockedError,
+    get_session,
+    is_public_ip,
+    normalize_domain,
+    normalize_url,
+    resolve_hostname,
+    safe_fetch,
+)
 from isf.plugins import Plugin, ToolContext
 
 EVIL_ORIGIN = "https://evil.example.com"
@@ -29,6 +38,60 @@ REDIRECT_PAYLOADS = (
     "https://evil.example.com%2f",
     "//evil.example.com%2f",
 )
+
+#: Fallback WHOIS servers by TLD (used when the IANA reply carries no
+#: usable referral). whois.verisign-grs.com only answers .com/.net.
+WHOIS_TLD_SERVERS = {
+    "com": "whois.verisign-grs.com",
+    "net": "whois.verisign-grs.com",
+    "org": "whois.pir.org",
+    "info": "whois.afilias.net",
+    "biz": "whois.biz",
+    "io": "whois.nic.io",
+    "co": "whois.nic.co",
+    "ai": "whois.nic.ai",
+    "app": "whois.nic.google",
+    "dev": "whois.nic.google",
+    "me": "whois.nic.me",
+    "tv": "whois.nic.tv",
+    "cc": "whois.nic.cc",
+    "xyz": "whois.nic.xyz",
+    "online": "whois.nic.online",
+    "site": "whois.nic.site",
+    "top": "whois.nic.top",
+    "club": "whois.nic.club",
+    "us": "whois.nic.us",
+    "uk": "whois.nic.uk",
+    "de": "whois.denic.de",
+    "fr": "whois.nic.fr",
+    "in": "whois.registry.in",
+    "bd": "whois.nic.bd",
+}
+
+_WHOIS_SERVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$")
+
+
+def _valid_whois_server(server: str) -> bool:
+    """Return True when a WHOIS referral server is safe to connect to.
+
+    The referral comes from an unauthenticated plaintext IANA reply,
+    so it must look like a real public hostname: valid characters
+    only, no loopback/private address, and it must resolve to a
+    public IP.
+    """
+    if not server or len(server) > 253 or not _WHOIS_SERVER_RE.match(server):
+        return False
+    if server.lower() in ("localhost",):
+        return False
+    try:
+        ipaddress.ip_address(server)
+        return False  # referrals must be hostnames, not literal IPs
+    except ValueError:
+        pass
+    ips = resolve_hostname(server, timeout=5.0)
+    if not ips:
+        return False
+    return all(is_public_ip(ip) for ip in ips)
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +150,17 @@ def run_whois(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] WHOIS query failed: {}[/red]".format(exc))
         return None
     referral = re.search(r"^whois:\s*(\S+)", iana_reply, re.IGNORECASE | re.MULTILINE)
-    server = referral.group(1) if referral else "whois.verisign-grs.com"
+    candidate = referral.group(1).strip().lower() if referral else ""
+    if candidate and _valid_whois_server(candidate):
+        server = candidate
+    else:
+        tld = domain.rsplit(".", 1)[-1].lower() if "." in domain else ""
+        server = WHOIS_TLD_SERVERS.get(tld, "whois.verisign-grs.com")
+        if candidate:
+            ctx.console.print(
+                "[yellow][!] IANA referral {!r} failed validation - "
+                "using {} instead.[/yellow]".format(candidate, server)
+            )
     try:
         reply = _whois_query(server, domain, timeout=ctx.timeout)
     except (socket.timeout, OSError) as exc:
@@ -104,10 +177,11 @@ def run_whois(ctx: ToolContext) -> Optional[ToolResult]:
         if parsed.get(key):
             rows.append({"label": label, "value": parsed[key]})
     if not parsed:
-        rows.append({"label": "Result", "value": "No standard fields parsed - see raw reply."})
+        rows.append({"label": "Result", "value": "No standard fields parsed."})
+    # NOTE: the raw WHOIS reply is deliberately NOT stored in reports —
+    # it can contain registrant names, emails and addresses (PII).
     return ToolResult("whois", "WHOIS Lookup", domain, rows,
-                      "WHOIS for {} via {}.".format(domain, server),
-                      {"raw": reply[:4000]})
+                      "WHOIS for {} via {}.".format(domain, server))
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +237,18 @@ def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
     ctx.console.print("[cyan][*] Fetching {} ...[/cyan]".format(url))
     session = get_session(timeout=ctx.timeout)
     try:
-        response = session.get(url, timeout=ctx.timeout, allow_redirects=True)
+        response = safe_fetch(
+            session, url, timeout=ctx.timeout,
+            allow_private=bool(ctx.options.get("allow_private", False)),
+        )
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+        return ToolResult(
+            "tech-detect", "Technology Detector", url,
+            [{"label": "URL", "value": url},
+             {"label": "Result", "value": "BLOCKED - {}".format(exc)}],
+            "Fetch blocked by SSRF protection: {}.".format(exc),
+        )
     except requests.exceptions.ConnectionError:
         ctx.console.print("[red][!] Connection failed. Site may be down.[/red]")
         return None
@@ -200,13 +285,17 @@ def check_cors(allow_origin: Optional[str], allow_credentials: Optional[str], or
     acac = (allow_credentials or "").strip().lower()
     if not acao:
         return "SAFE", "No Access-Control-Allow-Origin header - browser blocks cross-origin reads."
-    if acao == "*" and acac == "true":
+    acao_lower = acao.lower()
+    origin_lower = origin.lower()
+    if acao_lower == "null":
+        return "RISKY", "Allow-Origin is 'null' - sandboxed/redirected pages can read responses."
+    if acao_lower == "*" and acac == "true":
         return "VULNERABLE", "Wildcard origin (*) WITH credentials allowed - any site can read responses with the victim's cookies."
-    if acao == origin and acac == "true":
+    if acao_lower == origin_lower and acac == "true":
         return "VULNERABLE", "Origin is reflected AND credentials are allowed - any site can read responses with the victim's cookies."
-    if acao == origin:
+    if acao_lower == origin_lower:
         return "RISKY", "Origin is reflected (no credentials). Data may leak to any site that tricks a user into visiting it."
-    if acao == "*":
+    if acao_lower == "*":
         return "RISKY", "Wildcard origin (*) without credentials - public data readable cross-origin, but cookies are not sent."
     return "SAFE", "Origin '{}' is not allowed (server returned '{}').".format(origin, acao)
 
@@ -223,8 +312,17 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
     )
     session = get_session(timeout=ctx.timeout)
     try:
-        response = session.get(
-            url, headers={"Origin": EVIL_ORIGIN}, timeout=ctx.timeout, allow_redirects=True
+        response = safe_fetch(
+            session, url, headers={"Origin": EVIL_ORIGIN}, timeout=ctx.timeout,
+            allow_private=bool(ctx.options.get("allow_private", False)),
+        )
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+        return ToolResult(
+            "cors-check", "CORS Misconfiguration Checker", url,
+            [{"label": "URL", "value": url},
+             {"label": "Result", "value": "BLOCKED - {}".format(exc)}],
+            "Fetch blocked by SSRF protection: {}.".format(exc),
         )
     except requests.exceptions.ConnectionError:
         ctx.console.print("[red][!] Connection failed. Site may be down.[/red]")
@@ -255,15 +353,31 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
 # ---------------------------------------------------------------------------
 
 def is_external_redirect(location: Optional[str], target_host: str) -> bool:
-    """Return True when a Location header points to another host (pure)."""
+    """Return True when a Location header points to another host (pure).
+
+    Compares hostnames (not raw netlocs), so ``user:pass@evil.com``
+    userinfo tricks are caught, and handles scheme-relative (``//``)
+    and schemeless (``https:evil.com``) locations.
+    """
     if not location:
         return False
-    parsed = urlparse(location.strip())
-    if parsed.scheme in ("http", "https") and parsed.netloc:
-        return parsed.netloc.lower() != target_host.lower()
+    location = location.strip()
+    target = (target_host or "").strip().lower()
+    # Strip a port from the target host for comparison.
+    if ":" in target and not target.startswith("["):
+        target = target.split(":", 1)[0]
+    parsed = urlparse(location)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme in ("http", "https") and host:
+        return host != target
     if location.startswith("//"):
-        host = urlparse("https:" + location).netloc
-        return bool(host) and host.lower() != target_host.lower()
+        host = (urlparse("https:" + location).hostname or "").lower()
+        return bool(host) and host != target
+    if parsed.scheme in ("http", "https") and not parsed.netloc:
+        # e.g. "https:evil.example.com" — no "//", host sits in the path.
+        first = parsed.path.split("/")[0].lower()
+        if "." in first and " " not in first:
+            return first != target
     return False
 
 
@@ -280,6 +394,7 @@ def run_open_redirect(ctx: ToolContext) -> Optional[ToolResult]:
     parsed = urlparse(url)
     target_host = parsed.netloc
     session = get_session(timeout=ctx.timeout)
+    allow_private = bool(ctx.options.get("allow_private", False))
     rows: list[dict[str, str]] = []
     vulnerable = 0
     tested = 0
@@ -290,7 +405,12 @@ def run_open_redirect(ctx: ToolContext) -> Optional[ToolResult]:
             test_url = parsed._replace(query=urlencode(query)).geturl()
             tested += 1
             try:
-                response = session.get(test_url, timeout=ctx.timeout, allow_redirects=False)
+                response = safe_fetch(
+                    session, test_url, timeout=ctx.timeout,
+                    allow_private=allow_private, follow_redirects=False,
+                )
+            except SSRFBlockedError:
+                continue
             except requests.RequestException:
                 continue
             location = response.headers.get("Location")

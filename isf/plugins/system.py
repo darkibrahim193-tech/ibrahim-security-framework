@@ -9,11 +9,17 @@ import socket
 import sys
 from typing import Optional
 
-import requests
-
 from isf.core.report import ToolResult
-from isf.core.utils import get_public_ip, get_session
+from isf.core.utils import get_public_ip, ip_api_lookup
 from isf.plugins import Plugin, ToolContext
+
+
+def _safe_username() -> str:
+    """Return the current username, or "unknown" when undeterminable."""
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return "unknown"
 
 
 def run_sysinfo(ctx: ToolContext) -> Optional[ToolResult]:
@@ -25,7 +31,7 @@ def run_sysinfo(ctx: ToolContext) -> Optional[ToolResult]:
         {"label": "CPU cores", "value": str(os.cpu_count())},
         {"label": "Python", "value": "{} ({})".format(sys.version.split()[0], sys.executable)},
         {"label": "Hostname", "value": socket.gethostname()},
-        {"label": "User", "value": getpass.getuser()},
+        {"label": "User", "value": _safe_username()},
         {"label": "Working dir", "value": os.getcwd()},
     ]
     return ToolResult("sysinfo", "System Info", "", rows, "System information collected.")
@@ -39,24 +45,22 @@ def run_vpn_check(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] Could not determine public IP (no internet?).[/red]")
         return None
     ctx.console.print("[cyan][*] Checking ISP / hosting data ...[/cyan]")
-    session = get_session(timeout=ctx.timeout)
-    try:
-        response = session.get("http://ip-api.com/json/{}".format(public_ip), timeout=ctx.timeout)
-        data = response.json()
-    except (requests.RequestException, ValueError):
+    data = ip_api_lookup(public_ip, timeout=ctx.timeout)
+    if data is None:
         ctx.console.print("[red][!] Lookup failed (no internet?).[/red]")
         return None
-    if data.get("status") != "success":
-        ctx.console.print("[red][!] Lookup failed.[/red]")
-        return None
+    has_flags = ("hosting" in data) or ("proxy" in data)
     hosting = bool(data.get("hosting", False))
     proxy = bool(data.get("proxy", False))
     if proxy:
         verdict = "This IP is flagged as a PROXY."
     elif hosting:
         verdict = "This IP belongs to a hosting / datacenter range - likely a VPN or VPS."
-    else:
+    elif has_flags:
         verdict = "No VPN/proxy flags - looks like a normal residential/ISP IP."
+    else:
+        verdict = ("No VPN/proxy data in this lookup response "
+                   "(hosting/proxy fields are not in the free-tier reply) - verdict unavailable.")
     rows = [
         {"label": "Public IP", "value": public_ip},
         {"label": "Country", "value": "{} ({})".format(data.get("country"), data.get("countryCode"))},

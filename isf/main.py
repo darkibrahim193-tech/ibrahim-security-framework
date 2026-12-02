@@ -1,4 +1,4 @@
-"""ISF v5.0.0 PREMIUM EDITION — interactive menu and CLI entry point.
+"""ISF v5.0.2 PREMIUM EDITION — interactive menu and CLI entry point.
 
 * No arguments: the interactive menu (banner, search, help, themes).
 * ``isf --list``: list every tool.
@@ -12,9 +12,7 @@ classic v4 style: ``┌─[DARK IBRAHIM@ISF]─[~] └──╼ $``.
 from __future__ import annotations
 
 import argparse
-import os
 import sys
-import time
 from typing import Optional
 
 import requests
@@ -58,7 +56,7 @@ DISCLAIMER = (
 
 def show_banner(theme: dict[str, str]) -> None:
     """Print the ISF ASCII banner and info panel."""
-    os.system("cls" if os.name == "nt" else "clear")
+    console.clear()
     accent = theme["accent"]
     if pyfiglet is not None:
         banner = pyfiglet.figlet_format("ISF", font="slant")
@@ -82,7 +80,7 @@ def show_banner(theme: dict[str, str]) -> None:
     )
 
 
-def show_menu(plugins: list[Plugin], theme: dict[str, str], numbers: Optional[dict[str, Plugin]] = None) -> dict[str, Plugin]:
+def show_menu(plugins: list[Plugin], theme: dict[str, str]) -> dict[str, Plugin]:
     """Print the menu table (2 columns, phone-friendly) and return the number map.
 
     ``plugins`` is the list to display (all, or a search-filtered subset).
@@ -120,11 +118,12 @@ def show_menu(plugins: list[Plugin], theme: dict[str, str], numbers: Optional[di
 
 def show_help(theme: dict[str, str]) -> None:
     """Print the help panel (menu commands, themes, CLI examples)."""
+    tool_count = len(get_plugins())
     console.print(
         Panel(
             "[bold]Menu commands[/bold]\n"
-            "  [yellow]01-25[/yellow]   Run a tool by its number\n"
-            "  [yellow]/text[/yellow] or [yellow]search text[/yellow]   Filter the menu\n"
+            "  [yellow]01-{:02d}[/yellow]   Run a tool by its number\n".format(tool_count)
+            + "  [yellow]/text[/yellow] or [yellow]search text[/yellow]   Filter the menu\n"
             "  [yellow]help[/yellow]    Show this help\n"
             "  [yellow]theme dark|hacker|minimal[/yellow]   Change the colour theme\n"
             "  [yellow]q[/yellow] / [yellow]exit[/yellow]    Quit ISF\n\n"
@@ -145,7 +144,16 @@ def show_help(theme: dict[str, str]) -> None:
 
 
 def display_result(result: ToolResult) -> None:
-    """Render a tool result as a Rich table, then its summary panel."""
+    """Render a tool result as a Rich table, then its summary panel.
+
+    All cell values are rendered as ``rich.text.Text`` (no markup
+    parsing), so a server-controlled string such as a banner, header
+    value or DNS TXT record can never inject Rich markup into the
+    terminal. Mixed-shape rows are shown with the union of all keys
+    so no column is silently dropped.
+    """
+    from rich.text import Text
+
     if not result.rows:
         console.print("[yellow][-] No results.[/yellow]")
     elif all(set(row.keys()) == {"label", "value"} for row in result.rows):
@@ -154,20 +162,24 @@ def display_result(result: ToolResult) -> None:
         table.add_column("Field", style="bold cyan", no_wrap=False)
         table.add_column("Value", style="white", no_wrap=False)
         for row in result.rows:
-            table.add_row(str(row["label"]), str(row["value"]))
+            table.add_row(Text(str(row["label"])), Text(str(row["value"])))
         console.print(table)
     else:
-        keys = list(result.rows[0].keys())
+        keys: list[str] = []
+        for row in result.rows:
+            for key in row.keys():
+                if key not in keys:
+                    keys.append(str(key))
         table = Table(show_header=True, header_style="bold white on red",
                       border_style="red", expand=False, padding=(0, 1))
         for key in keys:
-            table.add_column(str(key).title(), no_wrap=False)
+            table.add_column(key.title(), no_wrap=False)
         for row in result.rows:
-            table.add_row(*[str(row.get(key, "")) for key in keys])
+            table.add_row(*[Text(str(row.get(key, ""))) for key in keys])
         console.print(table)
     if result.summary:
         console.print(
-            Panel("[bold white]{}[/bold white]".format(result.summary),
+            Panel(Text(result.summary),
                   border_style="green", title="[bold green]Result[/bold green]")
         )
 
@@ -219,18 +231,47 @@ def ensure_consent(cfg: dict) -> bool:
     return False
 
 
+def _parse_version(tag: str) -> Optional[tuple[int, ...]]:
+    """Parse a dotted version tag (e.g. "v5.0.2" or "5.0.2") into ints.
+
+    Returns None for anything that is not a plain dotted-number
+    version, so a weird tag can never be treated as an update.
+    """
+    cleaned = (tag or "").strip().lstrip("vV")
+    if not cleaned:
+        return None
+    parts = cleaned.split(".")
+    try:
+        numbers = tuple(int(part) for part in parts)
+    except ValueError:
+        return None
+    if not numbers or any(number < 0 for number in numbers):
+        return None
+    return numbers
+
+
+def _is_newer_version(latest: str, current: str) -> bool:
+    """Return True only when the latest release is really newer."""
+    latest_parsed = _parse_version(latest)
+    current_parsed = _parse_version(current)
+    if latest_parsed is None or current_parsed is None:
+        return False
+    return latest_parsed > current_parsed
+
+
 def check_for_updates() -> None:
     """One-line notice when a newer ISF release exists; silent offline.
 
     Never raises, never prints errors, and never delays startup by
-    more than the 3-second timeout.
+    more than the 3-second timeout. An older release than the one
+    installed is not reported as an update.
     """
     try:
         response = requests.get(RELEASES_URL, timeout=3)
         if response.status_code != 200:
             return
         tag = str(response.json().get("tag_name", "")).lstrip("v")
-        if tag and tag != __version__:
+        if tag and _is_newer_version(tag, __version__):
             console.print(
                 "[yellow][*] A newer ISF version is available: v{} "
                 "(you have v{}). See https://github.com/darkibrahim193-tech[/yellow]".format(tag, __version__)
@@ -263,7 +304,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--top100", action="store_true",
                         help="Port-scan: scan the top-100 ports")
     parser.add_argument("--top1000", action="store_true",
-                        help="Port-scan: scan the top-1000 ports")
+                        help="Port-scan: scan ports 1-1000 (well-known range)")
+    parser.add_argument("--allow-private", action="store_true",
+                        help="Allow private/loopback targets (local testing only; "
+                             "disables SSRF protection for this run)")
     parser.add_argument("--banner", action="store_true",
                         help="Port-scan: grab service banners")
     parser.add_argument("--wordlist", metavar="FILE",
@@ -289,6 +333,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def validate_plugin_cli_flags(parser: argparse.ArgumentParser) -> list[str]:
+    """Check that every plugin's declared ``cli_flags`` exist in the parser.
+
+    Each plugin declares the CLI flags it understands (e.g.
+    ``["-t/--target", "--ports"]``); the parser hardcodes them
+    separately, so the two lists can drift. Returns a list of warning
+    strings (empty when everything matches). Never raises.
+    """
+    warnings: list[str] = []
+    try:
+        known: set[str] = set()
+        for action in parser._actions:
+            known.update(getattr(action, "option_strings", []))
+        for plugin in get_plugins():
+            for declared in plugin.cli_flags:
+                forms = [part.strip() for part in declared.split("/") if part.strip()]
+                if not any(form in known for form in forms):
+                    warnings.append(
+                        "Plugin {!r} declares CLI flag {!r} which the "
+                        "argument parser does not define.".format(plugin.slug, declared)
+                    )
+    except Exception:
+        return warnings
+    return warnings
+
+
 def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
     """Run one plugin in CLI mode. Returns the process exit code."""
     options = {
@@ -302,6 +372,7 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "text": args.text,
         "mode": args.mode,
         "length": args.length,
+        "allow_private": args.allow_private,
     }
     ctx = ToolContext(console=console, config=cfg, interactive=False,
                       target=args.target, options=options)
@@ -390,9 +461,21 @@ def interactive_menu(cfg: dict) -> int:
             else:
                 console.print("[red][!] Unknown theme. Use: dark, hacker or minimal.[/red]")
             continue
+        if lowered in ("search", "/"):
+            console.print(
+                "[yellow][!] Usage: /text or 'search text' — "
+                "type a word to filter the menu.[/yellow]"
+            )
+            continue
         if lowered.startswith("/") or lowered.startswith("search "):
             query = lowered[1:] if lowered.startswith("/") else lowered[7:]
             query = query.strip()
+            if not query:
+                console.print(
+                    "[yellow][!] Usage: /text or 'search text' — "
+                    "type a word to filter the menu.[/yellow]"
+                )
+                continue
             filtered = [p for p in plugins
                         if query in p.name.lower() or query in p.category.lower()
                         or query in p.slug.lower() or query in p.description.lower()]
@@ -413,8 +496,6 @@ def interactive_menu(cfg: dict) -> int:
             console.print("[red][!] Invalid choice. Enter a number from 01 to {} (or type 'help').[/red]\n".format(exit_number))
             continue
         console.print("")
-        with console.status("[bold red]Starting {} ...[/bold red]".format(plugin.name), spinner="dots"):
-            time.sleep(0.6)
         ctx = ToolContext(console=console, config=cfg, interactive=True)
         try:
             result = plugin.run(ctx)
@@ -448,6 +529,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cfg = config_mod.load_config()
+    for warning in validate_plugin_cli_flags(parser):
+        logger.warning("%s", warning)
 
     if args.list:
         list_tools()

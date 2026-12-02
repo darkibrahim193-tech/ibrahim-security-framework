@@ -1,6 +1,6 @@
-rich>=13.0
-pyfiglet>=0.9
-requests>=2.28
-dnspython>=2.0
-phonenumbers>=8.13
-PyYAML>=6.0
+rich>=13.0,<15
+pyfiglet>=0.9,<1
+requests>=2.28,<3
+dnspython>=2.0,<3
+phonenumbers>=8.13,<9
+PyYAML>=6.0,<7

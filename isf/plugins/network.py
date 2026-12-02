@@ -28,10 +28,12 @@ from isf.core.report import ToolResult
 from isf.core.utils import (
     TOP_100_PORTS,
     TOP_1000_PORTS,
+    SSRFBlockedError,
     get_session,
     normalize_url,
     parse_port_range,
     resolve_host,
+    safe_fetch,
     service_name,
     validate_host,
 )
@@ -101,14 +103,29 @@ def grade_headers(headers: dict[str, str]) -> tuple[int, str, list[dict[str, str
         if header == "strict-transport-security":
             match = re.search(r"max-age\s*=\s*(\d+)", value)
             max_age = int(match.group(1)) if match else 0
-            if max_age >= 31536000:
+            has_subdomains = "includesubdomains" in value.lower().replace(" ", "")
+            if max_age >= 31536000 and has_subdomains:
                 score += points
-                status, detail = "good", "max-age={} (>= 1 year)".format(max_age)
+                status, detail = "good", "max-age={} (>= 1 year) + includeSubDomains".format(max_age)
+            elif max_age >= 31536000:
+                score += points // 2
+                status, detail = "weak", "max-age={} but includeSubDomains is missing".format(max_age)
             elif max_age > 0:
                 score += points // 2
                 status, detail = "weak", "max-age={} is less than 1 year".format(max_age)
             else:
                 status, detail = "weak", "No max-age value found"
+        elif header == "content-security-policy":
+            lowered_value = value.lower()
+            if "*" in value or "unsafe-inline" in lowered_value or "unsafe-eval" in lowered_value:
+                score += points // 2
+                status, detail = (
+                    "weak",
+                    "CSP allows wildcards or unsafe-inline/unsafe-eval: {}".format(value.strip()[:60]),
+                )
+            else:
+                score += points
+                status, detail = "good", value.strip()[:80]
         elif header == "x-frame-options":
             if value.strip().upper() in ("DENY", "SAMEORIGIN"):
                 score += points
@@ -151,6 +168,16 @@ def parse_spf_record(txt_records: list[str]) -> dict[str, str]:
         return {"spf": "missing", "detail": "No v=spf1 TXT record found"}
     mechanisms = [m for m in spf.split()[1:] if not m.startswith("v=spf1")]
     ending = next((m for m in mechanisms if m in ("-all", "~all", "+all", "?all")), "none")
+    # DNS-lookup mechanisms: each include:/a:/mx:/ptr:/exists: (and a
+    # redirect=) can trigger a DNS lookup. RFC 7208 allows at most 10.
+    lookup_terms = (
+        "include:", "a:", "a/", "mx:", "mx/", "ptr:", "exists:", "redirect=",
+    )
+    lookups = sum(
+        1 for m in mechanisms
+        if m == "a" or m == "mx"
+        or any(m.startswith(prefix) for prefix in lookup_terms)
+    )
     verdict = {
         "-all": "strict (fail)",
         "~all": "softfail",
@@ -158,10 +185,13 @@ def parse_spf_record(txt_records: list[str]) -> dict[str, str]:
         "?all": "neutral",
         "none": "no all-mechanism (loose)",
     }[ending]
+    if lookups > 10:
+        verdict = "INVALID - {} DNS lookups exceed the RFC 7208 limit of 10".format(lookups)
     return {
         "spf": "present",
         "detail": spf[:120],
         "mechanisms": str(len(mechanisms)),
+        "lookups": str(lookups),
         "ending": ending,
         "verdict": verdict,
     }
@@ -206,7 +236,11 @@ def run_ip_ping(ctx: ToolContext) -> Optional[ToolResult]:
             capture_output=True, text=True, timeout=20,
         )
         output = result.stdout or result.stderr
-        ctx.console.print(output)
+        # Untrusted command output: render as plain text, never as Rich
+        # markup, so "[bold red]..." in a reply cannot forge output.
+        from rich.text import Text
+
+        ctx.console.print(Text(output))
         success = result.returncode == 0
     except subprocess.TimeoutExpired:
         ctx.console.print("[red][!] Ping timed out.[/red]")
@@ -235,11 +269,10 @@ def run_ip_ping(ctx: ToolContext) -> Optional[ToolResult]:
     reachable_port = None
     for port in (80, 443):
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(3.0)
-            if sock.connect_ex((target_ip, port)) == 0:
-                reachable_port = port
-            sock.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(3.0)
+                if sock.connect_ex((target_ip, port)) == 0:
+                    reachable_port = port
             if reachable_port:
                 break
         except OSError:
@@ -267,20 +300,18 @@ def _check_port(args: tuple[str, int, bool]) -> tuple[int, bool, str]:
     host, port, grab_banner = args
     banner = ""
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2.0)
-        if sock.connect_ex((host, port)) != 0:
-            sock.close()
-            return port, False, ""
-        if grab_banner:
-            try:
-                sock.settimeout(1.5)
-                data = sock.recv(1024)
-                banner = data.decode("utf-8", errors="ignore").strip().replace("\n", " ")[:120]
-            except (socket.timeout, OSError):
-                banner = ""
-        sock.close()
-        return port, True, banner
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            if sock.connect_ex((host, port)) != 0:
+                return port, False, ""
+            if grab_banner:
+                try:
+                    sock.settimeout(1.5)
+                    data = sock.recv(1024)
+                    banner = data.decode("utf-8", errors="ignore").strip().replace("\n", " ")[:120]
+                except (socket.timeout, OSError):
+                    banner = ""
+            return port, True, banner
     except OSError:
         return port, False, ""
 
@@ -360,13 +391,42 @@ def run_port_scan(ctx: ToolContext) -> Optional[ToolResult]:
 
 _DNS_TYPES = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA")
 
+# Public fallback resolvers, used ONLY when the system resolver cannot
+# be initialised — the normal state on Termux / NetHunter rootless,
+# where /etc/resolv.conf is absent. No root access is needed.
+FALLBACK_NAMESERVERS = ("8.8.8.8", "1.1.1.1")
+
+
+def make_resolver(timeout: int = 10):
+    """Build a dnspython resolver, with a public fallback on Termux.
+
+    Returns ``(resolver, used_fallback)``. The system resolver is
+    always preferred when it can be configured; the public fallback
+    (Google 8.8.8.8, Cloudflare 1.1.1.1) is used only when
+    ``dns.resolver.Resolver()`` fails or finds no nameservers.
+    """
+    if dns is None:
+        raise RuntimeError("dnspython is not installed.")
+    try:
+        resolver = dns.resolver.Resolver()
+        if not resolver.nameservers:
+            raise dns.exception.DNSException("No nameservers configured.")
+        used_fallback = False
+    except (dns.exception.DNSException, OSError):
+        resolver = dns.resolver.Resolver(configure=False)
+        resolver.nameservers = list(FALLBACK_NAMESERVERS)
+        used_fallback = True
+    resolver.lifetime = timeout
+    resolver.timeout = timeout
+    return resolver, used_fallback
+
 
 def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
     """[03] DNS records (A/AAAA/MX/NS/TXT/CNAME/SOA) + SPF/DMARC check."""
     if dns is None:
         ctx.console.print(
             "[red][!] dnspython is not installed. Install it with:[/red]\n"
-            "pip install dnspython"
+            "pip install dnspython   (inside your virtual environment)"
         )
         return None
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
@@ -376,10 +436,23 @@ def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
     if not domain:
         ctx.console.print("[red][!] No domain entered.[/red]")
         return None
-    resolver = dns.resolver.Resolver()
-    resolver.lifetime = ctx.timeout
-    resolver.timeout = ctx.timeout
+    try:
+        resolver, used_fallback = make_resolver(timeout=ctx.timeout)
+    except RuntimeError:
+        ctx.console.print("[red][!] dnspython is not installed.[/red]")
+        return None
     rows: list[dict[str, str]] = []
+    if used_fallback:
+        ctx.console.print(
+            "[yellow][!] System resolver unavailable (Termux/NetHunter?) - "
+            "using public resolvers {}.[/yellow]".format(", ".join(FALLBACK_NAMESERVERS))
+        )
+        rows.append({
+            "label": "Resolver",
+            "value": "public fallback ({}) - system resolver unavailable".format(
+                ", ".join(FALLBACK_NAMESERVERS)
+            ),
+        })
     txt_records: list[str] = []
     for rtype in _DNS_TYPES:
         try:
@@ -400,6 +473,8 @@ def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
     rows.append({"label": "SPF", "value": "{} - {}".format(spf["spf"], spf["detail"])})
     if spf.get("verdict"):
         rows.append({"label": "SPF policy", "value": spf["verdict"]})
+    if spf.get("lookups"):
+        rows.append({"label": "SPF lookups", "value": "{}/10 DNS lookups".format(spf["lookups"])})
     try:
         dmarc_answers = resolver.resolve("_dmarc." + domain, "TXT")
         dmarc_txt = [a.to_text().strip('"') for a in dmarc_answers]
@@ -429,7 +504,18 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
     ctx.console.print("[cyan][*] Fetching headers from {} ...[/cyan]".format(url))
     session = get_session(timeout=ctx.timeout)
     try:
-        response = session.get(url, timeout=ctx.timeout, allow_redirects=True)
+        response = safe_fetch(
+            session, url, timeout=ctx.timeout,
+            allow_private=bool(ctx.options.get("allow_private", False)),
+        )
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+        return ToolResult(
+            "header-analyzer", "Security Header Analyzer", url,
+            [{"label": "URL", "value": url},
+             {"label": "Result", "value": "BLOCKED - {}".format(exc)}],
+            "Fetch blocked by SSRF protection: {}.".format(exc),
+        )
     except requests.exceptions.ConnectionError:
         ctx.console.print("[red][!] Connection failed. Site may be down.[/red]")
         return None

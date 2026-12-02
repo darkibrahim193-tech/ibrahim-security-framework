@@ -19,13 +19,23 @@ or SSRF issue in one of the tools), please report it responsibly:
 
 ## What ISF does to stay safe
 
+- **SSRF protection (v5.0.2)** — every tool that fetches a user-supplied URL goes through `safe_fetch()` in `isf/core/utils.py`: the scheme and hostname are validated, the host is resolved with a real timeout, and any loopback, private, link-local, reserved, multicast or cloud-metadata address (including 169.254.169.254) is refused. Redirects are re-validated hop by hop (max 5 hops), responses are capped at 1 MB, and connect+read timeouts are always set. A validation failure never silently weakens security — the fetch is refused. The `--allow-private` CLI flag is the only opt-in for local testing, and it must be passed explicitly.
 - The IP Pinger validates host input and rejects leading `-` and shell
   characters, so a target can never be turned into a shell argument.
-- All network calls use timeouts and are wrapped in error handling; a failed
-  request prints a friendly message instead of crashing the menu.
+- All network calls use timeouts (including DNS resolution, which runs
+  in a worker thread with a real deadline) and are wrapped in error
+  handling; a failed request prints a friendly message instead of
+  crashing the menu.
+- The WHOIS tool validates IANA referrals before connecting to them
+  (valid public hostname only) and never stores the raw WHOIS reply in
+  reports, because it can contain registrant names, emails and
+  addresses.
+- Server-controlled strings (banners, headers, DNS records, ping
+  output) are rendered as plain text in the terminal, so they cannot
+  inject terminal markup.
 - No hardcoded secrets. ISF needs no API keys; any future optional key would
   come only from an environment variable, never from the code.
-- The update checker only reads the public GitHub releases API and fails
-  silently when offline.
+- The update checker only reads the public GitHub releases API over
+  HTTPS and fails silently when offline.
 - The JWT decoder only decodes tokens — it never verifies signatures and
   says so in its output. Never paste a production token into any tool.

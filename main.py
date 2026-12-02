@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ISF v5.0.0 PREMIUM EDITION — run from the project folder.
+"""ISF v5.0.2 PREMIUM EDITION — run from the project folder.
 
 Usage:
     python3 main.py            # interactive menu

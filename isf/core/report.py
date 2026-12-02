@@ -16,13 +16,27 @@ from __future__ import annotations
 import html
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from isf import __version__
 
 REPORT_FORMATS = ("json", "html", "txt")
+
+
+def _utc_now() -> datetime:
+    """Current time in UTC (reports use UTC so they are comparable
+    across timezones)."""
+    return datetime.now(timezone.utc)
+
+
+def _utc_stamp(when: Optional[datetime] = None) -> str:
+    """Format a datetime as ``YYYY-MM-DD HH:MM:SS UTC``."""
+    moment = when or _utc_now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 @dataclass
@@ -49,7 +63,7 @@ class ToolResult:
             "tool": self.tool,
             "title": self.title,
             "version": __version__,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": _utc_stamp(),
             "target": self.target,
             "summary": self.summary,
             "results": self.rows,
@@ -58,8 +72,12 @@ class ToolResult:
 
 
 def report_filename(tool: str, fmt: str, when: Optional[datetime] = None) -> str:
-    """Build a timestamped report filename for a tool and format."""
-    stamp = (when or datetime.now()).strftime("%Y-%m-%d_%H%M%S")
+    """Build a timestamped report filename for a tool and format.
+
+    Microsecond resolution is included so two reports for the same
+    tool in the same second never overwrite each other.
+    """
+    stamp = (when or _utc_now()).strftime("%Y-%m-%d_%H%M%S_%f")
     safe_tool = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in tool)
     return "{}_{}.{}".format(stamp, safe_tool or "isf", fmt)
 
@@ -76,7 +94,7 @@ def render_txt(result: ToolResult) -> str:
         "=" * 60,
         "Tool    : {}".format(result.title),
         "Target  : {}".format(result.target or "-"),
-        "Date    : {}".format(datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        "Date    : {}".format(_utc_stamp()),
         "-" * 60,
     ]
     if result.rows:
@@ -174,7 +192,7 @@ DARK IBRAHIM - https://github.com/darkibrahim193-tech</footer>
         title=esc(result.title),
         version=esc(__version__),
         target=esc(result.target or "-"),
-        date=esc(datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        date=esc(_utc_stamp()),
         table=table,
         summary=summary,
     )
