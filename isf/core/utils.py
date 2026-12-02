@@ -180,6 +180,13 @@ def is_public_ip(ip_text: str) -> bool:
         ip = ipaddress.ip_address((ip_text or "").strip())
     except ValueError:
         return False
+    # IPv4-mapped IPv6 addresses (::ffff:8.8.8.8) are judged differently by
+    # different Python patch versions (is_reserved changed in 3.12.4), so
+    # unwrap them and judge the mapped IPv4 address itself. The verdict is
+    # then identical everywhere: mapped public stays public, mapped private
+    # stays blocked.
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if (
         ip.is_private
         or ip.is_loopback

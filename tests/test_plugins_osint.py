@@ -47,7 +47,9 @@ def test_parse_phone_basic_invalid(number):
 def test_phone_info_uses_basic_check_when_phonenumbers_missing(monkeypatch):
     import isf.plugins.osint as osint
 
-    assert osint.phonenumbers is None  # sandbox has no phonenumbers installed
+    # Force the "library missing" state instead of assuming the environment:
+    # CI installs phonenumbers, so asserting it is None fails there.
+    monkeypatch.setattr(osint, "phonenumbers", None)
     ctx = make_ctx(target="+8801412345678")
     result = run_phone_info(ctx)
     assert result is not None

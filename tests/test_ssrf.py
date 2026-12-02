@@ -50,7 +50,7 @@ PUBLIC = "93.184.216.34"  # example.com (documentation range would be blocked)
     ("fd00::1", False),           # IPv6 unique-local
     ("2001:4860:4860::8888", True),  # public IPv6 (Google DNS)
     ("::ffff:127.0.0.1", False),  # IPv4-mapped loopback
-    ("::ffff:8.8.8.8", False),     # IPv4-mapped: blocked by design (fail-closed)
+    ("::ffff:8.8.8.8", True),      # IPv4-mapped public address (8.8.8.8 is public)
     ("not-an-ip", False),         # unparseable
     ("", False),                  # empty
     (None, False),                # None
