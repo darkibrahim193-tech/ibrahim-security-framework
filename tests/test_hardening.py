@@ -398,4 +398,4 @@ def test_python_m_isf_version(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         runpy.run_module("isf", run_name="__main__")
     assert exc.value.code == 0
-    assert "ISF 7.8.0" in capsys.readouterr().out
+    assert "ISF 7.9.0" in capsys.readouterr().out

@@ -25,7 +25,10 @@ except ImportError:  # phonenumbers is optional at runtime
     pn_timezone = None
 
 from isf.core.report import ToolResult
-from isf.core.utils import get_public_ip, get_session, ip_api_lookup, is_valid_host, is_valid_ipv4
+from isf.core.utils import (
+    get_public_ip, get_session, ip_api_lookup_detailed,
+    is_valid_host, is_valid_ipv4,
+)
 from isf.plugins import Plugin, ToolContext
 
 COUNTRY_CODES = {
@@ -78,25 +81,38 @@ def parse_phone_basic(number: str) -> dict[str, str]:
 
 
 def _ip_api_lookup(ctx: ToolContext, ip: str) -> Optional[dict]:
-    """Query ip-api.com for one IP; returns the JSON dict or None.
+    """Query ip-api.com (fallback ipwho.is) for one IP; returns the
+    normalized dict or None.
 
-    Thin wrapper around the shared ``ip_api_lookup`` in core/utils —
-    it only adds the friendly console messages.
+    Thin wrapper around the shared ``ip_api_lookup_detailed`` in
+    core/utils — it only adds the friendly console messages. On
+    failure the exact reason is printed (e.g. "rejected (HTTP 403)")
+    instead of the old misleading "no internet?".
     """
-    data = ip_api_lookup(ip, timeout=ctx.timeout)
-    if data is None:
+    result = ip_api_lookup_detailed(ip, timeout=ctx.timeout)
+    if result["data"] is None:
+        error = result["error"] or {}
         ctx.console.print(
-            "[red][!] Lookup failed or service unreachable (no internet?).[/red]"
+            "[red][!] Lookup failed: {}[/red]".format(
+                error.get("detail", "unknown error"))
         )
-    return data
+    return result["data"]
 
 
 def run_ip_tracker(ctx: ToolContext) -> Optional[ToolResult]:
-    """[05] Fetch geolocation info for an IP address (ip-api.com)."""
+    """[05] Fetch geolocation info for an IP address (ip-api.com, fallback ipwho.is).
+
+    Every field is shown: a field the service did not return is shown as
+    "not available" (unavailable information), which is different from a
+    lookup failure (no result at all). The "Source" row says which
+    service answered.
+    """
     ip = ctx.target or ctx.ask("\n[?] Enter IP address to track: ", key="target")
     ip = (ip or "").strip()
     if not is_valid_ipv4(ip):
         ctx.console.print("[red][!] Invalid IPv4 address (octets must be 0-255).[/red]")
+        return None
+    if not ctx.confirm_authorization(ip):
         return None
     ctx.console.print("[cyan][*] Looking up {} ...[/cyan]".format(ip))
     data = _ip_api_lookup(ctx, ip)
@@ -110,17 +126,27 @@ def run_ip_tracker(ctx: ToolContext) -> Optional[ToolResult]:
         ("Organization", data.get("org")), ("AS", data.get("as")),
         ("Latitude", data.get("lat")), ("Longitude", data.get("lon")),
     ]
-    rows = [{"label": label, "value": str(value)}
-            for label, value in fields if value not in (None, "")]
-    if data.get("lat") is not None:
+    rows = [{"label": label,
+             "value": str(value) if value not in (None, "") else "not available"}
+            for label, value in fields]
+    rows.append({"label": "Provider",
+                 "value": str(data.get("source") or "not available")})
+    if data.get("lat") is not None and data.get("lon") is not None:
         rows.append({"label": "Map",
                      "value": "https://www.google.com/maps?q={},{}".format(data.get("lat"), data.get("lon"))})
-    return ToolResult("ip-tracker", "IP Tracker", ip, rows,
-                      "Geolocation for {}: {}, {}.".format(ip, data.get("city"), data.get("country")))
+    place = ", ".join(str(v) for v in (data.get("city"), data.get("country"))
+                      if v not in (None, ""))
+    provider = data.get("source") or "not available"
+    summary = "Geolocation for {}: {}. (Provider: {})".format(
+        ip, place or "location not available", provider)
+    return ToolResult("ip-tracker", "IP Tracker", ip, rows, summary,
+                      {"provider": provider, "source": provider})
 
 
 def run_my_ip(ctx: ToolContext) -> Optional[ToolResult]:
     """[06] Show local and public IP information."""
+    if not ctx.confirm_authorization("your own public IP (lookup via ipwho.is / ip-api.com)"):
+        return None
     rows: list[dict[str, str]] = []
     try:
         hostname = socket.gethostname()
@@ -146,9 +172,12 @@ def run_my_ip(ctx: ToolContext) -> Optional[ToolResult]:
     rows.append({"label": "Public IP", "value": public_ip})
     data = _ip_api_lookup(ctx, public_ip)
     if data:
-        rows.append({"label": "Country", "value": str(data.get("country", ""))})
-        rows.append({"label": "City", "value": str(data.get("city", ""))})
-        rows.append({"label": "ISP", "value": str(data.get("isp", ""))})
+        for label, key in (("Country", "country"), ("City", "city"), ("ISP", "isp")):
+            value = data.get(key)
+            rows.append({"label": label,
+                         "value": str(value) if value not in (None, "") else "not available"})
+        rows.append({"label": "Provider",
+                     "value": str(data.get("source") or "not available")})
     return ToolResult("my-ip", "My IP Info", public_ip, rows,
                       "Your public IP is {}.".format(public_ip))
 
@@ -161,6 +190,8 @@ def run_phone_info(ctx: ToolContext) -> Optional[ToolResult]:
     number = (number or "").strip()
     if not number:
         ctx.console.print("[red][!] No number entered.[/red]")
+        return None
+    if not ctx.confirm_authorization(number):
         return None
     if phonenumbers is not None:
         try:
@@ -224,6 +255,8 @@ def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:
     if not re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$", username):
         ctx.console.print("[red][!] Invalid GitHub username format.[/red]")
         return None
+    if not ctx.confirm_authorization(username):
+        return None
     ctx.console.print("[cyan][*] Checking GitHub for '{}' ...[/cyan]".format(username))
     session = get_session(timeout=ctx.timeout)
     try:
@@ -270,14 +303,14 @@ def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:
 PLUGINS = [
     Plugin("ip-tracker", "IP Tracker", "OSINT",
            "Geolocation, ISP and map link for an IP address.",
-           run_ip_tracker, ["-t/--target"]),
+           run_ip_tracker, ["-t/--target"], requires_authorization=True),
     Plugin("my-ip", "My IP Info", "OSINT",
            "Show local, LAN and public IP with ISP info.",
-           run_my_ip, []),
+           run_my_ip, [], requires_authorization=True),
     Plugin("phone-info", "Phone Info", "OSINT",
            "Country, carrier, line type and timezone for a phone number.",
-           run_phone_info, ["-t/--target"]),
+           run_phone_info, ["-t/--target"], requires_authorization=True),
     Plugin("username-search", "Username Search (GitHub)", "OSINT",
            "Check if a username exists on GitHub and show its profile.",
-           run_username_search, ["-t/--target"]),
+           run_username_search, ["-t/--target"], requires_authorization=True),
 ]

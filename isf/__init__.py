@@ -1,4 +1,4 @@
-"""IBRAHIM SECURITY FRAMEWORK (ISF) v7.8.0 PREMIUM EDITION.
+"""IBRAHIM SECURITY FRAMEWORK (ISF) v7.9.0 PREMIUM EDITION.
 
 Terminal cybersecurity toolkit by DARK IBRAHIM.
 
@@ -7,7 +7,7 @@ Only test systems you own or are authorized to test.
 DARK IBRAHIM is not responsible for any misuse.
 """
 
-__version__ = "7.8.0"
+__version__ = "7.9.0"
 __author__ = "DARK IBRAHIM"
 __github__ = "https://github.com/darkibrahim193-tech"
 __telegram__ = "https://t.me/Hunter_1B4H14"

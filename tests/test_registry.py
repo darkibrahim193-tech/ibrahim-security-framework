@@ -1,18 +1,21 @@
 """Tests for the plugin registry and auto-discovery.
 
 No network calls. The registry is the source of truth for the menu
-and the CLI, so these tests guard the 32-tool contract.
+and the CLI, so these tests guard the 41-tool contract.
 """
 
 from isf.plugins import MENU_ORDER, Plugin, get_plugin, get_plugins
 
 EXPECTED_SLUGS = {
     "ip-ping", "port-scan", "dns-lookup", "header-analyzer",
+    "dns-timing", "ip-version", "net-quality",
     "ip-tracker", "my-ip", "phone-info", "username-search", "whois",
+    "dorking", "exif-analyze", "username-osint",
     "url-scan", "admin-finder", "subdomain-finder", "ssl-info",
     "tech-detect", "cors-check", "open-redirect",
+    "vuln-scan", "sqli-xss",
     "md5", "sha256", "password-gen", "base64", "mac-lookup",
-    "hash-id", "jwt-decode",
+    "hash-id", "jwt-decode", "pass-audit",
     "sysinfo", "vpn-check",
     "rat-detect", "apk-analyze", "net-monitor",
     "c2-ioc", "device-audit", "forensic-log",
@@ -26,9 +29,9 @@ EXPECTED_CATEGORIES = {
 }
 
 
-def test_exactly_32_tools_registered():
+def test_exactly_41_tools_registered():
     plugins = get_plugins()
-    assert len(plugins) == 32
+    assert len(plugins) == 41
 
 
 def test_all_expected_slugs_present():
@@ -51,7 +54,7 @@ def test_every_plugin_has_run_function_and_metadata():
 
 
 def test_menu_order_covers_every_slug_once():
-    assert len(MENU_ORDER) == 32
+    assert len(MENU_ORDER) == 41
     assert set(MENU_ORDER) == EXPECTED_SLUGS
 
 
@@ -89,6 +92,20 @@ def test_new_tools_are_registered():
     for slug in ("hash-id", "jwt-decode", "whois", "tech-detect",
                  "cors-check", "open-redirect"):
         assert get_plugin(slug) is not None, slug
+
+
+def test_ethical_power_tools_are_registered():
+    for slug, category in (
+        ("vuln-scan", "Web Utilities"),
+        ("dorking", "OSINT"),
+        ("exif-analyze", "OSINT"),
+        ("username-osint", "OSINT"),
+        ("sqli-xss", "Web Utilities"),
+        ("pass-audit", "Security Utilities"),
+    ):
+        plugin = get_plugin(slug)
+        assert plugin is not None, slug
+        assert plugin.category == category, slug
 
 
 def test_android_tools_are_registered():

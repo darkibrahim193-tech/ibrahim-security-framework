@@ -143,6 +143,8 @@ def run_whois(ctx: ToolContext) -> Optional[ToolResult]:
     if not domain:
         ctx.console.print("[red][!] No domain entered.[/red]")
         return None
+    if not ctx.confirm_authorization(domain):
+        return None
     ctx.console.print("[cyan][*] Querying WHOIS for {} ...[/cyan]".format(domain))
     try:
         iana_reply = _whois_query("whois.iana.org", domain, timeout=ctx.timeout)
@@ -234,6 +236,8 @@ def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
+    if not ctx.confirm_authorization(url):
+        return None
     ctx.console.print("[cyan][*] Fetching {} ...[/cyan]".format(url))
     session = get_session(timeout=ctx.timeout)
     try:
@@ -306,6 +310,8 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
     url = normalize_url(raw)
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
+        return None
+    if not ctx.confirm_authorization(url):
         return None
     ctx.console.print(
         "[yellow][!] Only test targets you own or are authorized to test.[/yellow]"
@@ -388,6 +394,8 @@ def run_open_redirect(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
+    if not ctx.confirm_authorization(url):
+        return None
     ctx.console.print(
         "[yellow][!] Only test targets you own or are authorized to test.[/yellow]"
     )
@@ -436,14 +444,14 @@ def run_open_redirect(ctx: ToolContext) -> Optional[ToolResult]:
 PLUGINS = [
     Plugin("whois", "WHOIS Lookup", "OSINT",
            "Registrar, creation/expiry dates and name servers for a domain.",
-           run_whois, ["-t/--target"]),
+           run_whois, ["-t/--target"], requires_authorization=True),
     Plugin("tech-detect", "Technology Detector", "Web Utilities",
            "Detect CMS, frameworks and servers from headers and HTML.",
-           run_tech_detect, ["-t/--target"]),
+           run_tech_detect, ["-t/--target"], requires_authorization=True),
     Plugin("cors-check", "CORS Misconfiguration Checker", "Web Utilities",
            "Test for reflected-origin / wildcard CORS misconfiguration.",
-           run_cors_check, ["-t/--target"]),
+           run_cors_check, ["-t/--target"], requires_authorization=True),
     Plugin("open-redirect", "Open Redirect Checker", "Web Utilities",
            "Test common redirect parameters for open-redirect flaws.",
-           run_open_redirect, ["-t/--target"]),
+           run_open_redirect, ["-t/--target"], requires_authorization=True),
 ]

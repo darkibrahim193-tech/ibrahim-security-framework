@@ -10,7 +10,7 @@ import sys
 from typing import Optional
 
 from isf.core.report import ToolResult
-from isf.core.utils import get_public_ip, ip_api_lookup
+from isf.core.utils import get_public_ip, ip_api_lookup_detailed
 from isf.plugins import Plugin, ToolContext
 
 
@@ -39,15 +39,22 @@ def run_sysinfo(ctx: ToolContext) -> Optional[ToolResult]:
 
 def run_vpn_check(ctx: ToolContext) -> Optional[ToolResult]:
     """[25] Basic VPN / proxy check via public IP and ISP data."""
+    if not ctx.confirm_authorization("your own public IP (lookup via ipwho.is / ip-api.com)"):
+        return None
     ctx.console.print("[cyan][*] Fetching public IP ...[/cyan]")
     public_ip = get_public_ip()
     if not public_ip:
         ctx.console.print("[red][!] Could not determine public IP (no internet?).[/red]")
         return None
     ctx.console.print("[cyan][*] Checking ISP / hosting data ...[/cyan]")
-    data = ip_api_lookup(public_ip, timeout=ctx.timeout)
+    result = ip_api_lookup_detailed(public_ip, timeout=ctx.timeout)
+    data = result["data"]
     if data is None:
-        ctx.console.print("[red][!] Lookup failed (no internet?).[/red]")
+        error = result["error"] or {}
+        ctx.console.print(
+            "[red][!] Lookup failed: {}[/red]".format(
+                error.get("detail", "unknown error"))
+        )
         return None
     has_flags = ("hosting" in data) or ("proxy" in data)
     hosting = bool(data.get("hosting", False))
@@ -80,5 +87,5 @@ PLUGINS = [
            run_sysinfo, []),
     Plugin("vpn-check", "Check VPN / Proxy", "System Info",
            "Basic VPN / proxy check via public IP and ISP data.",
-           run_vpn_check, []),
+           run_vpn_check, [], requires_authorization=True),
 ]

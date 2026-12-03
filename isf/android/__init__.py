@@ -1,4 +1,4 @@
-"""ISF Android Security & Malware Intelligence subsystem (v7.8.0).
+"""ISF Android Security & Malware Intelligence subsystem (v7.9.0).
 
 Defensive-only static analysis helpers. Nothing in this package
 executes, installs, or contacts a device or a remote host: every
@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-__version__ = "7.8.0"
+__version__ = "7.9.0"
 
 # ---------------------------------------------------------------------------
 # Resource limits (hardening, 2026-12-03 audit).

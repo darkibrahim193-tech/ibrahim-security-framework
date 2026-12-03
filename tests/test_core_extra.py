@@ -79,7 +79,7 @@ def test_report_save_and_load_roundtrip(tmp_path):
         text = path.read_text(encoding="utf-8")
         assert "hello" in text
         assert "abc" in text
-        assert "7.8.0" in text
+        assert "7.9.0" in text
 
 
 def test_save_report_rejects_bad_format(tmp_path):

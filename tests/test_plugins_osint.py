@@ -66,15 +66,21 @@ def test_phone_info_invalid_number():
 # --- IP Tracker --------------------------------------------------------------
 
 
+def _detailed(data, source="ip-api.com"):
+    return {"data": data, "source": source, "error": None}
+
+
 def test_ip_tracker_success(monkeypatch):
     data = {
-        "status": "success", "query": "8.8.8.8", "country": "United States",
+        "query": "8.8.8.8", "country": "United States",
         "countryCode": "US", "regionName": "Virginia", "city": "Ashburn",
         "zip": "20149", "timezone": "America/New_York", "isp": "Google LLC",
         "org": "Google LLC", "as": "AS15169 Google LLC",
-        "lat": 39.03, "lon": -77.5,
+        "lat": 39.03, "lon": -77.5, "source": "ip-api.com",
     }
-    monkeypatch.setattr("isf.plugins.osint.ip_api_lookup", lambda ip, timeout=5: data)
+    monkeypatch.setattr(
+        "isf.plugins.osint.ip_api_lookup_detailed",
+        lambda ip, timeout=5: _detailed(data))
     ctx = make_ctx(target="8.8.8.8")
     result = run_ip_tracker(ctx)
     assert result is not None
@@ -82,7 +88,11 @@ def test_ip_tracker_success(monkeypatch):
                for row in result.rows)
     assert any(row["label"] == "Map" and "39.03" in row["value"]
                for row in result.rows)
+    assert any(row["label"] == "Provider" and row["value"] == "ip-api.com"
+               for row in result.rows)
     assert "Ashburn" in result.summary
+    assert result.extra["provider"] == "ip-api.com"
+    assert result.extra["source"] == "ip-api.com"
 
 
 @pytest.mark.parametrize("bad_ip", [
@@ -99,9 +109,41 @@ def test_ip_tracker_rejects_invalid_ipv4(bad_ip):
 
 
 def test_ip_tracker_lookup_failure(monkeypatch):
-    monkeypatch.setattr("isf.plugins.osint.ip_api_lookup", lambda ip, timeout=5: None)
+    """A 403 prints the exact reason — never the old 'no internet?'."""
+    monkeypatch.setattr(
+        "isf.plugins.osint.ip_api_lookup_detailed",
+        lambda ip, timeout=5: {"data": None, "source": None, "error": {
+            "reason": "rejected",
+            "detail": "ipwho.is rejected the request (HTTP 403). "
+                      "Fallback (ip-api.com) also failed: ip-api.com rejected "
+                      "the request (HTTP 403)."}})
     ctx = make_ctx(target="8.8.8.8")
     assert run_ip_tracker(ctx) is None
+    output = ctx.console.file.getvalue()
+    assert "403" in output
+    assert "no internet" not in output
+
+
+def test_ip_tracker_partial_data_shows_not_available(monkeypatch):
+    """Unavailable fields are 'not available' — different from a failure."""
+    data = {"query": "8.8.8.8", "country": "United States",
+            "countryCode": "US", "regionName": None, "city": None,
+            "zip": None, "timezone": None, "isp": None, "org": None,
+            "as": None, "lat": None, "lon": None, "source": "ipwho.is"}
+    monkeypatch.setattr(
+        "isf.plugins.osint.ip_api_lookup_detailed",
+        lambda ip, timeout=5: _detailed(data, source="ipwho.is"))
+    ctx = make_ctx(target="8.8.8.8")
+    result = run_ip_tracker(ctx)
+    assert result is not None
+    rows = {row["label"]: row["value"] for row in result.rows}
+    assert rows["Country"] == "United States"
+    assert rows["City"] == "not available"
+    assert rows["ISP"] == "not available"
+    assert rows["Provider"] == "ipwho.is"
+    assert not any(row["label"] == "Map" for row in result.rows)
+    assert "United States" in result.summary
+    assert "ipwho.is" in result.summary
 
 
 # --- My IP -------------------------------------------------------------------
@@ -110,9 +152,10 @@ def test_ip_tracker_lookup_failure(monkeypatch):
 def test_my_ip_success(monkeypatch):
     monkeypatch.setattr("isf.plugins.osint.get_public_ip", lambda: "203.0.113.42")
     monkeypatch.setattr(
-        "isf.plugins.osint.ip_api_lookup",
-        lambda ip, timeout=5: {"status": "success", "country": "Bangladesh",
-                               "city": "Dhaka", "isp": "Example ISP"},
+        "isf.plugins.osint.ip_api_lookup_detailed",
+        lambda ip, timeout=5: _detailed(
+            {"country": "Bangladesh", "city": "Dhaka", "isp": "Example ISP",
+             "source": "ip-api.com"}),
     )
     ctx = make_ctx()
     result = run_my_ip(ctx)

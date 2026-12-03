@@ -147,4 +147,4 @@ def test_discover_is_idempotent():
     first = discover()
     second = discover()
     assert first is second
-    assert len(first) == 32
+    assert len(first) == 41

@@ -48,6 +48,12 @@ MENU_ORDER = (
     "rat-detect", "apk-analyze", "net-monitor",
     "c2-ioc", "device-audit", "forensic-log",
     "quarantine",
+    # v7.9.0 ethical power tools, appended as 33-38 so the original
+    # 01-32 numbers never change.
+    "vuln-scan", "dorking", "exif-analyze", "username-osint",
+    "sqli-xss", "pass-audit",
+    # v7.9.0 network tools, appended as 39-41 (Exit becomes 42).
+    "dns-timing", "ip-version", "net-quality",
 )
 
 
@@ -99,6 +105,29 @@ class ToolContext:
             return ""
         return answer if answer else default
 
+    def confirm_authorization(self, target: str) -> bool:
+        """Ask for explicit authorization before touching an external target.
+
+        Only prompts in interactive (menu) mode: the question shows the
+        target and accepts ``y`` / ``yes`` (anything else aborts the
+        tool). In CLI mode this returns True — the ``--authorize`` flag
+        is checked by ``run_tool_cli`` before the tool starts — and a
+        direct (non-interactive) call also returns True, so unit tests
+        that call a run function directly are not affected.
+        """
+        if not self.interactive:
+            return True
+        label = (target or "").strip() or "this target"
+        answer = self.ask(
+            "[?] Do you have authorization to test {}? (y/n): ".format(label)
+        )
+        if answer.strip().lower() in ("y", "yes"):
+            return True
+        self.console.print(
+            "[yellow][!] Aborted: no authorization given. Returning to the menu.[/yellow]"
+        )
+        return False
+
     def require(self, key: str, prompt: str, cli_hint: str = "") -> Optional[str]:
         """Get a required value, or print a friendly error and return None.
 
@@ -117,7 +146,18 @@ class ToolContext:
 
 @dataclass
 class Plugin:
-    """One registered ISF tool."""
+    """One registered ISF tool.
+
+    ``requires_authorization`` is True for every tool that contacts an
+    external target or could affect someone else's system (all Network
+    Scanner, OSINT and Web Utilities tools, plus MAC lookup and the VPN
+    check). It is False for purely local tools (hashing, password
+    generation, Base64, hash identification, JWT decoding, System Info,
+    the password audit, the EXIF analyzer, the dorking query builder and
+    the Android file-analysis tools, which only read files the user
+    supplies). Authorized tools ask for confirmation in the menu and
+    need ``--authorize`` in CLI mode.
+    """
 
     slug: str
     name: str
@@ -125,6 +165,7 @@ class Plugin:
     description: str
     run: Callable[[ToolContext], Optional[ToolResult]]
     cli_flags: list[str] = field(default_factory=list)
+    requires_authorization: bool = False
 
 
 REGISTRY: dict[str, Plugin] = {}
@@ -170,13 +211,21 @@ def discover() -> dict[str, Plugin]:
 
 
 def get_plugins() -> list[Plugin]:
-    """Return all registered plugins, in menu order (category, then MENU_ORDER)."""
+    """Return all registered plugins, in menu order (MENU_ORDER).
+
+    MENU_ORDER is the single source of order: the original 01-32
+    tools keep their numbers and the v7.9.0 tools are appended as
+    33-38. Category order is only a tiebreaker for a slug missing
+    from MENU_ORDER. The menu groups tools by category itself, so
+    tools of one category need not be adjacent in this list.
+    """
     discover()
     category_order = {name: index for index, name in enumerate(CATEGORY_ORDER)}
     menu_order = {slug: index for index, slug in enumerate(MENU_ORDER)}
     return sorted(
         REGISTRY.values(),
-        key=lambda p: (category_order.get(p.category, 99), menu_order.get(p.slug, 99)),
+        key=lambda p: (menu_order.get(p.slug, 99),
+                       category_order.get(p.category, 99)),
     )
 
 

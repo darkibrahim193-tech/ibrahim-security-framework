@@ -20,7 +20,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
-USER_AGENT = "DARK-IBRAHIM-ISF/7.8.0 (+https://github.com/darkibrahim193-tech)"
+USER_AGENT = "DARK-IBRAHIM-ISF/7.9.0 (+https://github.com/darkibrahim193-tech)"
 
 # Characters that must never appear in a host passed to a shell command
 # (ping) or to a resolver. A leading "-" is also rejected so a target
@@ -72,7 +72,9 @@ def get_public_ip(timeout: int = 8) -> Optional[str]:
         except requests.RequestException:
             continue
     try:
-        data = session.get("https://ip-api.com/json/", timeout=timeout).json()
+        # NOTE: plain http — the ip-api.com free tier returns HTTP 403
+        # for HTTPS (see IP_API_URL above).
+        data = session.get("http://ip-api.com/json/", timeout=timeout).json()
         if data.get("status") == "success" and data.get("query"):
             return str(data["query"])
     except (requests.RequestException, ValueError):
@@ -80,32 +82,322 @@ def get_public_ip(timeout: int = 8) -> Optional[str]:
     return None
 
 
-def ip_api_lookup(ip: str, timeout: int = 10) -> Optional[dict]:
-    """Query ip-api.com for one IP; returns the JSON dict or None.
+#: PRIMARY provider — ipwho.is, free, no API key, HTTPS works on the
+#: free tier (1,000 requests/day per client IP; over the limit it
+#: answers HTTP 429 with a Retry-After header). Commercial use is
+#: allowed on the free tier. Errors such as invalid / reserved IPs
+#: come back with HTTP 200 and ``success: false`` in the body.
+IPWHOIS_URL = "https://ipwho.is/{}"
+#: FALLBACK provider — ip-api.com, free, no API key. The free tier is
+#: HTTP-ONLY: HTTPS is a paid Pro feature and answers HTTP 403 ("SSL
+#: unavailable for this endpoint"), so the fallback tries HTTPS first
+#: (the URL as documented) and, only on HTTP 403, retries once over
+#: plain HTTP. Free limit: 45 requests/minute per source IP
+#: (non-commercial use only); over the limit it answers 429, and
+#: repeatedly going over it gets the source IP banned for 1 hour.
+#: The queried IP and its geolocation are not credentials, so plain
+#: HTTP is acceptable for that one retry.
+IP_API_URL_HTTPS = "https://ip-api.com/json/{}"
+IP_API_URL_HTTP = "http://ip-api.com/json/{}"
+#: Kept for callers that only need the working free-tier URL.
+IP_API_URL = IP_API_URL_HTTP
 
-    This is the ONLY ip-api implementation in ISF — the IP tracker,
-    My IP and VPN check all share it instead of re-implementing the
-    same call. HTTPS is used so the queried IP and the returned
-    geolocation are not sent in plaintext.
+
+def _non_public_kind(address: ipaddress.IPv4Address) -> str:
+    """Name the category that makes an IPv4 address non-public.
+
+    Order matters: ``is_private`` is True for several of the other
+    categories too (link-local, unspecified, reserved), so the
+    specific categories are checked first.
+    """
+    if address.is_loopback:
+        return "loopback"
+    if address.is_link_local:
+        return "link-local"
+    if address.is_unspecified:
+        return "unspecified"
+    if address.is_multicast:
+        return "multicast"
+    if address in ipaddress.ip_network("100.64.0.0/10"):
+        return "shared (CGNAT)"
+    if address.is_reserved:
+        return "reserved"
+    if address.is_private:
+        return "private"
+    return "not public"
+
+
+def _is_public_ipv4(address: ipaddress.IPv4Address) -> bool:
+    """True only for a public IPv4 address.
+
+    Rejects private, loopback, link-local, CGNAT/shared (100.64/10),
+    reserved, multicast and unspecified addresses — geolocating one
+    of those as if it were a public IP would be a wrong result.
+    ``is_global`` already excludes most of these; the extra checks
+    (and the explicit CGNAT range) cover ipaddress versions that
+    differ on the shared address space.
+    """
+    if not address.is_global:
+        return False
+    if (address.is_private or address.is_loopback or address.is_link_local
+            or address.is_multicast or address.is_reserved
+            or address.is_unspecified):
+        return False
+    if address in ipaddress.ip_network("100.64.0.0/10"):
+        return False
+    return True
+
+
+def _normalize_ip_api(data: dict) -> dict:
+    """Normalize an ip-api.com success reply to the shared output shape.
+
+    Only keys the service actually returned are kept — in particular
+    ``hosting`` / ``proxy`` are included ONLY when present, because the
+    VPN check distinguishes "field present and false" (clean IP) from
+    "field absent" (free-tier reply, verdict unavailable).
+    """
+    normalized = {
+        "query": data.get("query"),
+        "country": data.get("country"),
+        "countryCode": data.get("countryCode"),
+        "regionName": data.get("regionName"),
+        "city": data.get("city"),
+        "zip": data.get("zip"),
+        "timezone": data.get("timezone"),
+        "isp": data.get("isp"),
+        "org": data.get("org"),
+        "as": data.get("as"),
+        "lat": data.get("lat"),
+        "lon": data.get("lon"),
+        "source": "ip-api.com",
+    }
+    for key in ("hosting", "proxy"):
+        if key in data:
+            normalized[key] = data.get(key)
+    return normalized
+
+
+def _normalize_ipwhois(data: dict) -> dict:
+    """Normalize an ipwho.is success reply to the same output shape.
+
+    ipwho.is returns ``success`` (bool), ``ip``, ``country``,
+    ``country_code``, ``region``, ``city``, ``postal``, ``latitude`` /
+    ``longitude``, ``timezone`` as an object with ``id``, and ISP / org /
+    ASN under ``connection``. It has no hosting/proxy fields, so those
+    keys are omitted (same meaning as the free-tier ip-api reply).
+    """
+    connection = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+    timezone = data.get("timezone")
+    timezone_id = timezone.get("id") if isinstance(timezone, dict) else timezone
+    asn = connection.get("asn")
+    as_text = None
+    if isinstance(asn, dict):
+        as_text = "AS{} {}".format(asn.get("asn"), asn.get("name") or "").strip()
+    elif asn is not None:
+        as_text = "AS{}".format(asn)
+    return {
+        "query": data.get("ip"),
+        "country": data.get("country"),
+        "countryCode": data.get("country_code"),
+        "regionName": data.get("region"),
+        "city": data.get("city"),
+        "zip": data.get("postal"),
+        "timezone": timezone_id,
+        "isp": data.get("isp") or connection.get("isp"),
+        "org": data.get("org") or connection.get("org"),
+        "as": as_text,
+        "lat": data.get("latitude"),
+        "lon": data.get("longitude"),
+        "source": "ipwho.is",
+    }
+
+
+def _is_dns_error(exc: BaseException) -> bool:
+    """True when an exception chain contains a DNS resolution failure."""
+    seen: Optional[BaseException] = exc
+    visited: set[int] = set()
+    while seen is not None and id(seen) not in visited:
+        visited.add(id(seen))
+        if isinstance(seen, socket.gaierror):
+            return True
+        seen = getattr(seen, "__cause__", None) or getattr(seen, "__context__", None)
+    message = str(exc)
+    return "Name or service not known" in message or "getaddrinfo" in message
+
+
+def _fetch_ip_json(
+    session: requests.Session, url: str, timeout: int, service: str,
+) -> tuple[Optional[dict], Optional[dict]]:
+    """GET one IP-lookup URL. Returns ``(data, error)`` — exactly one is set.
+
+    ``data`` is the normalized lookup dict on success. ``error`` is a
+    structured diagnostic ``{"reason", "detail"}`` with reason one of:
+    ``dns`` (name resolution failed), ``connection`` (could not connect),
+    ``timeout``, ``rejected`` (HTTP 403), ``rate_limited`` (HTTP 429),
+    ``http`` (other non-200 status), ``invalid_json``, ``api_fail``
+    (the service answered but refused the lookup, with its message) or
+    ``invalid_reply`` (a JSON object was not returned). Failures are
+    never silently swallowed — the caller gets the reason.
+    """
+    try:
+        response = session.get(url, timeout=timeout)
+    except requests.exceptions.Timeout:
+        return None, {
+            "reason": "timeout",
+            "detail": "Request to {} timed out after {}s.".format(service, timeout),
+        }
+    except requests.exceptions.ConnectionError as exc:
+        if _is_dns_error(exc):
+            return None, {
+                "reason": "dns",
+                "detail": "Could not resolve {} (DNS failure). "
+                          "Check the DNS settings and try again.".format(service),
+            }
+        return None, {
+            "reason": "connection",
+            "detail": "Could not connect to {} (no route / connection refused). "
+                      "Check the internet connection.".format(service),
+        }
+    except requests.RequestException as exc:
+        return None, {
+            "reason": "connection",
+            "detail": "Request to {} failed: {}.".format(service, exc),
+        }
+    if response.status_code == 403:
+        return None, {
+            "reason": "rejected",
+            "detail": "{} rejected the request (HTTP 403). The service refused "
+                      "this request — it is not a connection problem.".format(service),
+        }
+    if response.status_code == 429:
+        retry_after = None
+        try:
+            retry_after = response.headers.get("Retry-After")
+        except Exception:
+            retry_after = None
+        detail = "{} rate-limited the request (HTTP 429).".format(service)
+        if retry_after:
+            detail += " Retry after {}s.".format(retry_after)
+        detail += " Wait and try again."
+        return None, {"reason": "rate_limited", "detail": detail}
+    if response.status_code != 200:
+        return None, {
+            "reason": "http",
+            "detail": "{} returned HTTP {}.".format(service, response.status_code),
+        }
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, {
+            "reason": "invalid_json",
+            "detail": "{} returned a response that is not valid JSON.".format(service),
+        }
+    if not isinstance(payload, dict):
+        return None, {
+            "reason": "invalid_reply",
+            "detail": "{} returned an unexpected response (not a JSON object).".format(service),
+        }
+    if service == "ip-api.com":
+        if payload.get("status") != "success":
+            return None, {
+                "reason": "api_fail",
+                "detail": "ip-api.com refused the lookup: {}.".format(
+                    payload.get("message") or "status={}".format(payload.get("status"))),
+            }
+        return _normalize_ip_api(payload), None
+    # ipwho.is
+    if payload.get("success") is not True:
+        return None, {
+            "reason": "api_fail",
+            "detail": "ipwho.is refused the lookup: {}.".format(
+                payload.get("message") or "success=false"),
+        }
+    return _normalize_ipwhois(payload), None
+
+
+def ip_api_lookup_detailed(ip: str, timeout: int = 10) -> dict:
+    """Look up one IPv4 address and return a structured result::
+
+        {"data": <normalized dict> | None,
+         "source": "ipwho.is" | "ip-api.com" | None,
+         "error": {"reason": ..., "detail": ...} | None}
+
+    Provider order (MD's specification):
+    1. PRIMARY: ipwho.is over HTTPS (free, no key, 1,000 req/day).
+    2. FALLBACK: ip-api.com — HTTPS first; on HTTP 403 retry ONCE over
+       plain HTTP, because the ip-api.com free tier is HTTP-only
+       (HTTPS is a paid Pro feature). No provider is hammered: on a
+       429 the other provider is tried once, then the lookup stops
+       and reports the Retry-After value when the provider sent one.
+
+    The input must be a PUBLIC IPv4 address — private, loopback,
+    link-local, CGNAT, reserved, multicast and unspecified addresses
+    are rejected before any request (reason ``not_public``), so a
+    local IP is never reported as a public geolocation result.
+    ``data`` is None only when both providers failed; ``error`` then
+    explains why (not-public, DNS, connection, timeout, HTTP 403,
+    rate limit, bad JSON or the provider's own refusal) instead of
+    the old misleading "no internet?". No API keys are used.
+    """
+    if not is_valid_ipv4(ip):
+        return {
+            "data": None, "source": None,
+            "error": {"reason": "invalid_ip",
+                      "detail": "Not a valid IPv4 address: {}".format(ip)},
+        }
+    address = ipaddress.ip_address(ip)
+    if not _is_public_ipv4(address):
+        return {
+            "data": None, "source": None,
+            "error": {"reason": "not_public",
+                      "detail": "{} is not a public IP address ({}). "
+                                "Geolocation only works for public IPs.".format(
+                                    ip, _non_public_kind(address))},
+        }
+    session = get_session(timeout=timeout, retries=1)
+    data, error = _fetch_ip_json(
+        session, IPWHOIS_URL.format(ip), timeout, "ipwho.is")
+    if data is not None:
+        return {"data": data, "source": "ipwho.is", "error": None}
+    primary_error = error
+    fb_data, fb_error = _fetch_ip_json(
+        session, IP_API_URL_HTTPS.format(ip), timeout, "ip-api.com")
+    if fb_data is None and fb_error and fb_error.get("reason") == "rejected":
+        # Free tier is HTTP-only: HTTPS answered 403, retry once over HTTP.
+        fb_data, fb_error = _fetch_ip_json(
+            session, IP_API_URL_HTTP.format(ip), timeout, "ip-api.com")
+    if fb_data is not None:
+        return {"data": fb_data, "source": "ip-api.com", "error": None}
+    detail = (primary_error or {}).get("detail") or "Lookup failed."
+    if fb_error:
+        detail += " Fallback (ip-api.com) also failed: {}".format(fb_error["detail"])
+    return {
+        "data": None, "source": None,
+        "error": {"reason": (primary_error or {}).get("reason", "lookup_failed"),
+                  "detail": detail},
+    }
+
+
+def ip_api_lookup(ip: str, timeout: int = 10) -> Optional[dict]:
+    """Look up one public IPv4 address; returns the normalized dict or None.
+
+    This is the ONLY IP-geolocation implementation in ISF — the IP
+    tracker, My IP and VPN check all share it instead of
+    re-implementing the same call. PRIMARY provider is ipwho.is over
+    HTTPS (free, no key); FALLBACK is ip-api.com — HTTPS first, and
+    on HTTP 403 retried once over plain HTTP, because the ip-api.com
+    free tier is HTTP-only (HTTPS is a paid Pro feature and answers
+    403). The dict's ``source`` key says which service answered.
+    Non-public IPs are rejected before any request. Use
+    ``ip_api_lookup_detailed`` when the caller needs to know WHY a
+    lookup failed.
 
     The IP is validated here (defense in depth — callers validate
     too) because it is interpolated into the request path: an
     unvalidated value could change the API path (``/``, ``?`` or
     ``..`` in the string would reach a different endpoint).
     """
-    if not is_valid_ipv4(ip):
-        return None
-    session = get_session(timeout=timeout, retries=1)
-    try:
-        response = session.get(
-            "https://ip-api.com/json/{}".format(ip), timeout=timeout
-        )
-        data = response.json()
-    except (requests.RequestException, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get("status") != "success":
-        return None
-    return data
+    return ip_api_lookup_detailed(ip, timeout=timeout)["data"]
 
 
 # ---------------------------------------------------------------------------
@@ -349,12 +641,16 @@ def safe_fetch(
     * At most ``max_redirects`` hops; the total wall time is bounded
       by ``2 * timeout`` seconds (a per-hop deadline across the chain).
     * The response body is capped at ``max_bytes`` (default 1 MB).
+    * The redirect chain is recorded on the returned response as
+      ``response.isf_redirect_chain`` — a list of ``{"url", "status"}``
+      entries, one per hop, final hop included.
     * Raises ``SSRFBlockedError`` when a URL is refused, and lets
       ``requests`` exceptions propagate for connection/timeout errors.
     """
     current = _validate_fetch_url(url, allow_private=allow_private)
     deadline = time.monotonic() + max(1, timeout) * 2
     hops = 0
+    chain: list[dict[str, object]] = []  # one {"url", "status"} per hop
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -369,6 +665,7 @@ def safe_fetch(
             stream=True,
             headers=headers,
         )
+        chain.append({"url": current, "status": response.status_code})
         location = response.headers.get("Location") if response.headers else None
         if (
             follow_redirects
@@ -393,6 +690,7 @@ def safe_fetch(
                 pass
             continue
         _read_capped(response, max_bytes)
+        response.isf_redirect_chain = chain
         return response
 
 
@@ -474,38 +772,78 @@ def normalize_domain(domain: str) -> str:
 def parse_port_range(spec: str) -> list[int]:
     """Parse a port specification into a sorted, de-duplicated list.
 
-    Accepted forms: ``"80"``, ``"22,80,443"``, ``"1-1000"`` and any
-    combination such as ``"22,80,443,8000-8010"``. Raises ValueError
-    for out-of-range ports (1-65535), reversed ranges or bad input.
+    Accepted forms: ``"80"`` (one port), ``"22,80,443"`` (a list),
+    ``"1-1000"`` (a range) and any combination such as
+    ``"22,80,443,8000-8010"``. Note: ``"1000"`` means only port 1000;
+    use ``"1-1000"`` for ports 1 to 1000. Raises ValueError with a
+    message that names the bad input and shows the correct format.
     """
-    if not spec or not isinstance(spec, str):
-        raise ValueError("Port specification must be a non-empty string.")
+    if not spec or not isinstance(spec, str) or not spec.strip():
+        raise ValueError(
+            "No ports given. Enter ports like '443' (one port), "
+            "'1-1000' (ports 1 to 1000), '22,80,443' (a list) or "
+            "'top100'."
+        )
     ports: set[int] = set()
     for part in spec.split(","):
         part = part.strip()
         if not part:
-            continue
+            raise ValueError(
+                "Empty port in '{}'. Use commas between ports, e.g. "
+                "'22,80,443' (not '80,,443').".format(spec)
+            )
         if "-" in part:
             start_s, _, end_s = part.partition("-")
+            start_s, end_s = start_s.strip(), end_s.strip()
+            if not start_s:
+                raise ValueError(
+                    "Invalid port range '{}': the start port is missing. "
+                    "Use 'start-end', e.g. '1-1000'.".format(part)
+                )
+            if not end_s:
+                raise ValueError(
+                    "Invalid port range '{}': the end port is missing. "
+                    "Use 'start-end', e.g. '1-1000'.".format(part)
+                )
             try:
                 start, end = int(start_s), int(end_s)
             except ValueError:
-                raise ValueError("Invalid port range: '{}'.".format(part)) from None
+                raise ValueError(
+                    "Invalid port range '{}'. Use 'start-end' with numbers "
+                    "1-65535, e.g. '1-1000'.".format(part)
+                ) from None
             if not (1 <= start <= 65535 and 1 <= end <= 65535):
-                raise ValueError("Ports must be between 1 and 65535.")
+                raise ValueError(
+                    "Port range '{}' is out of range. Ports must be "
+                    "1-65535, e.g. '1-1000'.".format(part)
+                )
             if start > end:
-                raise ValueError("Invalid port range: '{}'.".format(part))
+                raise ValueError(
+                    "Port range '{}' is reversed (start {} is greater than "
+                    "end {}). Use '{}-{}' for ports {} to {}.".format(
+                        part, start, end, end, start, end, start
+                    )
+                )
             ports.update(range(start, end + 1))
         else:
             try:
                 port = int(part)
             except ValueError:
-                raise ValueError("Invalid port: '{}'.".format(part)) from None
+                raise ValueError(
+                    "Invalid port '{}'. Enter a number 1-65535, e.g. "
+                    "'443'.".format(part)
+                ) from None
             if not 1 <= port <= 65535:
-                raise ValueError("Ports must be between 1 and 65535.")
+                raise ValueError(
+                    "Port {} is out of range. Ports must be 1-65535, "
+                    "e.g. '443'.".format(port)
+                )
             ports.add(port)
     if not ports:
-        raise ValueError("No valid ports found in '{}'.".format(spec))
+        raise ValueError(
+            "No valid ports found in '{}'. Enter ports like '443', "
+            "'1-1000' or '22,80,443'.".format(spec)
+        )
     return sorted(ports)
 
 

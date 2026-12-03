@@ -1,4 +1,4 @@
-"""Tests for ISF v7.8.0 Android Security & Malware Intelligence.
+"""Tests for ISF v7.9.0 Android Security & Malware Intelligence.
 
 Covers the seven new engines (isf/android/*) and their plugin
 wrappers (isf/plugins/android.py), plus the 32-tool registry and
@@ -656,7 +656,7 @@ ANDROID_SLUGS = (
 
 
 def test_android_tools_registered_in_new_category():
-    assert len(get_plugins()) == 32
+    assert len(get_plugins()) == 41
     for slug in ANDROID_SLUGS:
         plugin = get_plugin(slug)
         assert plugin is not None, slug
@@ -672,7 +672,7 @@ def test_android_cli_flags_all_defined():
 def test_list_flag_includes_android_tools(capsys):
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
-    assert "ISF v7.8.0" in out
+    assert "ISF v7.9.0" in out
     for slug in ANDROID_SLUGS:
         assert slug in out
 
@@ -822,5 +822,5 @@ def test_cli_quarantine_list_empty(_isolated_config, tmp_path, capsys):
     assert "Samples" in capsys.readouterr().out
 
 
-def test_version_is_7_8_0():
-    assert __version__ == "7.8.0"
+def test_version_is_7_9_0():
+    assert __version__ == "7.9.0"

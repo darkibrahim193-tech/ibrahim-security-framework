@@ -78,6 +78,22 @@ class TestPortRangeParser:
         assert len(ports) == 1000
         assert ports[0] == 1 and ports[-1] == 1000
 
+    def test_single_port_1000_is_one_port_not_a_range(self):
+        """"1000" means only port 1000 — not ports 1-1000."""
+        assert parse_port_range("1000") == [1000]
+
+    def test_mixed_range_and_list(self):
+        assert parse_port_range("22,80,443,8000-8010") == [
+            22, 80, 443, 8000, 8001, 8002, 8003, 8004, 8005,
+            8006, 8007, 8008, 8009, 8010,
+        ]
+
+    def test_duplicates_deduped(self):
+        assert parse_port_range("80,80,443") == [80, 443]
+
+    def test_whitespace_tolerated(self):
+        assert parse_port_range(" 22 , 80 ") == [22, 80]
+
     def test_rejects_out_of_range(self):
         with pytest.raises(ValueError):
             parse_port_range("0")
@@ -86,9 +102,21 @@ class TestPortRangeParser:
         with pytest.raises(ValueError):
             parse_port_range("1-70000")
 
+    def test_rejects_out_of_range_with_message_naming_the_port(self):
+        with pytest.raises(ValueError, match="Port 0 is out of range"):
+            parse_port_range("0")
+        with pytest.raises(ValueError, match="Port 65536 is out of range"):
+            parse_port_range("65536")
+        with pytest.raises(ValueError, match="99999-100000.*out of range"):
+            parse_port_range("99999-100000")
+
     def test_rejects_reversed_range(self):
         with pytest.raises(ValueError):
             parse_port_range("100-1")
+
+    def test_reversed_range_message_names_the_fix(self):
+        with pytest.raises(ValueError, match="reversed.*Use '1-1000'"):
+            parse_port_range("1000-1")
 
     def test_rejects_garbage(self):
         with pytest.raises(ValueError):
@@ -97,6 +125,16 @@ class TestPortRangeParser:
             parse_port_range("")
         with pytest.raises(ValueError):
             parse_port_range("80-")
+
+    def test_rejects_garbage_with_helpful_messages(self):
+        with pytest.raises(ValueError, match="Invalid port 'abc'"):
+            parse_port_range("abc")
+        with pytest.raises(ValueError, match="No ports given"):
+            parse_port_range("")
+        with pytest.raises(ValueError, match="end port is missing"):
+            parse_port_range("1-")
+        with pytest.raises(ValueError, match="Empty port in '80,,443'"):
+            parse_port_range("80,,443")
 
 
 class TestUrlAndDomain:

@@ -1,4 +1,4 @@
-"""ISF Android Security & Malware Intelligence (v7.8.0).
+"""ISF Android Security & Malware Intelligence (v7.9.0).
 
 Seven defensive tools, built on the independent engines in
 ``isf/android/``. Everything here is static, offline analysis of

@@ -219,6 +219,8 @@ def run_mac_lookup(ctx: ToolContext) -> Optional[ToolResult]:
     if not MAC_RE.match(mac):
         ctx.console.print("[red][!] Invalid MAC format. Use AA:BB:CC:DD:EE:FF[/red]")
         return None
+    if not ctx.confirm_authorization(mac):
+        return None
     oui = mac.upper().replace("-", ":")[:8]
     ctx.console.print("[cyan][*] Looking up vendor ...[/cyan]")
     session = get_session(timeout=ctx.timeout)
@@ -303,7 +305,7 @@ PLUGINS = [
            run_base64, ["--mode", "--text"]),
     Plugin("mac-lookup", "MAC Address Lookup", "Security Utilities",
            "Look up the vendor of a MAC address (OUI).",
-           run_mac_lookup, ["-t/--target"]),
+           run_mac_lookup, ["-t/--target"], requires_authorization=True),
     Plugin("hash-id", "Hash Identifier", "Security Utilities",
            "Identify a hash type (MD5, SHA-1, SHA-256, bcrypt, Argon2...).",
            run_hash_id, ["--hash"]),

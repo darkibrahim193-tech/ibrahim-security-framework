@@ -61,7 +61,7 @@ def test_version_flag(capsys):
         main(["--version"])
     assert excinfo.value.code == 0
     assert "ISF {}".format(__version__) in capsys.readouterr().out
-    assert __version__ == "7.8.0"
+    assert __version__ == "7.9.0"
 
 
 @pytest.mark.parametrize("latest,current,expected", [
@@ -83,7 +83,7 @@ def test_is_newer_version(latest, current, expected):
 
 
 def test_check_for_updates_ignores_older_release(monkeypatch, capsys):
-    """The live GitHub release is still v7.0.0 — running v7.8.0 must
+    """The live GitHub release is still v7.0.0 — running v7.9.0 must
     NOT print a bogus 'newer version available' notice."""
     from tests.conftest import FakeResponse
 
@@ -102,7 +102,7 @@ def test_check_for_updates_announces_newer_release(monkeypatch, capsys):
     from tests.conftest import FakeResponse
 
     def fake_get(url, **kwargs):
-        return FakeResponse(text='{"tag_name": "v7.8.1"}', url=url)
+        return FakeResponse(text='{"tag_name": "v7.9.1"}', url=url)
 
     monkeypatch.setattr("isf.main.requests.get", fake_get)
     from isf.main import check_for_updates
@@ -110,13 +110,13 @@ def test_check_for_updates_announces_newer_release(monkeypatch, capsys):
     check_for_updates()
     out = capsys.readouterr().out
     assert "newer ISF version" in out
-    assert "v7.8.1" in out
+    assert "v7.9.1" in out
 
 
-def test_list_flag_lists_32_tools(capsys):
+def test_list_flag_lists_41_tools(capsys):
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
-    assert "ISF v7.8.0" in out
+    assert "ISF v7.9.0" in out
     for plugin in get_plugins():
         assert plugin.slug in out
 
@@ -256,22 +256,32 @@ def test_menu_runs_a_tool_and_quits(monkeypatch, capsys, _isolated_config, _no_u
 
 
 def test_menu_redtiger_style_category_boxes(capsys):
-    """32 tools are shown as one HEAVY-bordered box per category.
+    """41 tools are shown as one HEAVY-bordered box per category.
 
     RedTiger-style: Network Scanner, OSINT, Web Utilities, Security
     Utilities, System Info and Android Security (shortened on screen
     from the full category name) each get their own box, laid out in
-    columns on a wide terminal. The number map is unchanged
-    (01-32, Exit is 33 in the last box).
+    columns on a wide terminal. The number map is unchanged for the
+    original tools (01-32), the new tools are 33-38, the network
+    tools are 39-41 and Exit is 42 in the last box.
     """
     plugins = get_plugins()
-    assert len(plugins) == 32
+    assert len(plugins) == 41
     number_map = show_menu(plugins, {"accent": "red"})
-    assert len(number_map) == 32
+    assert len(number_map) == 41
     assert number_map["01"].name == "IP Pinger"
     assert number_map["16"].name == "Open Redirect Checker"
     assert number_map["17"].name == "MD5 Hash Generator"
     assert number_map["32"].name == "Malware Sample Quarantine"
+    assert number_map["33"].name == "Website Vulnerability Scanner"
+    assert number_map["34"].name == "Google Dorking Query Builder"
+    assert number_map["35"].name == "Image EXIF Analyzer"
+    assert number_map["36"].name == "Instagram & Username OSINT"
+    assert number_map["37"].name == "SQLi / XSS Checker"
+    assert number_map["38"].name == "Password Strength & Hash Audit"
+    assert number_map["39"].name == "DNS Resolution Time"
+    assert number_map["40"].name == "IPv4 / IPv6 Detection"
+    assert number_map["41"].name == "Network Quality Classification"
     out = capsys.readouterr().out
     for category in ("Network Scanner", "OSINT", "Web Utilities",
                      "Security Utilities", "System Info", "Android Security"):
@@ -290,7 +300,7 @@ def test_menu_filtered_view_shows_only_matching_boxes(capsys):
     plugins = [p for p in get_plugins() if "hash" in p.name.lower()]
     assert 0 < len(plugins) <= 16
     number_map = show_menu(plugins, {"accent": "red"})
-    assert len(number_map) == 32  # full map, so old numbers still work
+    assert len(number_map) == 41  # full map, so old numbers still work
     out = capsys.readouterr().out
     assert "Security Utilities" in out
     assert "Network Scanner" not in out

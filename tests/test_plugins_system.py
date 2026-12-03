@@ -43,7 +43,9 @@ def test_safe_username_returns_real_user():
 
 def _patch_ip(monkeypatch, data):
     monkeypatch.setattr("isf.plugins.system.get_public_ip", lambda: "203.0.113.42")
-    monkeypatch.setattr("isf.plugins.system.ip_api_lookup", lambda ip, timeout=5: data)
+    monkeypatch.setattr(
+        "isf.plugins.system.ip_api_lookup_detailed",
+        lambda ip, timeout=5: {"data": data, "source": "ip-api.com", "error": None})
 
 
 def _base_data(**overrides):
@@ -91,5 +93,14 @@ def test_vpn_check_no_public_ip(monkeypatch):
 
 def test_vpn_check_lookup_failure(monkeypatch):
     monkeypatch.setattr("isf.plugins.system.get_public_ip", lambda: "203.0.113.42")
-    monkeypatch.setattr("isf.plugins.system.ip_api_lookup", lambda ip, timeout=5: None)
-    assert run_vpn_check(make_ctx()) is None
+    monkeypatch.setattr(
+        "isf.plugins.system.ip_api_lookup_detailed",
+        lambda ip, timeout=5: {"data": None, "source": None, "error": {
+            "reason": "rate_limited",
+            "detail": "ip-api.com rate-limited the request (HTTP 429). "
+                      "Wait a minute and try again."}})
+    ctx = make_ctx()
+    assert run_vpn_check(ctx) is None
+    output = ctx.console.file.getvalue()
+    assert "429" in output
+    assert "no internet" not in output

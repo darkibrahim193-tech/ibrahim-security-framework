@@ -1,4 +1,4 @@
-"""ISF v7.8.0 PREMIUM EDITION — interactive menu and CLI entry point.
+"""ISF v7.9.0 PREMIUM EDITION — interactive menu and CLI entry point.
 
 * No arguments: the interactive menu (banner, search, help, themes).
 * ``isf --list``: list every tool.
@@ -93,19 +93,24 @@ def show_menu(plugins: list[Plugin], theme: dict[str, str]) -> dict[str, Plugin]
     stack instead of squeezing into 3 unreadable columns, so long
     tool names are never cut. Numbers are the stable 01..NN
     positions of the full plugin list, so a filtered view still
-    accepts the same numbers. Exit (33) sits at the bottom of the
+    accepts the same numbers. Exit (39) sits at the bottom of the
     last box.
     """
     full = get_plugins()
     full_numbers = {plugin.slug: str(i + 1).zfill(2) for i, plugin in enumerate(full)}
 
-    # Group the displayed plugins by category, keeping their order.
+    # Group the displayed plugins by category, keeping first-seen
+    # category order. Plugins of one category are merged into a
+    # single box even when they are not adjacent in menu order
+    # (the v7.9.0 tools are appended as 33-38, after the Android
+    # tools, so OSINT / Web / Security occur twice in the list).
     grouped: list[tuple[str, list[Plugin]]] = []
+    by_category: dict[str, list[Plugin]] = {}
     for plugin in plugins:
-        if grouped and grouped[-1][0] == plugin.category:
-            grouped[-1][1].append(plugin)
-        else:
-            grouped.append((plugin.category, [plugin]))
+        if plugin.category not in by_category:
+            by_category[plugin.category] = []
+            grouped.append((plugin.category, by_category[plugin.category]))
+        by_category[plugin.category].append(plugin)
 
     # Short display title: the full Android category name is too long
     # for a 3-column box, so it is shortened on screen only.
@@ -166,12 +171,16 @@ def show_help(theme: dict[str, str]) -> None:
             "  Reports are saved in ~/.isf/reports/\n\n"
             "[bold]CLI examples[/bold]\n"
             "  isf --list\n"
-            "  isf --tool port-scan -t example.com --ports 1-1000 --json\n"
-            "  isf --tool dns-lookup -t example.com\n"
+            "  isf --tool port-scan -t example.com --ports 1-1000 --json --authorize\n"
+            "  isf --tool dns-lookup -t example.com --authorize\n"
             "  isf --tool hash-id --hash 5d41402abc4b2a76b9719d911017c592\n"
             "  isf --tool jwt-decode --token <token>\n"
             "  isf --tool apk-analyze --file sample.apk\n"
             "  isf --tool rat-detect --file sample.apk\n"
+            "  isf --tool vuln-scan -t example.com --authorize\n"
+            "  isf --tool dorking -t example.com --keyword admin\n"
+            "  isf --tool exif-analyze --file photo.jpg\n"
+            "  isf --tool pass-audit --text 'MyPass123!'\n"
             "  isf --tool c2-ioc -t evil.example.com\n"
             "  isf --tool quarantine --file sample.apk --mode quarantine\n\n"
             "[dim]{}[/dim]".format(DISCLAIMER),
@@ -270,7 +279,7 @@ def ensure_consent(cfg: dict) -> bool:
 
 
 def _parse_version(tag: str) -> Optional[tuple[int, ...]]:
-    """Parse a dotted version tag (e.g. "v7.8.0" or "7.8.0") into ints.
+    """Parse a dotted version tag (e.g. "v7.9.0" or "7.9.0") into ints.
 
     Returns None for anything that is not a plain dotted-number
     version, so a weird tag can never be treated as an update.
@@ -346,8 +355,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-private", action="store_true",
                         help="Allow private/loopback targets (local testing only; "
                              "disables SSRF protection for this run)")
+    parser.add_argument("--authorize", action="store_true",
+                        help="Confirm you have authorization to test the target. "
+                             "Required for tools that contact an external target "
+                             "(network, OSINT and web tools).")
     parser.add_argument("--banner", action="store_true",
                         help="Port-scan: grab service banners")
+    parser.add_argument("--cafile", metavar="FILE",
+                        help="Port-scan HTTPS: extra CA bundle for a local/self-signed test server "
+                             "(TLS verification stays ON; this only adds a trusted CA)")
+    parser.add_argument("--connect-timeout", metavar="SECONDS", type=float,
+                        help="Port-scan: connect timeout in seconds (default 2.0)")
+    parser.add_argument("--read-timeout", metavar="SECONDS", type=float,
+                        help="Port-scan: banner read timeout in seconds (default 2.0)")
     parser.add_argument("--wordlist", metavar="FILE",
                         help="Subdomain finder: custom wordlist file")
     parser.add_argument("--file", metavar="FILE",
@@ -366,6 +386,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Base64 mode: 1/encode or 2/decode")
     parser.add_argument("--length", metavar="N",
                         help="Password length for password-gen (8-64)")
+    parser.add_argument("--keyword", metavar="WORD",
+                        help="Keyword for dorking (Google Dorking Query Builder)")
     parser.add_argument("--json", action="store_true",
                         help="Save the result as a JSON report")
     parser.add_argument("--html", action="store_true",
@@ -404,7 +426,19 @@ def validate_plugin_cli_flags(parser: argparse.ArgumentParser) -> list[str]:
 
 
 def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
-    """Run one plugin in CLI mode. Returns the process exit code."""
+    """Run one plugin in CLI mode. Returns the process exit code.
+
+    A tool that contacts an external target (``requires_authorization``)
+    refuses to run without ``--authorize`` — exit code 1 with a clear
+    message. Local tools need no flag.
+    """
+    if plugin.requires_authorization and not getattr(args, "authorize", False):
+        console.print(
+            "[red][!] '{}' contacts an external target. Re-run with "
+            "--authorize to confirm you have authorization to test "
+            "it.[/red]".format(plugin.slug)
+        )
+        return 1
     options = {
         "ports": args.ports,
         "top100": args.top100,
@@ -416,7 +450,11 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "text": args.text,
         "mode": args.mode,
         "length": args.length,
+        "keyword": args.keyword,
         "allow_private": args.allow_private,
+        "cafile": getattr(args, "cafile", None),
+        "connect_timeout": getattr(args, "connect_timeout", None),
+        "read_timeout": getattr(args, "read_timeout", None),
         "file": args.file,
         "ioc_file": args.ioc_file,
         "quarantine_dir": args.quarantine_dir,

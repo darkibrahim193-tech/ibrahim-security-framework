@@ -2,13 +2,13 @@
 
 <img src="logo.jpg" alt="DARK IBRAHIM Logo" width="400">
 
-# IBRAHIM SECURITY FRAMEWORK (ISF) v7.8.0 PREMIUM EDITION
+# IBRAHIM SECURITY FRAMEWORK (ISF) v7.9.0 PREMIUM EDITION
 
 **Terminal Cybersecurity Toolkit — 32 Tools, CLI + Menu, Reports**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-7.8.0-red)
+![Version](https://img.shields.io/badge/version-7.9.0-red)
 ![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
 [![CI](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml)
 ![Role](https://img.shields.io/badge/role-Cyber%20Security%20Expert-orange)
@@ -27,7 +27,7 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What is ISF?
 
-**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 7.8.0 PREMIUM EDITION packs **32 fully working tools** across 6 categories into one clean menu — network scanning, OSINT, web utilities, security utilities, system info and Android Security & Malware Intelligence — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT report export, themes, menu search and a plugin system that discovers new tools automatically.
+**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 7.9.0 PREMIUM EDITION packs **41 fully working tools** across 6 categories into one clean menu — network scanning, OSINT, web utilities, security utilities, system info and Android Security & Malware Intelligence — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT report export, themes, menu search and a plugin system that discovers new tools automatically.
 
 > **Authorized testing only.** Use ISF only on systems you own or are authorized to test. DARK IBRAHIM is not responsible for any misuse.
 
@@ -44,7 +44,33 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection (v5.0.2)** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, redirects are re-validated, responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 448 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 603 automated tests (pytest) + GitHub Actions CI
+
+## What's new in v7.9.0
+
+Six new ethical power tools (38 total, Exit is now 39) plus three network tools (41 total, Exit is now 42). All defensive / authorized-testing only — nothing here attacks anyone or fakes a result.
+
+- **Website Vulnerability Scanner** (`vuln-scan`): version-aware technology detection plus a real NVD CVE lookup (8s pause between NVD calls, public rate limit). Score 0-100 + grade A+-F. Listed CVEs are candidates from NVD keyword search, not proof — confirm they apply to the exact version.
+- **Google Dorking Query Builder** (`dorking`): builds Google dork queries (`site:`, `filetype:`, `inurl:`, `intitle:`) and search links for a domain + optional keyword. It never scrapes Google.
+- **Image EXIF Analyzer** (`exif-analyze`): reads EXIF/GPS metadata from a local image file with the standard library only (no upload, no Pillow needed) and scores the privacy risk. Warns that GPS data is sensitive.
+- **Instagram & Username OSINT** (`username-osint`): checks a username on public profiles (GitHub, GitLab, X, Instagram, Reddit, YouTube, TikTok) with no login and no private data. A platform that blocks the check is reported as blocked, never guessed.
+- **SQLi / XSS Checker** (`sqli-xss`): non-destructive probes (DB-error trigger, reflected-token test) for authorized targets only. Reports candidates with evidence, never exploits, exfiltrates or deletes anything.
+- **Password Strength & Hash Audit** (`pass-audit`): fully offline entropy/strength estimate and a dictionary check of your own hash against a small built-in common-password list. Your password is never printed in full and nothing leaves the machine.
+
+The original 01-32 tool numbers are unchanged; the new tools are 33-38, and the network tools are 39-41 (Exit is now 42).
+
+- **Port Scanner: protocol-aware banner grabbing**: open ports now report a real banner per protocol — HTTP sends a minimal HEAD (limited GET only when HEAD gives nothing, reads capped at 4 KB), HTTPS does a TLS handshake with certificate verification ON (TLS version + certificate subject/issuer/expiry extracted; a bad cert is rejected, a local CA can be trusted with `--cafile`), SSH reads the server identification line, FTP/SMTP/POP3/IMAP read the server greeting, other ports keep the passive read. Every port shows a banner status (Banner Retrieved / No Banner Returned / Timeout / Protocol Mismatch / Connection Closed) plus Protocol and Response Status columns, and the summary counts are unchanged. An empty banner is never treated as proof of insecurity. Timeouts are configurable (`--connect-timeout`, `--read-timeout`).
+
+
+- **DNS Resolution Time** (`dns-timing`): times real DNS queries (3 samples, cache disabled) in milliseconds, per-query times + average, and names the resolver used (system or fallback; falls back to timing the system stub resolver, and says so, where direct DNS is blocked).
+- **IPv4 / IPv6 Detection** (`ip-version`): lists the real IPv4 and IPv6 addresses a host resolves to, says dual-stack / IPv4-only / IPv6-only, and tests which protocol is actually reachable (TCP 443, then 80).
+- **Network Quality Classification** (`net-quality`): measures real latency (ICMP ping, 4 samples; TCP connect timing when ping is unavailable) and packet loss, then grades Excellent / Good / Fair / Poor with the thresholds printed next to the grade — never a grade with no data behind it.
+- **Port Scanner fix**: the prompt now explains in one place that "1000" means only port 1000 and "1-1000" means ports 1 to 1000; the parsed port list is shown before scanning; bad input is rejected with a message naming the problem and the correct format; each port is now reported as open / closed / filtered / unreachable / unknown (from the connect errno — never guessed); the summary counts are in the printed summary and in the ToolResult, so JSON, HTML and TXT reports all carry them. Banner grabbing is still open-ports only.
+- **Vulnerability Scanner fix**: NVD lookups now use a no-retry session — on a shared IP NVD rate-limits (HTTP 429) and retrying stalled the scan for minutes; a rate-limited NVD is now reported honestly as "unavailable" and the scan finishes.
+
+
+- **Authorization prompt (MD's request)**: every tool that contacts an external target now asks first. In the menu, before the tool runs, ISF asks "[?] Do you have authorization to test <target>? (y/n): " — answering anything but y/yes aborts that tool and returns to the menu. In CLI mode the same tools refuse to run without `--authorize` (exit code 1). Purely local tools (MD5, SHA-256, Password Generator, Base64, Hash Identifier, JWT Decoder, System Info, Password Audit, EXIF Analyzer, Dorking Builder and the Android file-analysis tools) need no prompt and no flag. This is in addition to the existing first-run consent, not a replacement.
+
 
 ## What's new in v7.8.0
 
@@ -57,7 +83,7 @@ Website   : https://darkibrahim193-tech.github.io/
   - **Android Forensic Log Analysis** (`forensic-log`) — parses logcat/syslog logs, flags suspicious events, builds a timeline and preserves evidence metadata (SHA-256, line count, time range).
   - **Malware Sample Quarantine** (`quarantine`) — safely isolates a sample (copy by default, SHA-256 verified, audit-logged) with list / verify / restore controls. Quarantined files are never executed.
 - **No new dependencies** — the Android subsystem uses only the Python standard library.
-- **Version 7.8.0 everywhere**; ISF stays completely free (MIT) through v8.0.8 — no paid tiers, no license activation, no feature restrictions.
+- **Version 7.9.0 everywhere**; ISF stays completely free (MIT) through v8.0.8 — no paid tiers, no license activation, no feature restrictions.
 - **Tests expanded from 350 to 416** (66 new Android tests + registry updates).
 
 ## Security hardening (2026-12-03, same 7.8.0 release)
@@ -81,8 +107,8 @@ A full audit of the v7.8.0 code found and fixed 7 issues (full report: `docs/sec
 | 01 | IP Pinger | Network Scanner | Ping a host (ICMP + TCP fallback), input validated against injection |
 | 02 | Port Scanner | Network Scanner | Custom ranges, top-100/top-1000, banner grabbing, progress bar |
 | 03 | DNS Lookup | Network Scanner | A/AAAA/MX/NS/TXT/CNAME/SOA + SPF & DMARC check |
-| 04 | Security Header Analyzer | Network Scanner | HSTS, CSP, XFO, XCTO, Referrer-Policy, Permissions-Policy — score 0–100, grade A–F |
-| 05 | IP Tracker | OSINT | Geolocation, ISP and map link for an IP |
+| 04 | Security Header Analyzer | Network Scanner | Final response after redirects (chain shown), documented scoring (HSTS 25, CSP 30, XFO 15, XCTO 10, Referrer-Policy 10, Permissions-Policy 10), HSTS preload as its own finding, per-header valid/weak/invalid/n/a, score 0–100, grade A–F |
+| 05 | IP Tracker | OSINT | Geolocation, ISP and map link for a public IP — ipwho.is (primary, HTTPS) + ip-api.com fallback (HTTPS, HTTP on 403), provider shown |
 | 06 | My IP Info | OSINT | Local, LAN and public IP with ISP info |
 | 07 | Phone Info | OSINT | Country, carrier, line type, timezone (`phonenumbers`) |
 | 08 | Username Search (GitHub) | OSINT | Check a username on GitHub, show profile |
@@ -110,8 +136,14 @@ A full audit of the v7.8.0 code found and fixed 7 issues (full report: `docs/sec
 | 30 | Android Device Security Audit | Android Security & Malware Intelligence | Device posture from a supplied JSON report |
 | 31 | Android Forensic Log Analysis | Android Security & Malware Intelligence | Suspicious events, timeline, evidence metadata |
 | 32 | Malware Sample Quarantine | Android Security & Malware Intelligence | Safe sample isolation (copy, SHA-256 verified) |
+| 33 | Website Vulnerability Scanner | Web Utilities | Tech detection + real NVD CVE lookup, score 0-100 + grade |
+| 34 | Google Dorking Query Builder | OSINT | Google dork queries + search links for a domain (no scraping) |
+| 35 | Image EXIF Analyzer | OSINT | EXIF/GPS metadata from a local image, privacy risk score (no upload) |
+| 36 | Instagram & Username OSINT | OSINT | Username check on public profiles, no login (blocked = reported) |
+| 37 | SQLi / XSS Checker | Web Utilities | Non-destructive SQLi/XSS probes for authorized targets, candidates only |
+| 38 | Password Strength & Hash Audit | Security Utilities | Offline password strength + hash audit, common-password dictionary check |
 
-**System command:** `33` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
+**System command:** `42` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
 
 ## Installation
 
@@ -281,7 +313,7 @@ ISF-v7.8.0/
 ├── requirements-dev.txt    # pytest + coverage (development only)
 ├── logo.jpg
 ├── isf/
-│   ├── __init__.py         # VERSION = "7.8.0"
+│   ├── __init__.py         # VERSION = "7.9.0"
 │   ├── __main__.py
 │   ├── main.py             # Menu + CLI entry point
 │   ├── core/
@@ -307,7 +339,7 @@ ISF-v7.8.0/
 │       ├── system.py       # System info, VPN check
 │       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
 │       └── android.py      # 7 Android tools (menu numbers 26-32)
-├── tests/                  # pytest test suite (448 tests)
+├── tests/                  # pytest test suite (603 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -335,7 +367,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-448 automated tests — the suite runs fully offline, no network access needed.
+603 automated tests — the suite runs fully offline, no network access needed.
 
 ## Known limitations
 

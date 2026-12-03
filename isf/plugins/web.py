@@ -90,6 +90,8 @@ def run_url_scan(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
+    if not ctx.confirm_authorization(url):
+        return None
     ctx.console.print("[cyan][*] Checking {} ...[/cyan]".format(url))
     session = get_session(timeout=ctx.timeout)
     try:
@@ -137,6 +139,8 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
     base_url = base_url.rstrip("/")
+    if not ctx.confirm_authorization(base_url):
+        return None
     session = get_session(timeout=ctx.timeout)
     allow_private = bool(ctx.options.get("allow_private", False))
     random_path = "/isf-random-" + secrets.token_hex(4)
@@ -197,6 +201,8 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     domain = normalize_domain(raw)
     if not domain:
         ctx.console.print("[red][!] No domain entered.[/red]")
+        return None
+    if not ctx.confirm_authorization(domain):
         return None
     session = get_session(timeout=ctx.timeout)
     found: dict[str, dict[str, str]] = {}
@@ -283,6 +289,8 @@ def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
     if not host:
         ctx.console.print("[red][!] No domain entered.[/red]")
         return None
+    if not ctx.confirm_authorization(host):
+        return None
     ctx.console.print("[cyan][*] Fetching SSL certificate for {} ...[/cyan]".format(host))
     try:
         context = ssl.create_default_context()
@@ -335,14 +343,14 @@ def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
 PLUGINS = [
     Plugin("url-scan", "URL Scanner", "Web Utilities",
            "Check if a URL is up or down, with status and response time.",
-           run_url_scan, ["-t/--target"]),
+           run_url_scan, ["-t/--target"], requires_authorization=True),
     Plugin("admin-finder", "Admin Panel Finder", "Web Utilities",
            "Find admin panels with soft-404 filtering (fewer false positives).",
-           run_admin_finder, ["-t/--target"]),
+           run_admin_finder, ["-t/--target"], requires_authorization=True),
     Plugin("subdomain-finder", "Subdomain Finder", "Web Utilities",
            "crt.sh + wordlist subdomains, wildcard detection, de-duplicated.",
-           run_subdomain_finder, ["-t/--target", "--wordlist"]),
+           run_subdomain_finder, ["-t/--target", "--wordlist"], requires_authorization=True),
     Plugin("ssl-info", "SSL Certificate Info", "Web Utilities",
            "Certificate subject, issuer, expiry date and days left.",
-           run_ssl_info, ["-t/--target"]),
+           run_ssl_info, ["-t/--target"], requires_authorization=True),
 ]

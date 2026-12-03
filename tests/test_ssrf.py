@@ -366,15 +366,15 @@ def test_ip_api_lookup_reuses_shared_helper(monkeypatch):
             captured["url"] = url
             captured["kwargs"] = kwargs
             return FakeResponse(
-                text='{"status":"success","country":"Bangladesh","query":"8.8.8.8"}'
+                text='{"success":true,"ip":"8.8.8.8","country":"Bangladesh"}'
             )
 
     monkeypatch.setattr("isf.core.utils.get_session", lambda **kw: _FakeSession())
     data = utils.ip_api_lookup("8.8.8.8", timeout=5)
     assert data is not None
     assert data["country"] == "Bangladesh"
-    assert captured["url"].startswith("https://")
-    assert "ip-api.com" in captured["url"]
+    # Primary provider is ipwho.is over HTTPS (free tier).
+    assert captured["url"] == "https://ipwho.is/8.8.8.8"
 
 
 def test_ip_api_lookup_failure_returns_none(monkeypatch):

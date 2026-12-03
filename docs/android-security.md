@@ -1,4 +1,4 @@
-# ISF Android Security & Malware Intelligence (v7.8.0)
+# ISF Android Security & Malware Intelligence (v7.9.0)
 
 Defensive, static, offline analysis for Android security work.
 Nothing in this subsystem executes code, contacts a device, or
