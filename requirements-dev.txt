@@ -1,3 +1,7 @@
 # Development dependencies for ISF (testing only — not needed to run ISF).
 pytest>=8.0
 coverage>=7.0
+# Pillow is needed by tests/test_plugins_ethical.py only (EXIF tests build
+# real JPEG/PNG bytes with it). The EXIF tool itself is stdlib-only.
+# Pinned below 12 so Python 3.9 (still in the CI matrix) keeps working.
+Pillow>=10.0,<12
