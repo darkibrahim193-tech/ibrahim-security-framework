@@ -2,6 +2,36 @@
 
 All notable changes to the IBRAHIM SECURITY FRAMEWORK (ISF) are documented here.
 
+## [7.8.0] - 2026-12-03 - ANDROID SECURITY & MALWARE INTELLIGENCE
+
+A new defensive subsystem: **ISF ANDROID SECURITY & MALWARE INTELLIGENCE**. Seven new tools (32 total, 6 categories). All analysis is static and offline — APKs are inspected without executing them, logs and device reports are read-only, and quarantined samples are copied, never run. No new dependencies (Python standard library only). ISF stays completely free (MIT) through v8.0.8.
+
+### Added
+- **Android RAT Detection** (`rat-detect`): scores an APK's RAT/spyware indicator profile from permissions, dangerous combinations, components and package-name fragments (risk 0-100, grade A+-F). Indicators only — never proof of malware.
+- **APK Security Analysis** (`apk-analyze`): ZIP integrity, SHA-256, file inventory, plain-XML or binary-AXML (string-pool) manifest inspection, permission risk classification, certificate metadata (presence only — verification needs a keystore), debuggable / allowBackup / old target-SDK flags.
+- **Android Network Threat Monitor** (`net-monitor`): analyses supplied connection records and domains — IOC matches, suspicious ports, direct-IP connections, DGA-like high-entropy domains, suspicious TLDs.
+- **C2 Indicator Intelligence** (`c2-ioc`): matches observables (domains, IPs, SHA-256 hashes, URLs, ports) against configurable JSON IOC rules (`--ioc-file`). Bundled default rules are generic patterns + labelled examples, not a live feed.
+- **Android Device Security Audit** (`device-audit`): audits a supplied device JSON report — root indicators, ADB/developer options, screen lock, encryption, unknown sources, Android version, risky apps. Unknown fields are reported UNKNOWN, never guessed.
+- **Android Forensic Log Analysis** (`forensic-log`): parses logcat/syslog logs, flags suspicious events (root, Frida, accessibility/device-admin, exfiltration keywords), builds a timeline and preserves evidence metadata (SHA-256, line count, time range).
+- **Malware Sample Quarantine** (`quarantine`): safely isolates a sample — copy by default (move is explicit), SHA-256 verified, metadata record + append-only audit log, with list / verify / restore controls. Quarantined files are never executed.
+- **New CLI flags**: `--file` (APK/log/JSON/sample/observables), `--ioc-file`, `--quarantine-dir` (reuses existing `--mode` for the quarantine action).
+- **Docs**: `docs/android-audit.md` (repository audit), `docs/android-security.md` (module docs, usage, limitations).
+
+### Changed
+- Version bumped to 7.8.0 everywhere. Menu now has 32 tools (exit is 33); the new category "Android Security & Malware Intelligence" appears last.
+- Registry contract tests updated from 25 to 32 tools; version tests updated to 7.8.0.
+
+### Tests
+- Test suite expanded from 350 to **416 tests** (66 new Android tests covering all seven engines, plugin wrappers and CLI smoke tests). All 416 pass. Coverage was not measured (pytest-cov is not installed in the build environment).
+
+### Known limitations
+- Static, offline analysis only — no live-device access, no app install/run/remove.
+- RAT / IOC matches are indicators, not proof of malware.
+- Binary AXML manifests are analysed from the string pool only; full binary-XML attribute parsing is out of scope.
+- APK certificate presence is not signature verification.
+- Bundled IOC rules are examples/patterns, not a live threat feed.
+- Kali / Termux / NetHunter Rootless / ARM64 were NOT verified in the build environment (Python 3.12 only) — verify on your own device.
+
 ## [5.0.2] - 2026-12-02 - STABILITY, SECURITY & TESTING
 
 A stability, security, compatibility and testing upgrade of v5.0.0. No new tools, no removed tools, no changed commands. ISF stays completely free (MIT) — no paid tiers, no license activation, no feature restrictions.

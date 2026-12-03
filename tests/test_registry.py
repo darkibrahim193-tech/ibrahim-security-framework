@@ -1,7 +1,7 @@
 """Tests for the plugin registry and auto-discovery.
 
 No network calls. The registry is the source of truth for the menu
-and the CLI, so these tests guard the 25-tool contract.
+and the CLI, so these tests guard the 32-tool contract.
 """
 
 from isf.plugins import MENU_ORDER, Plugin, get_plugin, get_plugins
@@ -14,17 +14,21 @@ EXPECTED_SLUGS = {
     "md5", "sha256", "password-gen", "base64", "mac-lookup",
     "hash-id", "jwt-decode",
     "sysinfo", "vpn-check",
+    "rat-detect", "apk-analyze", "net-monitor",
+    "c2-ioc", "device-audit", "forensic-log",
+    "quarantine",
 }
 
 EXPECTED_CATEGORIES = {
     "Network Scanner", "OSINT", "Web Utilities",
     "Security Utilities", "System Info",
+    "Android Security & Malware Intelligence",
 }
 
 
-def test_exactly_25_tools_registered():
+def test_exactly_32_tools_registered():
     plugins = get_plugins()
-    assert len(plugins) == 25
+    assert len(plugins) == 32
 
 
 def test_all_expected_slugs_present():
@@ -47,7 +51,7 @@ def test_every_plugin_has_run_function_and_metadata():
 
 
 def test_menu_order_covers_every_slug_once():
-    assert len(MENU_ORDER) == 25
+    assert len(MENU_ORDER) == 32
     assert set(MENU_ORDER) == EXPECTED_SLUGS
 
 
@@ -77,6 +81,7 @@ def test_categories_appear_in_v4_order():
     assert seen == [
         "Network Scanner", "OSINT", "Web Utilities",
         "Security Utilities", "System Info",
+        "Android Security & Malware Intelligence",
     ]
 
 
@@ -84,3 +89,12 @@ def test_new_tools_are_registered():
     for slug in ("hash-id", "jwt-decode", "whois", "tech-detect",
                  "cors-check", "open-redirect"):
         assert get_plugin(slug) is not None, slug
+
+
+def test_android_tools_are_registered():
+    for slug in ("rat-detect", "apk-analyze", "net-monitor",
+                 "c2-ioc", "device-audit", "forensic-log",
+                 "quarantine"):
+        plugin = get_plugin(slug)
+        assert plugin is not None, slug
+        assert plugin.category == "Android Security & Malware Intelligence", slug

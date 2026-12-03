@@ -60,20 +60,20 @@ def test_version_flag(capsys):
         main(["--version"])
     assert excinfo.value.code == 0
     assert "ISF {}".format(__version__) in capsys.readouterr().out
-    assert __version__ == "5.0.2"
+    assert __version__ == "7.8.0"
 
 
 @pytest.mark.parametrize("latest,current,expected", [
-    ("5.0.3", "5.0.2", True),    # genuinely newer
-    ("5.1.0", "5.0.2", True),
-    ("6.0.0", "5.0.2", True),
-    ("v5.0.3", "5.0.2", True),   # tag with a "v" prefix
-    ("5.0.2", "5.0.2", False),   # same version
-    ("5.0.0", "5.0.2", False),   # OLDER release must not be called "newer"
-    ("4.0.4", "5.0.2", False),
-    ("not-a-version", "5.0.2", False),  # unparseable tag
-    ("", "5.0.2", False),
-    ("5.0.2", "not-a-version", False),
+    ("7.8.1", "7.8.0", True),    # genuinely newer
+    ("7.9.0", "7.8.0", True),
+    ("8.0.0", "7.8.0", True),
+    ("v7.8.1", "7.8.0", True),   # tag with a "v" prefix
+    ("7.8.0", "7.8.0", False),   # same version
+    ("7.0.0", "7.8.0", False),   # OLDER release must not be called "newer"
+    ("4.0.4", "7.8.0", False),
+    ("not-a-version", "7.8.0", False),  # unparseable tag
+    ("", "7.8.0", False),
+    ("7.8.0", "not-a-version", False),
 ])
 def test_is_newer_version(latest, current, expected):
     from isf.main import _is_newer_version
@@ -82,13 +82,13 @@ def test_is_newer_version(latest, current, expected):
 
 
 def test_check_for_updates_ignores_older_release(monkeypatch, capsys):
-    """The live GitHub release is still v5.0.0 — running v5.0.2 must
+    """The live GitHub release is still v7.0.0 — running v7.8.0 must
     NOT print a bogus 'newer version available' notice."""
     from tests.conftest import FakeResponse
 
     def fake_get(url, **kwargs):
         assert "github.com" in url
-        return FakeResponse(text='{"tag_name": "v5.0.0"}', url=url)
+        return FakeResponse(text='{"tag_name": "v7.0.0"}', url=url)
 
     monkeypatch.setattr("isf.main.requests.get", fake_get)
     from isf.main import check_for_updates
@@ -101,7 +101,7 @@ def test_check_for_updates_announces_newer_release(monkeypatch, capsys):
     from tests.conftest import FakeResponse
 
     def fake_get(url, **kwargs):
-        return FakeResponse(text='{"tag_name": "v5.0.3"}', url=url)
+        return FakeResponse(text='{"tag_name": "v7.8.1"}', url=url)
 
     monkeypatch.setattr("isf.main.requests.get", fake_get)
     from isf.main import check_for_updates
@@ -109,13 +109,13 @@ def test_check_for_updates_announces_newer_release(monkeypatch, capsys):
     check_for_updates()
     out = capsys.readouterr().out
     assert "newer ISF version" in out
-    assert "v5.0.3" in out
+    assert "v7.8.1" in out
 
 
-def test_list_flag_lists_25_tools(capsys):
+def test_list_flag_lists_32_tools(capsys):
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
-    assert "ISF v5.0.2" in out
+    assert "ISF v7.8.0" in out
     for plugin in get_plugins():
         assert plugin.slug in out
 

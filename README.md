@@ -2,13 +2,13 @@
 
 <img src="logo.jpg" alt="DARK IBRAHIM Logo" width="400">
 
-# IBRAHIM SECURITY FRAMEWORK (ISF) v5.0.2 PREMIUM EDITION
+# IBRAHIM SECURITY FRAMEWORK (ISF) v7.8.0 PREMIUM EDITION
 
-**Terminal Cybersecurity Toolkit — 25 Tools, CLI + Menu, Reports**
+**Terminal Cybersecurity Toolkit — 32 Tools, CLI + Menu, Reports**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.0.2-red)
+![Version](https://img.shields.io/badge/version-7.8.0-red)
 ![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
 [![CI](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml)
 ![Role](https://img.shields.io/badge/role-Cyber%20Security%20Expert-orange)
@@ -27,23 +27,38 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What is ISF?
 
-**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 5.0.2 PREMIUM EDITION packs **25 fully working tools** across 5 categories into one clean menu — network scanning, OSINT, web utilities, security utilities and system info — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT report export, themes, menu search and a plugin system that discovers new tools automatically.
+**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 7.8.0 PREMIUM EDITION packs **32 fully working tools** across 6 categories into one clean menu — network scanning, OSINT, web utilities, security utilities, system info and Android Security & Malware Intelligence — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT report export, themes, menu search and a plugin system that discovers new tools automatically.
 
 > **Authorized testing only.** Use ISF only on systems you own or are authorized to test. DARK IBRAHIM is not responsible for any misuse.
 
 ## Features
 
-- **25 tools** in 5 categories (see the table below)
+- **32 tools** in 6 categories (see the table below)
 - **Interactive menu** with search/filter (`/text` or `search text`), `help` command and 3 themes (`dark`, `hacker`, `minimal`)
 - **CLI mode** — run any tool without the menu: `isf --tool port-scan -t example.com --ports 1-1000 --json`
 - **Report export** — save any result as JSON, HTML (dark theme) or TXT in `~/.isf/reports/` with a timestamped filename
 - **Plugin auto-discovery** — drop a module into `isf/plugins/` and it appears in the menu automatically
 - **Upgraded tools** — security header grading (A–F), full DNS + SPF/DMARC, crt.sh subdomains with wildcard detection, port scan with banner grabbing and progress bar, soft-404 filtering for the admin finder, `phonenumbers`-based phone info
 - **New tools** — Hash Identifier, JWT Decoder, WHOIS, Technology Detector, CORS Checker, Open Redirect Checker
+- **Android Security & Malware Intelligence (v7.8.0)** — 7 new defensive tools: RAT Detection, APK Analysis, Network Threat Monitor, C2 IOC Intelligence, Device Security Audit, Forensic Log Analysis and Malware Sample Quarantine (see below)
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection (v5.0.2)** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, redirects are re-validated, responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 350 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 416 automated tests (pytest) + GitHub Actions CI
+
+## What's new in v7.8.0
+
+- **ISF ANDROID SECURITY & MALWARE INTELLIGENCE** — a new subsystem with 7 defensive tools (32 tools total, 6 categories). All analysis is static and offline: APKs are inspected without executing them, logs and device reports are read-only, and quarantined samples are copied, never run.
+  - **RAT Detection** (`rat-detect`) — scores an APK's RAT/spyware indicator profile from permissions, components and package name (risk 0–100, grade A+–F).
+  - **APK Security Analysis** (`apk-analyze`) — ZIP integrity, SHA-256, plain-XML or binary-AXML manifest inspection, permission risk classification, certificate metadata (presence only — verification needs a keystore), suspicious components.
+  - **Android Network Threat Monitor** (`net-monitor`) — analyses supplied connection records/domains for C2 indicators: IOC matches, suspicious ports, direct-IP connections, DGA-like domains.
+  - **C2 Indicator Intelligence** (`c2-ioc`) — matches observables (domains, IPs, SHA-256 hashes, URLs, ports) against configurable JSON IOC rules (`--ioc-file`; bundled default rules are generic patterns + labelled examples, not a live feed).
+  - **Android Device Security Audit** (`device-audit`) — audits a supplied device JSON report: root indicators, ADB/developer options, screen lock, encryption, unknown sources, Android version, risky apps.
+  - **Android Forensic Log Analysis** (`forensic-log`) — parses logcat/syslog logs, flags suspicious events, builds a timeline and preserves evidence metadata (SHA-256, line count, time range).
+  - **Malware Sample Quarantine** (`quarantine`) — safely isolates a sample (copy by default, SHA-256 verified, audit-logged) with list / verify / restore controls. Quarantined files are never executed.
+- **No new dependencies** — the Android subsystem uses only the Python standard library.
+- **Version 7.8.0 everywhere**; ISF stays completely free (MIT) through v8.0.8 — no paid tiers, no license activation, no feature restrictions.
+- **Tests expanded from 350 to 416** (66 new Android tests + registry updates).
 
 ## What's new in v5.0.2
 
@@ -84,8 +99,15 @@ Website   : https://darkibrahim193-tech.github.io/
 | 23 | JWT Decoder | Security Utilities | Decode JWT header/payload (signature NOT verified) |
 | 24 | System Info | System Info | OS, CPU, Python version, host details |
 | 25 | Check VPN / Proxy | System Info | VPN/proxy heuristic via public IP and ISP data |
+| 26 | Android RAT Detection | Android Security & Malware Intelligence | RAT/spyware indicator scoring for an APK (static) |
+| 27 | APK Security Analysis | Android Security & Malware Intelligence | Manifest, permissions, certificate, ZIP integrity |
+| 28 | Android Network Threat Monitor | Android Security & Malware Intelligence | C2 indicators in supplied connections/domains |
+| 29 | C2 Indicator Intelligence | Android Security & Malware Intelligence | IOC matching (domains, IPs, hashes, URLs, ports) |
+| 30 | Android Device Security Audit | Android Security & Malware Intelligence | Device posture from a supplied JSON report |
+| 31 | Android Forensic Log Analysis | Android Security & Malware Intelligence | Suspicious events, timeline, evidence metadata |
+| 32 | Malware Sample Quarantine | Android Security & Malware Intelligence | Safe sample isolation (copy, SHA-256 verified) |
 
-**System command:** `26` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
+**System command:** `33` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
 
 ## Installation
 
@@ -201,7 +223,7 @@ pip install PyYAML phonenumbers
 python3 main.py
 ```
 
-Pick a tool number (01–25), enter the target when asked, and press Enter to return to the menu. After a scan you are asked `Save report? (j/h/t/n)` — `j` = JSON, `h` = HTML, `t` = TXT, `n` = no. Reports are saved in `~/.isf/reports/`.
+Pick a tool number (01–32), enter the target when asked, and press Enter to return to the menu. After a scan you are asked `Save report? (j/h/t/n)` — `j` = JSON, `h` = HTML, `t` = TXT, `n` = no. Reports are saved in `~/.isf/reports/`.
 
 Menu shortcuts: `/text` or `search text` filters the menu, `help` shows help, `theme hacker` changes the theme, `q` quits.
 
@@ -221,6 +243,13 @@ isf --tool jwt-decode --token eyJhbGciOi...
 isf --tool md5 --text hello
 isf --tool password-gen --length 24
 isf --tool base64 --mode encode --text hello
+isf --tool apk-analyze --file sample.apk
+isf --tool rat-detect --file sample.apk
+isf --tool net-monitor --file connections.txt
+isf --tool c2-ioc -t evil.example.com --ioc-file my-iocs.json
+isf --tool device-audit --file device.json
+isf --tool forensic-log --file logcat.txt
+isf --tool quarantine --file sample.apk --mode quarantine --quarantine-dir ./quarantine
 ```
 
 ## Configuration
@@ -241,14 +270,14 @@ Run history is kept in `~/.isf/history.log` and the session log in `~/.isf/isf.l
 ## Project Structure
 
 ```
-ISF-v5.0.2/
+ISF-v7.8.0/
 ├── main.py                 # Shim: `python3 main.py` still works
 ├── pyproject.toml          # pip install . -> global `isf` command
 ├── requirements.txt
 ├── requirements-dev.txt    # pytest + coverage (development only)
 ├── logo.jpg
 ├── isf/
-│   ├── __init__.py         # VERSION = "5.0.2"
+│   ├── __init__.py         # VERSION = "7.8.0"
 │   ├── __main__.py
 │   ├── main.py             # Menu + CLI entry point
 │   ├── core/
@@ -256,6 +285,15 @@ ISF-v5.0.2/
 │   │   ├── utils.py        # Shared session, get_public_ip, validators
 │   │   ├── report.py       # JSON / HTML / TXT report export
 │   │   └── logger.py       # isf.log + history.log
+│   ├── android/          # Android Security & Malware Intelligence engines
+│   │   ├── rat_detect.py   # RAT / spyware indicator engine
+│   │   ├── apk_analyze.py  # APK manifest, permissions, certificate
+│   │   ├── net_monitor.py  # Connection / DNS threat analysis
+│   │   ├── c2_ioc.py       # IOC matching engine + default rules
+│   │   ├── device_audit.py # Device posture audit
+│   │   ├── forensic_log.py # Log analysis + evidence metadata
+│   │   ├── quarantine.py   # Safe sample isolation
+│   │   └── data/default_iocs.json
 │   └── plugins/
 │       ├── __init__.py     # Registry + auto-discovery
 │       ├── network.py      # Ping, port scan, DNS, header analyzer
@@ -263,8 +301,9 @@ ISF-v5.0.2/
 │       ├── web.py          # URL scan, admin finder, subdomains, SSL
 │       ├── security.py     # Hashes, password, Base64, MAC, hash-id, JWT
 │       ├── system.py       # System info, VPN check
-│       └── new_tools.py    # WHOIS, tech detector, CORS, open redirect
-├── tests/                  # pytest test suite (338 tests)
+│       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
+│       └── android.py      # 7 Android tools (menu numbers 26-32)
+├── tests/                  # pytest test suite (416 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -276,7 +315,7 @@ ISF-v5.0.2/
 
 ### Main menu
 
-![ISF v5.0.2 main menu](docs/screenshot-menu.png)
+![ISF main menu](docs/screenshot-menu.png)
 
 ### Security Header Analyzer — scan result
 
@@ -292,7 +331,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-350 automated tests — the suite runs fully offline, no network access needed.
+416 automated tests — the suite runs fully offline, no network access needed.
 
 ## Known limitations
 
@@ -307,6 +346,12 @@ Honest notes, so you know what ISF can and cannot do:
 - **Username Search** only checks GitHub.
 - **VPN check** is a basic heuristic (hosting/proxy flags from a free IP lookup), not proof of VPN use.
 - **Tests are automated with mocked network calls** — they prove the logic works, but they do not replace testing against a real target you own.
+- **Android tools are static, offline analysis.** They inspect files you supply; they do not connect to, scan or control a live device, and they cannot install, run or remove apps.
+- **RAT / IOC matches are indicators, not proof.** A legitimate device-management, parental-control or accessibility app can share indicators with spyware. Judge every finding by its evidence.
+- **Binary AndroidManifest (AXML)** is analysed from its string pool only; full binary-XML attribute parsing is not implemented and is reported as such.
+- **APK certificate presence is not verification.** A signature file being present does not mean the signature is valid — verification needs the signer's keystore.
+- **Bundled IOC rules are generic patterns + labelled examples, not a live threat feed.** Load your own feed with `--ioc-file` for real operations.
+- **Kali / Termux / NetHunter Rootless / ARM64** — the v7.8.0 Android subsystem was verified on Python 3.12 in the build environment only; verify on your own device before relying on it there.
 
 ## License and disclaimer
 

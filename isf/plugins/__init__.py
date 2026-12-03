@@ -33,6 +33,7 @@ CATEGORY_ORDER = (
     "Web Utilities",
     "Security Utilities",
     "System Info",
+    "Android Security & Malware Intelligence",
 )
 
 # Stable menu order inside each category (v4 order first, new tools after).
@@ -44,6 +45,9 @@ MENU_ORDER = (
     "md5", "sha256", "password-gen", "base64", "mac-lookup",
     "hash-id", "jwt-decode",
     "sysinfo", "vpn-check",
+    "rat-detect", "apk-analyze", "net-monitor",
+    "c2-ioc", "device-audit", "forensic-log",
+    "quarantine",
 )
 
 

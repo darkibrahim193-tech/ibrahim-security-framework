@@ -1,4 +1,4 @@
-"""ISF v5.0.2 PREMIUM EDITION — interactive menu and CLI entry point.
+"""ISF v7.8.0 PREMIUM EDITION — interactive menu and CLI entry point.
 
 * No arguments: the interactive menu (banner, search, help, themes).
 * ``isf --list``: list every tool.
@@ -135,7 +135,11 @@ def show_help(theme: dict[str, str]) -> None:
             "  isf --tool port-scan -t example.com --ports 1-1000 --json\n"
             "  isf --tool dns-lookup -t example.com\n"
             "  isf --tool hash-id --hash 5d41402abc4b2a76b9719d911017c592\n"
-            "  isf --tool jwt-decode --token <token>\n\n"
+            "  isf --tool jwt-decode --token <token>\n"
+            "  isf --tool apk-analyze --file sample.apk\n"
+            "  isf --tool rat-detect --file sample.apk\n"
+            "  isf --tool c2-ioc -t evil.example.com\n"
+            "  isf --tool quarantine --file sample.apk --mode quarantine\n\n"
             "[dim]{}[/dim]".format(DISCLAIMER),
             title="[bold {}]ISF HELP[/bold {}]".format(theme["accent"], theme["accent"]),
             border_style=theme["accent"],
@@ -232,7 +236,7 @@ def ensure_consent(cfg: dict) -> bool:
 
 
 def _parse_version(tag: str) -> Optional[tuple[int, ...]]:
-    """Parse a dotted version tag (e.g. "v5.0.2" or "5.0.2") into ints.
+    """Parse a dotted version tag (e.g. "v7.8.0" or "7.8.0") into ints.
 
     Returns None for anything that is not a plain dotted-number
     version, so a weird tag can never be treated as an update.
@@ -312,6 +316,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Port-scan: grab service banners")
     parser.add_argument("--wordlist", metavar="FILE",
                         help="Subdomain finder: custom wordlist file")
+    parser.add_argument("--file", metavar="FILE",
+                        help="File path for file-based tools (APK, log, JSON report, sample, observables)")
+    parser.add_argument("--ioc-file", metavar="FILE",
+                        help="C2 IOC rules JSON file (default: bundled rules)")
+    parser.add_argument("--quarantine-dir", metavar="DIR",
+                        help="Quarantine directory (default: ~/.isf/quarantine)")
     parser.add_argument("--hash", metavar="HASH", dest="hash_value",
                         help="Hash to identify (hash-id)")
     parser.add_argument("--token", metavar="JWT",
@@ -373,6 +383,9 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "mode": args.mode,
         "length": args.length,
         "allow_private": args.allow_private,
+        "file": args.file,
+        "ioc_file": args.ioc_file,
+        "quarantine_dir": args.quarantine_dir,
     }
     ctx = ToolContext(console=console, config=cfg, interactive=False,
                       target=args.target, options=options)

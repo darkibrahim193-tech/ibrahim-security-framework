@@ -20,7 +20,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
-USER_AGENT = "DARK-IBRAHIM-ISF/5.0.2 (+https://github.com/darkibrahim193-tech)"
+USER_AGENT = "DARK-IBRAHIM-ISF/7.8.0 (+https://github.com/darkibrahim193-tech)"
 
 # Characters that must never appear in a host passed to a shell command
 # (ping) or to a resolver. A leading "-" is also rejected so a target
@@ -102,7 +102,7 @@ def ip_api_lookup(ip: str, timeout: int = 10) -> Optional[dict]:
 
 
 # ---------------------------------------------------------------------------
-# SSRF protection (v5.0.2)
+# SSRF protection (introduced in v5.0.2)
 #
 # Every tool that fetches a user-supplied URL must go through
 # ``safe_fetch()``. It validates the scheme and hostname, resolves the
