@@ -57,7 +57,7 @@ Six new ethical power tools (38 total, Exit is now 39) plus three network tools 
 - **SQLi / XSS Checker** (`sqli-xss`): non-destructive probes (DB-error trigger, reflected-token test) for authorized targets only. Reports candidates with evidence, never exploits, exfiltrates or deletes anything.
 - **Password Strength & Hash Audit** (`pass-audit`): fully offline entropy/strength estimate and a dictionary check of your own hash against a small built-in common-password list. Your password is never printed in full and nothing leaves the machine.
 
-The original 01-32 tool numbers are unchanged; the new tools are 33-38, and the network tools are 39-41 (Exit is now 42).
+Tools are numbered 01-41 in menu order, sequentially by category: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41 (Exit is 42).
 
 - **Port Scanner: protocol-aware banner grabbing**: open ports now report a real banner per protocol — HTTP sends a minimal HEAD (limited GET only when HEAD gives nothing, reads capped at 4 KB), HTTPS does a TLS handshake with certificate verification ON (TLS version + certificate subject/issuer/expiry extracted; a bad cert is rejected, a local CA can be trusted with `--cafile`), SSH reads the server identification line, FTP/SMTP/POP3/IMAP read the server greeting, other ports keep the passive read. Every port shows a banner status (Banner Retrieved / No Banner Returned / Timeout / Protocol Mismatch / Connection Closed) plus Protocol and Response Status columns, and the summary counts are unchanged. An empty banner is never treated as proof of insecurity. Timeouts are configurable (`--connect-timeout`, `--read-timeout`).
 

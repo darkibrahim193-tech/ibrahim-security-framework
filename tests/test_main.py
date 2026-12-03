@@ -247,8 +247,8 @@ def test_menu_eof_exits_cleanly(monkeypatch, _isolated_config, _no_update_check)
 
 
 def test_menu_runs_a_tool_and_quits(monkeypatch, capsys, _isolated_config, _no_update_check):
-    """Pick tool 17 (MD5) from the menu, answer its prompt, then quit."""
-    _scripted_input(monkeypatch, ["17", "hello", "n", "q"])
+    """Pick tool 25 (MD5) from the menu, answer its prompt, then quit."""
+    _scripted_input(monkeypatch, ["25", "hello", "n", "q"])
     cfg = {"theme": "dark", "update_check": False}
     assert interactive_menu(cfg) == 0
     out = capsys.readouterr().out
@@ -261,27 +261,31 @@ def test_menu_redtiger_style_category_boxes(capsys):
     RedTiger-style: Network Scanner, OSINT, Web Utilities, Security
     Utilities, System Info and Android Security (shortened on screen
     from the full category name) each get their own box, laid out in
-    columns on a wide terminal. The number map is unchanged for the
-    original tools (01-32), the new tools are 33-38, the network
-    tools are 39-41 and Exit is 42 in the last box.
+    columns on a wide terminal. The tools are numbered 01-41 in
+    display order, sequentially by category, and Exit is 42 in the
+    last box.
     """
     plugins = get_plugins()
     assert len(plugins) == 41
     number_map = show_menu(plugins, {"accent": "red"})
     assert len(number_map) == 41
     assert number_map["01"].name == "IP Pinger"
-    assert number_map["16"].name == "Open Redirect Checker"
-    assert number_map["17"].name == "MD5 Hash Generator"
-    assert number_map["32"].name == "Malware Sample Quarantine"
-    assert number_map["33"].name == "Website Vulnerability Scanner"
-    assert number_map["34"].name == "Google Dorking Query Builder"
-    assert number_map["35"].name == "Image EXIF Analyzer"
-    assert number_map["36"].name == "Instagram & Username OSINT"
-    assert number_map["37"].name == "SQLi / XSS Checker"
-    assert number_map["38"].name == "Password Strength & Hash Audit"
-    assert number_map["39"].name == "DNS Resolution Time"
-    assert number_map["40"].name == "IPv4 / IPv6 Detection"
-    assert number_map["41"].name == "Network Quality Classification"
+    assert number_map["05"].name == "DNS Resolution Time"
+    assert number_map["06"].name == "IPv4 / IPv6 Detection"
+    assert number_map["07"].name == "Network Quality Classification"
+    assert number_map["08"].name == "IP Tracker"
+    assert number_map["13"].name == "Google Dorking Query Builder"
+    assert number_map["14"].name == "Image EXIF Analyzer"
+    assert number_map["15"].name == "Instagram & Username OSINT"
+    assert number_map["16"].name == "URL Scanner"
+    assert number_map["22"].name == "Open Redirect Checker"
+    assert number_map["23"].name == "Website Vulnerability Scanner"
+    assert number_map["24"].name == "SQLi / XSS Checker"
+    assert number_map["25"].name == "MD5 Hash Generator"
+    assert number_map["32"].name == "Password Strength & Hash Audit"
+    assert number_map["33"].name == "System Info"
+    assert number_map["35"].name == "Android RAT Detection"
+    assert number_map["41"].name == "Malware Sample Quarantine"
     out = capsys.readouterr().out
     for category in ("Network Scanner", "OSINT", "Web Utilities",
                      "Security Utilities", "System Info", "Android Security"):
@@ -300,7 +304,7 @@ def test_menu_filtered_view_shows_only_matching_boxes(capsys):
     plugins = [p for p in get_plugins() if "hash" in p.name.lower()]
     assert 0 < len(plugins) <= 16
     number_map = show_menu(plugins, {"accent": "red"})
-    assert len(number_map) == 41  # full map, so old numbers still work
+    assert len(number_map) == 41  # full map, so numbers still work in a filtered view
     out = capsys.readouterr().out
     assert "Security Utilities" in out
     assert "Network Scanner" not in out

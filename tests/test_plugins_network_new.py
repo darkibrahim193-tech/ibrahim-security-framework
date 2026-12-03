@@ -1,6 +1,6 @@
-"""Tests for the v7.9.0 network tools 39-41 (isf/plugins/network.py).
+"""Tests for the v7.9.0 network tools 05-07 (isf/plugins/network.py).
 
-39 DNS Resolution Time, 40 IPv4/IPv6 Detection, 41 Network Quality
+05 DNS Resolution Time, 06 IPv4/IPv6 Detection, 07 Network Quality
 Classification. All measurements are real in production; here the
 network is mocked so the tests run offline and deterministically.
 """

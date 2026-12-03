@@ -36,24 +36,29 @@ CATEGORY_ORDER = (
     "Android Security & Malware Intelligence",
 )
 
-# Stable menu order inside each category (v4 order first, new tools after).
+# Menu order, sequential 01-41 by category: each tool sits in its own
+# category box in number order, so the menu reads 01-42 top to bottom
+# (Exit is 42). Slugs are stable - only the numbers changed.
 MENU_ORDER = (
+    # Network Scanner 01-07
     "ip-ping", "port-scan", "dns-lookup", "header-analyzer",
+    "dns-timing", "ip-version", "net-quality",
+    # OSINT 08-15
     "ip-tracker", "my-ip", "phone-info", "username-search", "whois",
+    "dorking", "exif-analyze", "username-osint",
+    # Web Utilities 16-24
     "url-scan", "admin-finder", "subdomain-finder", "ssl-info",
     "tech-detect", "cors-check", "open-redirect",
+    "vuln-scan", "sqli-xss",
+    # Security Utilities 25-32
     "md5", "sha256", "password-gen", "base64", "mac-lookup",
-    "hash-id", "jwt-decode",
+    "hash-id", "jwt-decode", "pass-audit",
+    # System Info 33-34
     "sysinfo", "vpn-check",
+    # Android Security & Malware Intelligence 35-41
     "rat-detect", "apk-analyze", "net-monitor",
     "c2-ioc", "device-audit", "forensic-log",
     "quarantine",
-    # v7.9.0 ethical power tools, appended as 33-38 so the original
-    # 01-32 numbers never change.
-    "vuln-scan", "dorking", "exif-analyze", "username-osint",
-    "sqli-xss", "pass-audit",
-    # v7.9.0 network tools, appended as 39-41 (Exit becomes 42).
-    "dns-timing", "ip-version", "net-quality",
 )
 
 
@@ -213,9 +218,9 @@ def discover() -> dict[str, Plugin]:
 def get_plugins() -> list[Plugin]:
     """Return all registered plugins, in menu order (MENU_ORDER).
 
-    MENU_ORDER is the single source of order: the original 01-32
-    tools keep their numbers and the v7.9.0 tools are appended as
-    33-38. Category order is only a tiebreaker for a slug missing
+    MENU_ORDER is the single source of order: it lists the tools in
+    display order, numbered 01-41 sequentially by category (Exit is
+    42). Category order is only a tiebreaker for a slug missing
     from MENU_ORDER. The menu groups tools by category itself, so
     tools of one category need not be adjacent in this list.
     """

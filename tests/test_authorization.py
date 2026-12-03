@@ -158,8 +158,8 @@ def test_confirm_authorization_non_interactive_never_prompts(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_menu_answer_n_aborts_authorized_tool(monkeypatch, capsys, _isolated_config, _no_update_check):
-    """Pick 05 (IP Tracker), enter an IP, answer n: no lookup happens."""
-    prompts = _scripted_input(monkeypatch, ["05", "8.8.8.8", "n", "", "q"])
+    """Pick 08 (IP Tracker), enter an IP, answer n: no lookup happens."""
+    prompts = _scripted_input(monkeypatch, ["08", "8.8.8.8", "n", "", "q"])
     cfg = {"theme": "dark", "update_check": False}
     assert interactive_menu(cfg) == 0
     out = capsys.readouterr().out
@@ -169,7 +169,7 @@ def test_menu_answer_n_aborts_authorized_tool(monkeypatch, capsys, _isolated_con
 
 
 def test_menu_answer_y_runs_authorized_tool(monkeypatch, capsys, _isolated_config, _no_update_check):
-    """Pick 05, enter an IP, answer y: the lookup runs (mocked)."""
+    """Pick 08, enter an IP, answer y: the lookup runs (mocked)."""
     monkeypatch.setattr(
         "isf.plugins.osint._ip_api_lookup",
         lambda ctx, ip: {"query": ip, "country": "United States", "countryCode": "US",
@@ -178,7 +178,7 @@ def test_menu_answer_y_runs_authorized_tool(monkeypatch, capsys, _isolated_confi
                          "org": "Google LLC", "as": "AS15169 Google LLC",
                          "lat": 37.42, "lon": -122.08},
     )
-    prompts = _scripted_input(monkeypatch, ["05", "8.8.8.8", "y", "", "q"])
+    prompts = _scripted_input(monkeypatch, ["08", "8.8.8.8", "y", "", "q"])
     cfg = {"theme": "dark", "update_check": False}
     assert interactive_menu(cfg) == 0
     out = capsys.readouterr().out
@@ -243,11 +243,11 @@ def test_cli_local_tools_need_no_flag(_isolated_config):
 
 
 def test_menu_local_tool_needs_no_prompt(monkeypatch, capsys, _isolated_config, _no_update_check):
-    """Pick 17 (MD5) and answer its prompt: no authorization question
+    """Pick 25 (MD5) and answer its prompt: no authorization question
     appears, and the hash is produced. (Same flow as the existing
     test_menu_runs_a_tool_and_quits; here the point is the absence
     of the authorization prompt.)"""
-    _scripted_input(monkeypatch, ["17", "hello", "n", "q"])
+    _scripted_input(monkeypatch, ["25", "hello", "n", "q"])
     cfg = {"theme": "dark", "update_check": False}
     assert interactive_menu(cfg) == 0
     out = capsys.readouterr().out

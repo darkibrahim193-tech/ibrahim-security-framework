@@ -434,13 +434,18 @@ def test_run_pass_audit_nothing_given():
 def test_ethical_tools_registered_in_order():
     slugs = [p.slug for p in get_plugins()]
     assert len(slugs) == 41
-    # The v7.9.0 tools are appended as 33-38, so the original 01-32
-    # order is untouched and the new tools follow in brief order.
-    assert slugs[32:38] == [
-        "vuln-scan", "dorking", "exif-analyze", "username-osint",
-        "sqli-xss", "pass-audit",
-    ]
-    assert slugs.index("quarantine") == 31
+    # The v7.9.0 tools sit inside their own categories in number
+    # order, so the menu reads 01-41 sequentially by category.
+    assert slugs.index("vuln-scan") == 22
+    assert slugs.index("dorking") == 12
+    assert slugs.index("exif-analyze") == 13
+    assert slugs.index("username-osint") == 14
+    assert slugs.index("sqli-xss") == 23
+    assert slugs.index("pass-audit") == 31
+    assert slugs.index("dns-timing") == 4
+    assert slugs.index("ip-version") == 5
+    assert slugs.index("net-quality") == 6
+    assert slugs.index("quarantine") == 40
     # Numbers: OSINT tools sit in the OSINT box, Web tools in Web.
     by_slug = {p.slug: p for p in get_plugins()}
     assert by_slug["vuln-scan"].category == "Web Utilities"
@@ -454,22 +459,22 @@ def test_ethical_tools_registered_in_order():
         assert get_plugin(slug) is not None
 
 
-def test_menu_numbers_33_to_38(capsys):
+def test_menu_numbers_sequential_by_category(capsys):
     from isf.main import show_menu
 
     number_map = show_menu(get_plugins(), {"accent": "red"})
     assert len(number_map) == 41
-    assert number_map["33"].slug == "vuln-scan"
-    assert number_map["34"].slug == "dorking"
-    assert number_map["35"].slug == "exif-analyze"
-    assert number_map["36"].slug == "username-osint"
-    assert number_map["37"].slug == "sqli-xss"
-    assert number_map["38"].slug == "pass-audit"
-    assert number_map["39"].slug == "dns-timing"
-    assert number_map["40"].slug == "ip-version"
-    assert number_map["41"].slug == "net-quality"
+    assert number_map["05"].slug == "dns-timing"
+    assert number_map["06"].slug == "ip-version"
+    assert number_map["07"].slug == "net-quality"
+    assert number_map["13"].slug == "dorking"
+    assert number_map["14"].slug == "exif-analyze"
+    assert number_map["15"].slug == "username-osint"
+    assert number_map["23"].slug == "vuln-scan"
+    assert number_map["24"].slug == "sqli-xss"
+    assert number_map["32"].slug == "pass-audit"
     assert number_map["01"].slug == "ip-ping"
-    assert number_map["32"].slug == "quarantine"
+    assert number_map["41"].slug == "quarantine"
     out = capsys.readouterr().out
     assert out.count("┏") == 6  # still 6 category boxes, no new boxes
     for name in ("Website Vulnerability Scanner", "Google Dorking Query Builder",

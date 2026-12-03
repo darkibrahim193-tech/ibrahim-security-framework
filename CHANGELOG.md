@@ -53,6 +53,8 @@ All notable changes to the IBRAHIM SECURITY FRAMEWORK (ISF) are documented here.
 
 Full repository audit, bug fixing, documentation synchronisation and security hardening of v7.8.0. No version change — this is a hardening pass on the same 7.8.0 release, not a new release. Not uploaded to GitHub yet. Full report: `docs/security-audit.md`.
 
+- **Menu renumbering (2026-12-04)** - tools are now numbered 01-41 sequentially by category (Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41; Exit 42). Slugs and tool behaviour are unchanged; only the menu numbers changed. No version change.
+
 ### Security fixed
 - **Quarantine path traversal (HIGH)** — `verify_quarantine` / `restore_file` used a user-supplied stored name directly as a path component, so `../../secret.txt` could escape the quarantine directory. Stored names are now validated (`is_safe_stored_name`: single plain file name only) and symlinked quarantine directories / stored files / metadata files are refused.
 - **APK ZIP bomb (MEDIUM)** — `analyze_apk` decompressed entries (`testzip()`, `zf.read()`) with no cap. Total decompressed size (1 GB), entry count (100,000) and manifest size (20 MB, capped read) are now checked before decompression; an oversized manifest is reported once, never parsed.
