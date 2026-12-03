@@ -19,6 +19,7 @@ from isf.main import (
     interactive_menu,
     main,
     show_help,
+    show_menu,
     validate_plugin_cli_flags,
 )
 from isf.plugins import get_plugins
@@ -252,6 +253,48 @@ def test_menu_runs_a_tool_and_quits(monkeypatch, capsys, _isolated_config, _no_u
     assert interactive_menu(cfg) == 0
     out = capsys.readouterr().out
     assert "5d41402abc4b2a76b9719d911017c592" in out
+
+
+def test_menu_redtiger_style_category_boxes(capsys):
+    """32 tools are shown as one HEAVY-bordered box per category.
+
+    RedTiger-style: Network Scanner, OSINT, Web Utilities, Security
+    Utilities, System Info and Android Security (shortened on screen
+    from the full category name) each get their own box, laid out in
+    columns on a wide terminal. The number map is unchanged
+    (01-32, Exit is 33 in the last box).
+    """
+    plugins = get_plugins()
+    assert len(plugins) == 32
+    number_map = show_menu(plugins, {"accent": "red"})
+    assert len(number_map) == 32
+    assert number_map["01"].name == "IP Pinger"
+    assert number_map["16"].name == "Open Redirect Checker"
+    assert number_map["17"].name == "MD5 Hash Generator"
+    assert number_map["32"].name == "Malware Sample Quarantine"
+    out = capsys.readouterr().out
+    for category in ("Network Scanner", "OSINT", "Web Utilities",
+                     "Security Utilities", "System Info", "Android Security"):
+        assert category in out
+    assert "Android Security & Malware Intelligence" not in out
+    assert out.index("Network Scanner") < out.index("OSINT") < out.index("Web Utilities")
+    assert out.index("Web Utilities") < out.index("Security Utilities") < out.index("Android Security")
+    assert out.index("Malware Sample Quarantine") < out.index("Exit Toolkit")
+    # Medium-thick HEAVY border, one box per category: 6 boxes.
+    assert out.count("┏") == 6
+    assert out.count("┗") == 6
+
+
+def test_menu_filtered_view_shows_only_matching_boxes(capsys):
+    """A search-filtered view shows only the matching category boxes."""
+    plugins = [p for p in get_plugins() if "hash" in p.name.lower()]
+    assert 0 < len(plugins) <= 16
+    number_map = show_menu(plugins, {"accent": "red"})
+    assert len(number_map) == 32  # full map, so old numbers still work
+    out = capsys.readouterr().out
+    assert "Security Utilities" in out
+    assert "Network Scanner" not in out
+    assert out.count("┏") == 1
 
 
 def test_consent_decline_exits_1(monkeypatch, capsys, home_dir):

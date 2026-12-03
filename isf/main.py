@@ -22,6 +22,8 @@ try:
 except ImportError:  # pyfiglet is optional at runtime
     pyfiglet = None
 
+from rich import box
+from rich.columns import Columns
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -81,35 +83,67 @@ def show_banner(theme: dict[str, str]) -> None:
 
 
 def show_menu(plugins: list[Plugin], theme: dict[str, str]) -> dict[str, Plugin]:
-    """Print the menu table (2 columns, phone-friendly) and return the number map.
+    """Print the menu RedTiger-style: one bordered box per category,
+    laid out in 3 columns side by side on a wide terminal.
 
-    ``plugins`` is the list to display (all, or a search-filtered subset).
-    Numbers are the stable 01..NN positions of the full plugin list, so a
-    filtered view still accepts the same numbers.
+    Each category (Network Scanner, OSINT, Web Utilities, Security
+    Utilities, System Info, Android Security) is its own box with a
+    medium-thick (HEAVY) border all around it, with the category
+    name in the top border. On a narrow phone terminal the boxes
+    stack instead of squeezing into 3 unreadable columns, so long
+    tool names are never cut. Numbers are the stable 01..NN
+    positions of the full plugin list, so a filtered view still
+    accepts the same numbers. Exit (33) sits at the bottom of the
+    last box.
     """
     full = get_plugins()
     full_numbers = {plugin.slug: str(i + 1).zfill(2) for i, plugin in enumerate(full)}
-    table = Table(
-        title="[bold {}]— ISF MAIN MENU —[/bold {}]".format(theme["accent"], theme["accent"]),
-        show_header=True,
-        header_style="bold white on red",
-        border_style=theme["accent"],
-        expand=False,
-        padding=(0, 1),
-    )
-    table.add_column("No.", style="bold yellow", width=5, justify="center")
-    table.add_column("Module", style="bold white", no_wrap=False)
-    current_category = None
+
+    # Group the displayed plugins by category, keeping their order.
+    grouped: list[tuple[str, list[Plugin]]] = []
     for plugin in plugins:
-        if plugin.category != current_category:
-            table.add_row("", "[bold {}]── {} ──[/bold {}]".format(
-                theme["accent"], plugin.category, theme["accent"]))
-            current_category = plugin.category
-        table.add_row(full_numbers[plugin.slug], plugin.name)
-    exit_number = str(len(full) + 1).zfill(2)
-    table.add_row("", "[bold red]── System ──[/bold red]")
-    table.add_row(exit_number, "Exit Toolkit")
-    console.print(table)
+        if grouped and grouped[-1][0] == plugin.category:
+            grouped[-1][1].append(plugin)
+        else:
+            grouped.append((plugin.category, [plugin]))
+
+    # Short display title: the full Android category name is too long
+    # for a 3-column box, so it is shortened on screen only.
+    short_titles = {
+        "Android Security & Malware Intelligence": "Android Security",
+    }
+    # 3 boxes of 38 cols fit a 120-col terminal (3*38 + gaps); on a
+    # narrower terminal the boxes keep their natural width and stack.
+    panel_width = 38 if console.width >= 114 else None
+    panels = []
+    for index, (category, part) in enumerate(grouped):
+        inner = Table(show_header=False, box=None, expand=False, padding=(0, 1))
+        inner.add_column("No.", style="bold yellow", width=4, justify="right")
+        inner.add_column("Module", style="bold white", no_wrap=False)
+        for plugin in part:
+            inner.add_row(full_numbers[plugin.slug], plugin.name)
+        if index == len(grouped) - 1:
+            exit_number = str(len(full) + 1).zfill(2)
+            inner.add_row("", "[bold red]── System ──[/bold red]")
+            inner.add_row(exit_number, "Exit Toolkit")
+        display_title = short_titles.get(category, category)
+        panels.append(
+            Panel(
+                inner,
+                title="[bold {}] {} [/bold {}]".format(theme["accent"], display_title, theme["accent"]),
+                box=box.HEAVY,
+                border_style=theme["accent"],
+                expand=False,
+                width=panel_width,
+            )
+        )
+
+    console.print(
+        "[bold {}]— ISF MAIN MENU —[/bold {}]".format(theme["accent"], theme["accent"]),
+        justify="center",
+    )
+    if panels:
+        console.print(Columns(panels, equal=True, expand=False))
     console.print(
         "[dim]Tip: type /text or 'search text' to filter, 'help' for commands.[/dim]"
     )
