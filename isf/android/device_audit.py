@@ -18,6 +18,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from isf.android import MAX_JSON_FILE_BYTES, read_text_capped
+
 logger = logging.getLogger("isf")
 
 ROOT_INDICATOR_FILES = (
@@ -50,7 +52,9 @@ def load_device_report(path: str | Path) -> dict[str, Any]:
     if not file_path.exists():
         raise FileNotFoundError("Device report not found: {}".format(path))
     try:
-        data = json.loads(file_path.read_text(encoding="utf-8"))
+        # Size-capped read: a hostile multi-GB "report" must be
+        # refused before it is loaded into memory.
+        data = json.loads(read_text_capped(file_path, MAX_JSON_FILE_BYTES))
     except json.JSONDecodeError as exc:
         raise ValueError("Invalid JSON in device report: {}".format(exc)) from exc
     if not isinstance(data, dict):

@@ -19,6 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from isf.android import MAX_LOG_FILE_BYTES
+
 logger = logging.getLogger("isf")
 
 # logcat: "01-02 03:04:05.678  1234  5678 I Tag : message"
@@ -144,15 +146,27 @@ def analyze_log_file(path: str | Path) -> dict[str, Any]:
         raise FileNotFoundError("Log file not found: {}".format(path))
     if not file_path.is_file():
         raise ValueError("Log path is not a file: {}".format(path))
+    # Resource guard: refuse an oversized log before reading it, and
+    # stream it line by line afterwards. The old code read the whole
+    # file into memory twice (hash pass + read_text), so a multi-GB
+    # log could exhaust memory before the line cap was ever checked.
+    size = file_path.stat().st_size
+    if size > MAX_LOG_FILE_BYTES:
+        raise ValueError(
+            "Log file is {} bytes, over the {}-byte limit.".format(
+                size, MAX_LOG_FILE_BYTES
+            )
+        )
     digest = hashlib.sha256()
-    lines: list[str] = []
     with open(file_path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    text = file_path.read_text(encoding="utf-8", errors="ignore")
-    lines = text.splitlines()
-    if len(lines) > MAX_LOG_LINES:
-        raise ValueError("Log exceeds the {}-line limit".format(MAX_LOG_LINES))
+    lines: list[str] = []
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            lines.append(line.rstrip("\n"))
+            if len(lines) > MAX_LOG_LINES:
+                raise ValueError("Log exceeds the {}-line limit".format(MAX_LOG_LINES))
     analysis = analyze_logs(lines)
     parsed = [parse_log_line(line) for line in lines if line.strip()]
     timestamps = [e["timestamp"] for e in parsed if e["timestamp"]]

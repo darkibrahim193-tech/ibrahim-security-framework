@@ -2,6 +2,29 @@
 
 All notable changes to the IBRAHIM SECURITY FRAMEWORK (ISF) are documented here.
 
+## [Unreleased] - 2026-12-03 - PROFESSIONAL ENGINEERING FIX & SECURITY HARDENING
+
+Full repository audit, bug fixing, documentation synchronisation and security hardening of v7.8.0. No version change — this is a hardening pass on the same 7.8.0 release, not a new release. Not uploaded to GitHub yet. Full report: `docs/security-audit.md`.
+
+### Security fixed
+- **Quarantine path traversal (HIGH)** — `verify_quarantine` / `restore_file` used a user-supplied stored name directly as a path component, so `../../secret.txt` could escape the quarantine directory. Stored names are now validated (`is_safe_stored_name`: single plain file name only) and symlinked quarantine directories / stored files / metadata files are refused.
+- **APK ZIP bomb (MEDIUM)** — `analyze_apk` decompressed entries (`testzip()`, `zf.read()`) with no cap. Total decompressed size (1 GB), entry count (100,000) and manifest size (20 MB, capped read) are now checked before decompression; an oversized manifest is reported once, never parsed.
+- **Forensic log memory exhaustion (MEDIUM)** — `analyze_log_file` read the whole file into memory twice with no size cap. A 100 MB size cap is enforced first and the log is now streamed line by line.
+- **Unbounded file reads (MEDIUM)** — device reports (10 MB), connections files (50 MB), IOC rules (1 MB) and observables files (10 MB) are now size-capped before reading (`isf.android.read_text_capped`).
+- **C2 IOC regex ReDoS (LOW)** — analyst-supplied URL patterns are regexes run per observable. Patterns over 500 chars or with nested quantifiers (`(a+)+`, `(?:\w*)*`) are now dropped with a warning; rule lists are capped (1,000 patterns, 10,000 other entries); observables are capped at 4,096 chars / 100,000 per run; hash files are capped at 500 MB.
+- **IP-in-URL validation (LOW)** — `ip_api_lookup()` interpolated its argument into the request path without validating it. It now rejects anything that is not a valid IPv4 address before any network call.
+- **AXML false positives (LOW)** — binary-manifest component detection used substring matching (`"Service" in value`), misclassifying strings like `ServiceHelper`. Components now need a class-name shape (suffix or dotted last segment).
+
+### Changed
+- `SECURITY.md` corrected: the SSRF claim now says exactly what is true — *user-supplied* URLs go through `safe_fetch()`; the three fixed-host API calls (GitHub username search, MAC vendor lookup, release update check) use strictly validated input, timeouts and TLS verification, and were reviewed in the audit.
+- `docs/android-audit.md` corrected: test-suite line now says 17 files / 448 tests / 32-tool contract (was 16 files / 350 tests / 25-tool contract).
+- Test count: 416 → **448 tests** (32 new hardening regression tests in `tests/test_hardening.py`), all passing. Real code coverage measured for the first time: **84% total** (baseline 83%), above the 80% target.
+
+### Known limitations (unchanged)
+- DNS rebinding TOCTOU window remains (documented in SECURITY.md): `safe_fetch()` validates the resolved IP immediately before connecting but does not pin the TCP connection to it.
+- The ReDoS guard is a heuristic (length + nested-quantifier rejection), not a proof — a pathological regex could still be slow; treat shared IOC feeds as untrusted data.
+- Kali / Termux / NetHunter Rootless / ARM64 were NOT verified in the build environment (Python 3.12 only) — verify on your own device.
+
 ## [7.8.0] - 2026-12-03 - ANDROID SECURITY & MALWARE INTELLIGENCE
 
 A new defensive subsystem: **ISF ANDROID SECURITY & MALWARE INTELLIGENCE**. Seven new tools (32 total, 6 categories). All analysis is static and offline — APKs are inspected without executing them, logs and device reports are read-only, and quarantined samples are copied, never run. No new dependencies (Python standard library only). ISF stays completely free (MIT) through v8.0.8.
@@ -22,7 +45,7 @@ A new defensive subsystem: **ISF ANDROID SECURITY & MALWARE INTELLIGENCE**. Seve
 - Registry contract tests updated from 25 to 32 tools; version tests updated to 7.8.0.
 
 ### Tests
-- Test suite expanded from 350 to **416 tests** (66 new Android tests covering all seven engines, plugin wrappers and CLI smoke tests). All 416 pass. Coverage was not measured (pytest-cov is not installed in the build environment).
+- Test suite expanded from 350 to **416 tests** (66 new Android tests covering all seven engines, plugin wrappers and CLI smoke tests). All 416 pass. Coverage measured later in the 2026-12-03 hardening pass: 83% total at 416 tests, 84% at 448 tests.
 
 ### Known limitations
 - Static, offline analysis only — no live-device access, no app install/run/remove.

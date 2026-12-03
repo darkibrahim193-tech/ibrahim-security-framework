@@ -23,9 +23,48 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from isf.android import is_safe_stored_name
+
 logger = logging.getLogger("isf")
 
 MAX_SAMPLE_SIZE = 500 * 1024 * 1024  # 500 MB sanity cap
+
+
+def _quarantine_dir(path: str | Path) -> Path:
+    """Return the quarantine directory, refusing symlinked ones.
+
+    A quarantine directory that is a symlink could point anywhere
+    on disk; refusing it keeps quarantined samples inside a real
+    directory the analyst chose.
+    """
+    qdir = Path(path)
+    if qdir.is_symlink():
+        raise ValueError("Refusing a symlinked quarantine directory: {}".format(path))
+    return qdir
+
+
+def _stored_path(qdir: Path, stored_name: str) -> Path:
+    """Return the path of a stored sample, after traversal validation.
+
+    Raises ValueError for any stored name that is not a single safe
+    file name (see ``is_safe_stored_name``) — a crafted name such as
+    ``../../etc/passwd`` must never escape the quarantine directory.
+    """
+    if not is_safe_stored_name(stored_name):
+        raise ValueError("Unsafe quarantine stored name: {!r}".format(stored_name))
+    return qdir / stored_name
+
+
+def _meta_path(qdir: Path, stored_name: str) -> Path:
+    """Return the metadata path for a stored sample (validated name)."""
+    _validate_stored_name(stored_name)
+    return qdir / (stored_name + ".json")
+
+
+def _validate_stored_name(stored_name: str) -> None:
+    """Raise ValueError unless ``stored_name`` is a safe file name."""
+    if not is_safe_stored_name(stored_name):
+        raise ValueError("Unsafe quarantine stored name: {!r}".format(stored_name))
 
 
 def sha256_file(path: Path) -> str:
@@ -76,7 +115,7 @@ def quarantine_file(
     size = src.stat().st_size
     if size > MAX_SAMPLE_SIZE:
         raise ValueError("Sample exceeds the 500 MB limit: {}".format(source))
-    qdir = Path(quarantine_dir)
+    qdir = _quarantine_dir(quarantine_dir)
     qdir.mkdir(parents=True, exist_ok=True)
     if not qdir.is_dir():
         raise ValueError("Quarantine path is not a directory: {}".format(quarantine_dir))
@@ -111,21 +150,28 @@ def quarantine_file(
 
 def list_quarantine(quarantine_dir: str | Path) -> list[dict[str, Any]]:
     """List quarantine records (metadata files) in a directory."""
-    qdir = Path(quarantine_dir)
+    qdir = _quarantine_dir(quarantine_dir)
     if not qdir.exists():
         return []
     if not qdir.is_dir():
         raise ValueError("Quarantine path is not a directory: {}".format(quarantine_dir))
     records: list[dict[str, Any]] = []
     for meta in sorted(qdir.glob("*.json")):
+        if meta.is_symlink():
+            continue
         try:
             data = json.loads(meta.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
         if isinstance(data, dict) and "sha256" in data and "stored_name" in data:
+            # A metadata file is analyst-controlled data: a crafted
+            # stored_name must never turn the presence check into a
+            # probe of an arbitrary path, so unsafe names are skipped.
+            if not is_safe_stored_name(data["stored_name"]):
+                continue
             stored = qdir / str(data["stored_name"])
             data = dict(data)
-            data["present"] = stored.exists()
+            data["present"] = stored.exists() and not stored.is_symlink()
             records.append(data)
     return records
 
@@ -136,13 +182,14 @@ def verify_quarantine(quarantine_dir: str | Path, stored_name: str) -> dict[str,
     Returns {"stored_name", "expected_sha256", "actual_sha256",
     "ok", "present"}. Raises FileNotFoundError for a missing record.
     """
-    qdir = Path(quarantine_dir)
-    meta_path = qdir / (stored_name + ".json")
-    if not meta_path.exists():
+    qdir = _quarantine_dir(quarantine_dir)
+    _validate_stored_name(stored_name)
+    meta_path = _meta_path(qdir, stored_name)
+    if meta_path.is_symlink() or not meta_path.exists():
         raise FileNotFoundError("No quarantine record for: {}".format(stored_name))
     record = json.loads(meta_path.read_text(encoding="utf-8"))
-    stored = qdir / stored_name
-    if not stored.exists():
+    stored = _stored_path(qdir, stored_name)
+    if stored.is_symlink() or not stored.exists():
         return {"stored_name": stored_name, "expected_sha256": record.get("sha256", ""),
                 "actual_sha256": "", "ok": False, "present": False}
     actual = sha256_file(stored)
@@ -164,17 +211,18 @@ def restore_file(
     before *and* after the copy. Raises ValueError on a hash
     mismatch or an unsafe destination.
     """
-    qdir = Path(quarantine_dir)
-    stored = qdir / stored_name
+    qdir = _quarantine_dir(quarantine_dir)
+    _validate_stored_name(stored_name)
+    stored = _stored_path(qdir, stored_name)
     if stored.is_symlink() or not stored.exists():
         raise FileNotFoundError("Quarantined file not found: {}".format(stored_name))
     verification = verify_quarantine(quarantine_dir, stored_name)
     if not verification["ok"]:
         raise ValueError("Restore refused: SHA-256 mismatch for {}".format(stored_name))
     dest_dir = Path(destination)
-    if not dest_dir.is_dir():
+    if dest_dir.is_symlink() or not dest_dir.is_dir():
         raise ValueError("Restore destination must be an existing directory: {}".format(destination))
-    record = json.loads((qdir / (stored_name + ".json")).read_text(encoding="utf-8"))
+    record = json.loads(_meta_path(qdir, stored_name).read_text(encoding="utf-8"))
     dest = dest_dir / _safe_name(str(record.get("original_name", stored_name)))
     if dest.exists():
         raise ValueError("Restore refused: destination file already exists: {}".format(dest))

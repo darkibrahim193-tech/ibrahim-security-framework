@@ -198,7 +198,14 @@ def run_c2_ioc(ctx: ToolContext) -> Optional[ToolResult]:
     source = str(source)
     try:
         if Path(source).exists():
-            text = Path(source).read_text(encoding="utf-8", errors="ignore")
+            # Size-capped read (see isf.android.read_text_capped):
+            # an unbounded read let a huge observables file exhaust
+            # memory before matching started.
+            from isf.android import MAX_JSON_FILE_BYTES, read_text_capped
+
+            text = read_text_capped(
+                Path(source), MAX_JSON_FILE_BYTES, errors="ignore"
+            )
             if source.lower().endswith(".json"):
                 data = json.loads(text)
                 if not isinstance(data, list):

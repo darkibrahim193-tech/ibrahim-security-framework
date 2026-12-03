@@ -44,7 +44,7 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection (v5.0.2)** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, redirects are re-validated, responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 416 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 448 automated tests (pytest) + GitHub Actions CI
 
 ## What's new in v7.8.0
 
@@ -59,6 +59,10 @@ Website   : https://darkibrahim193-tech.github.io/
 - **No new dependencies** — the Android subsystem uses only the Python standard library.
 - **Version 7.8.0 everywhere**; ISF stays completely free (MIT) through v8.0.8 — no paid tiers, no license activation, no feature restrictions.
 - **Tests expanded from 350 to 416** (66 new Android tests + registry updates).
+
+## Security hardening (2026-12-03, same 7.8.0 release)
+
+A full audit of the v7.8.0 code found and fixed 7 issues (full report: `docs/security-audit.md`): quarantine path traversal, APK ZIP-bomb limits, forensic-log memory exhaustion, unbounded file reads (device reports, connections files, IOC rules, observables), C2 IOC regex ReDoS guard, IP validation inside `ip_api_lookup()`, and AXML component false positives. The suite grew to **448 tests, all passing, with 84% real code coverage** (measured with pytest-cov). No version change — this is a hardening pass on 7.8.0, not a new release.
 
 ## What's new in v5.0.2
 
@@ -303,7 +307,7 @@ ISF-v7.8.0/
 │       ├── system.py       # System info, VPN check
 │       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
 │       └── android.py      # 7 Android tools (menu numbers 26-32)
-├── tests/                  # pytest test suite (416 tests)
+├── tests/                  # pytest test suite (448 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -331,7 +335,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-416 automated tests — the suite runs fully offline, no network access needed.
+448 automated tests — the suite runs fully offline, no network access needed.
 
 ## Known limitations
 

@@ -42,7 +42,7 @@ Audit date: 2026-12-03. Base: ISF v5.0.2 (350 tests, all passing before changes)
   stdlib `zipfile`, `xml`, `hashlib`, `json`, `re`, `ipaddress` only.
 
 ## Tests
-- `tests/` (16 files, 350 tests): registry (25-tool contract),
+- `tests/` (17 files, 448 tests): registry (32-tool contract),
   discovery, main/CLI, SSRF, parsers, per-plugin suites, config,
   report, validators. `tests/conftest.py`: `make_ctx()` builds a
   non-interactive `ToolContext`; `FakeResponse` for mocked fetches.

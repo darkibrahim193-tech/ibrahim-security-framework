@@ -19,7 +19,12 @@ import math
 import re
 from typing import Any
 
-from isf.android import grade_risk, verdict_for_score
+from isf.android import (
+    MAX_CONNECTIONS_FILE_BYTES,
+    grade_risk,
+    read_text_capped,
+    verdict_for_score,
+)
 
 logger = logging.getLogger("isf")
 
@@ -244,7 +249,11 @@ def load_connections_file(path: str) -> list[Any]:
     file_path = Path(path)
     if not file_path.exists():
         raise FileNotFoundError("Connections file not found: {}".format(path))
-    text = file_path.read_text(encoding="utf-8", errors="ignore")
+    # Size-capped read: an unbounded read_text() let a huge file
+    # exhaust memory before any analysis started.
+    text = read_text_capped(
+        file_path, MAX_CONNECTIONS_FILE_BYTES, errors="ignore"
+    )
     if not text.strip():
         raise ValueError("Connections file is empty: {}".format(path))
     if file_path.suffix.lower() == ".json":

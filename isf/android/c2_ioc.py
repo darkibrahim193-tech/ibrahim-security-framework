@@ -23,6 +23,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from isf.android import MAX_OBSERVABLE_LENGTH, MAX_OBSERVABLES
+
 logger = logging.getLogger("isf")
 
 RULE_KEYS = ("domains", "ips", "hashes", "ports", "url_patterns", "user_agents")
@@ -30,6 +32,30 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
 )
+
+#: Longest URL-pattern regex accepted (500 chars).
+MAX_PATTERN_LENGTH = 500
+#: Most entries allowed per rule list (patterns are the expensive one).
+MAX_RULE_ENTRIES = 10_000
+MAX_URL_PATTERNS = 1_000
+#: Largest file accepted for SHA-256 hashing (500 MB).
+MAX_HASH_FILE_BYTES = 500 * 1024 * 1024
+
+# A group that is itself quantified, e.g. "(a+)+", "(?:\\w*)*" or
+# "(x{1,3})+", can make the regex engine backtrack exponentially
+# (ReDoS) on a crafted observable. Such patterns are dropped with a
+# warning — they come from a rules file the analyst controls, but a
+# shared feed must never be able to hang the matcher.
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*[+*?][^()]*\)[+*?]")
+
+
+def _is_safe_regex(pattern: str) -> bool:
+    """Return False for regexes that risk catastrophic backtracking."""
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        return False
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        return False
+    return True
 
 
 def default_rules_path() -> Path:
@@ -79,9 +105,16 @@ def validate_rules(rules: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         if isinstance(pattern, str) and pattern.strip():
             try:
                 re.compile(pattern)
-                clean["url_patterns"].append(pattern)
             except re.error:
                 warnings.append("Dropped invalid IOC URL pattern: {!r}".format(pattern))
+                continue
+            if not _is_safe_regex(pattern):
+                warnings.append(
+                    "Dropped unsafe IOC URL pattern (too long or nested "
+                    "quantifier — ReDoS risk): {!r}".format(pattern[:80])
+                )
+                continue
+            clean["url_patterns"].append(pattern)
         else:
             warnings.append("Dropped invalid IOC URL pattern: {!r}".format(pattern))
     for agent in rules.get("user_agents", []) or []:
@@ -89,7 +122,8 @@ def validate_rules(rules: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             clean["user_agents"].append(agent.strip())
         else:
             warnings.append("Dropped invalid IOC user-agent: {!r}".format(agent))
-    # De-duplicate, keep order.
+    # De-duplicate, keep order, then enforce per-list size caps so a
+    # bloated rules file cannot make every match scan huge lists.
     for key in clean:
         seen: set[Any] = set()
         deduped: list[Any] = []
@@ -97,6 +131,14 @@ def validate_rules(rules: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             if item not in seen:
                 seen.add(item)
                 deduped.append(item)
+        limit = MAX_URL_PATTERNS if key == "url_patterns" else MAX_RULE_ENTRIES
+        if len(deduped) > limit:
+            warnings.append(
+                "Truncated IOC {} list to {} entries (file had {}).".format(
+                    key, limit, len(deduped)
+                )
+            )
+            deduped = deduped[:limit]
         clean[key] = deduped
     return clean, warnings
 
@@ -111,7 +153,10 @@ def load_rules(path: str | Path | None = None) -> tuple[dict[str, Any], list[str
     if not rules_path.exists():
         raise FileNotFoundError("IOC rules file not found: {}".format(rules_path))
     try:
-        raw = json.loads(rules_path.read_text(encoding="utf-8"))
+        # Size-capped read (see isf.android.read_text_capped).
+        from isf.android import MAX_RULES_FILE_BYTES, read_text_capped
+
+        raw = json.loads(read_text_capped(rules_path, MAX_RULES_FILE_BYTES))
     except json.JSONDecodeError as exc:
         raise ValueError("Invalid JSON in IOC rules file: {}".format(exc)) from exc
     return validate_rules(raw)
@@ -127,6 +172,12 @@ def match_ioc(value: str, rules: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("No observable value given")
     value = value.strip()
+    if len(value) > MAX_OBSERVABLE_LENGTH:
+        raise ValueError(
+            "Observable is {} chars, over the {}-char limit.".format(
+                len(value), MAX_OBSERVABLE_LENGTH
+            )
+        )
     matches: list[dict[str, Any]] = []
     lowered = value.lower()
     if lowered in [d.lower() for d in rules.get("domains", [])]:
@@ -173,6 +224,12 @@ def match_indicators(
     """
     if not isinstance(observables, list) or not all(isinstance(o, str) for o in observables):
         raise TypeError("observables must be a list of strings")
+    if len(observables) > MAX_OBSERVABLES:
+        raise ValueError(
+            "{} observables supplied, over the {} limit.".format(
+                len(observables), MAX_OBSERVABLES
+            )
+        )
     matched: list[dict[str, Any]] = []
     score = 0
     for observable in observables:
@@ -198,6 +255,12 @@ def hash_file_sha256(path: str | Path) -> str:
     file_path = Path(path)
     if not file_path.exists():
         raise FileNotFoundError("File not found: {}".format(path))
+    if not file_path.is_file():
+        raise ValueError("Path is not a file: {}".format(path))
+    if file_path.stat().st_size > MAX_HASH_FILE_BYTES:
+        raise ValueError(
+            "File exceeds the {}-byte hash limit.".format(MAX_HASH_FILE_BYTES)
+        )
     digest = hashlib.sha256()
     with open(file_path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):

@@ -30,7 +30,36 @@ logger = logging.getLogger("isf")
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 MAX_APK_SIZE = 500 * 1024 * 1024  # 500 MB sanity cap
+#: Largest total decompressed size of all ZIP entries (1 GB). Checked
+#: from the central directory *before* anything is decompressed, so
+#: a ZIP bomb (tiny file, gigabytes of zeros) is refused instead of
+#: exhausting memory/disk time in testzip()/read().
+MAX_TOTAL_UNCOMPRESSED_BYTES = 1 * 1024 * 1024 * 1024
+#: Largest number of entries in the APK archive.
+MAX_APK_ENTRIES = 100_000
+#: Largest AndroidManifest.xml accepted for parsing (20 MB).
+MAX_MANIFEST_BYTES = 20 * 1024 * 1024
 AXML_MAGIC = b"\x03\x00\x08\x00"
+
+
+def _read_capped(zip_file: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    """Read one ZIP entry, refusing it when it exceeds ``max_bytes``.
+
+    Reads in chunks and stops as soon as the cap is passed, so a
+    lying central-directory size can never force a huge allocation.
+    """
+    data = bytearray()
+    with zip_file.open(name, "r") as handle:
+        while True:
+            chunk = handle.read(min(1024 * 1024, max_bytes + 1 - len(data)))
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > max_bytes:
+                raise ValueError(
+                    "ZIP entry {} exceeds the {}-byte limit.".format(name, max_bytes)
+                )
+    return bytes(data)
 
 # Permission -> risk level used for the APK report.
 PERMISSION_LEVELS: dict[str, str] = {
@@ -211,15 +240,27 @@ def manifest_from_axml_strings(strings: list[str]) -> dict[str, Any]:
         "attributes_parsed": False,
     }
     pkg_re = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+    # A component name must look like one: either a bare class name
+    # ending in the component suffix, or a dotted name whose last
+    # segment ends with it. A bare substring test ("Service" in
+    # value) misclassified unrelated strings such as
+    # "ServiceHelper" or "MyServiceManager" as services.
+    def _looks_like_component(value: str, suffix: str) -> bool:
+        if value.endswith(suffix):
+            return True
+        if "." in value:
+            return value.rsplit(".", 1)[-1].endswith(suffix)
+        return False
+
     for value in strings:
         if value.startswith("android.permission."):
             if value not in manifest["permissions"]:
                 manifest["permissions"].append(value)
-        elif value.endswith("Service") or "Service" in value:
+        elif _looks_like_component(value, "Service"):
             manifest["services"].append(value)
-        elif value.endswith("Receiver") or "Receiver" in value:
+        elif _looks_like_component(value, "Receiver"):
             manifest["receivers"].append(value)
-        elif value.endswith("Activity"):
+        elif _looks_like_component(value, "Activity"):
             manifest["activities"].append(value)
         elif not manifest["package"] and pkg_re.match(value) and "permission" not in value:
             manifest["package"] = value
@@ -295,6 +336,25 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
     score = 0
     try:
         with zipfile.ZipFile(path, "r") as zf:
+            # ZIP-bomb guard: the central directory lists every
+            # entry's *decompressed* size, so the total can be
+            # checked before any data is inflated. testzip() below
+            # then only ever decompresses a bounded total.
+            infos = zf.infolist()
+            if len(infos) > MAX_APK_ENTRIES:
+                raise ValueError(
+                    "APK has {} entries, over the {}-entry limit.".format(
+                        len(infos), MAX_APK_ENTRIES
+                    )
+                )
+            total_uncompressed = sum(info.file_size for info in infos)
+            if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    "APK decompresses to {} bytes, over the {}-byte limit "
+                    "(possible ZIP bomb).".format(
+                        total_uncompressed, MAX_TOTAL_UNCOMPRESSED_BYTES
+                    )
+                )
             bad = zf.testzip()
             if bad is not None:
                 findings.append({"type": "integrity", "detail": "Corrupt entry in APK: {}".format(bad), "weight": 25})
@@ -313,9 +373,22 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
                         score += 5
                         break
             manifest_bytes = None
+            manifest_oversized = False
             if "AndroidManifest.xml" in names:
-                manifest_bytes = zf.read("AndroidManifest.xml")
-            if manifest_bytes is None:
+                try:
+                    manifest_bytes = _read_capped(
+                        zf, "AndroidManifest.xml", MAX_MANIFEST_BYTES
+                    )
+                except ValueError:
+                    # An oversized manifest is reported once and not
+                    # parsed at all (no unbounded allocation, no
+                    # second "could not be parsed" finding).
+                    manifest_oversized = True
+                    findings.append({"type": "manifest", "detail": "AndroidManifest.xml exceeds the {}-byte parse limit and was not parsed".format(MAX_MANIFEST_BYTES), "weight": 20})
+                    score += 20
+            if manifest_oversized:
+                pass  # already reported above; skip manifest parsing
+            elif manifest_bytes is None:
                 findings.append({"type": "manifest", "detail": "AndroidManifest.xml missing from APK", "weight": 30})
                 score += 30
             elif manifest_bytes[:4] == AXML_MAGIC:

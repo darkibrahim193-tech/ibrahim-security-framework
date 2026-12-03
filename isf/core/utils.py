@@ -87,7 +87,14 @@ def ip_api_lookup(ip: str, timeout: int = 10) -> Optional[dict]:
     My IP and VPN check all share it instead of re-implementing the
     same call. HTTPS is used so the queried IP and the returned
     geolocation are not sent in plaintext.
+
+    The IP is validated here (defense in depth — callers validate
+    too) because it is interpolated into the request path: an
+    unvalidated value could change the API path (``/``, ``?`` or
+    ``..`` in the string would reach a different endpoint).
     """
+    if not is_valid_ipv4(ip):
+        return None
     session = get_session(timeout=timeout, retries=1)
     try:
         response = session.get(
