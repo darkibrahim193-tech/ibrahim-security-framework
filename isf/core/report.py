@@ -105,7 +105,15 @@ def render_txt(result: ToolResult) -> str:
                     "{:<{w}} : {}".format(row["label"], row["value"], w=width)
                 )
         else:
-            keys = list(result.rows[0].keys())
+            # B8: use the UNION of all row keys (in first-seen order),
+            # not only the first row's keys — otherwise finding rows
+            # (parameter/test/method/confidence/...) render as empty
+            # cells when they follow label/value rows.
+            keys: list[str] = []
+            for row in result.rows:
+                for key in row.keys():
+                    if key not in keys:
+                        keys.append(str(key))
             lines.append(" | ".join(keys))
             lines.append("-" * 60)
             for row in result.rows:
@@ -148,7 +156,13 @@ def render_html(result: ToolResult) -> str:
                 + "</table>"
             )
         else:
-            keys = list(result.rows[0].keys())
+            # B8: union of all row keys (see render_txt) — finding
+            # rows must not render as empty cells.
+            keys = []
+            for row in result.rows:
+                for key in row.keys():
+                    if key not in keys:
+                        keys.append(str(key))
             header = "".join("<th>{}</th>".format(esc(str(k))) for k in keys)
             body_rows = "".join(
                 "<tr>{}</tr>".format(
@@ -167,6 +181,16 @@ def render_html(result: ToolResult) -> str:
         if result.summary
         else ""
     )
+    extra_section = ""
+    if result.extra:
+        # Extra details (e.g. a tool's full assessment dict) are part
+        # of the report: JSON already carries ``extra`` verbatim and
+        # TXT renders it, so HTML must not silently drop it either.
+        extra_section = (
+            "<h2>Extra details</h2><pre>{}</pre>".format(
+                esc(json.dumps(result.extra, indent=2, ensure_ascii=False))
+            )
+        )
     return """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -186,6 +210,7 @@ th, td {{ border: 1px solid #333; padding: 8px 10px; text-align: left; word-brea
 th {{ background: #1f1f26; color: #ff6b61; }}
 tr:nth-child(even) td {{ background: #14141a; }}
 .summary {{ background: #14141a; border-left: 4px solid #e10600; padding: 12px; }}
+pre {{ background: #14141a; border: 1px solid #333; padding: 12px; white-space: pre-wrap; word-break: break-word; font-size: 12px; }}
 footer {{ text-align: center; color: #777; font-size: 12px; padding: 20px; }}
 </style>
 </head>
@@ -196,6 +221,7 @@ footer {{ text-align: center; color: #777; font-size: 12px; padding: 20px; }}
 <p class="meta">Target: {target}<br>Date: {date}</p>
 {table}
 {summary}
+{extra_section}
 </main>
 <footer>For educational purposes and authorized security testing only.<br>
 DARK IBRAHIM - https://github.com/darkibrahim193-tech</footer>
@@ -208,6 +234,7 @@ DARK IBRAHIM - https://github.com/darkibrahim193-tech</footer>
         date=esc(_utc_stamp()),
         table=table,
         summary=summary,
+        extra_section=extra_section,
     )
 
 

@@ -153,7 +153,9 @@ def test_single_param_clean_scan_reports_coverage_note(monkeypatch):
     assert "q" in note
     assert result.summary.startswith("SQLi/XSS check: 0 candidate(s) on 1 parameter(s).")
     assert _row(result, "Parameters tested") == "q"
-    assert _row(result, "Probes") == "3 attempted, 3 completed, 0 failed"
+    # v7.9.0 upgrade: 5 probes per parameter (2 SQLi error + 2 boolean
+    # differential + 1 XSS), not 3.
+    assert _row(result, "Probes") == "5 attempted, 5 completed, 0 failed"
 
 
 # ---------------------------------------------------------------------------
@@ -235,14 +237,17 @@ def test_probe_fetch_failure_is_scan_incomplete(monkeypatch):
     assert result["baseline_status"] == 200
     assert result["verdict"] == "scan_incomplete"
     assert result["complete"] is False
-    assert result["probes_attempted"] == 3
+    # v7.9.0 upgrade: 4 probes were attempted, not 5 — the boolean
+    # false probe is only sent when the boolean true probe succeeds,
+    # and here every probe failed, so the false probe was skipped.
+    assert result["probes_attempted"] == 4
     assert result["probes_completed"] == 0
-    assert result["probes_failed"] == 3
-    assert len(result["failed_probes"]) == 3
+    assert result["probes_failed"] == 4
+    assert len(result["failed_probes"]) == 4
 
     run_result = run_sqli_xss(make_ctx(target=URL_SINGLE))
     assert _row(run_result, "Verdict") == (
-        "Scan incomplete — 3 probe(s) failed, results partial")
+        "Scan incomplete — 4 probe(s) failed, results partial")
     assert _row(run_result, "Failed probes") is not None
 
 
@@ -255,7 +260,8 @@ def test_probe_fetch_raising_is_scan_incomplete(monkeypatch):
     monkeypatch.setattr("isf.plugins.ethical_tools.safe_fetch", raising_fetch)
     result = probe_sqli_xss(URL_SINGLE, mode="both", timeout=5)
     assert result["verdict"] == "scan_incomplete"
-    assert result["probes_failed"] == 3
+    # v7.9.0 upgrade: 4 failed (boolean false skipped, see above).
+    assert result["probes_failed"] == 4
 
 
 def test_incomplete_scan_still_reports_candidates_found(monkeypatch):
@@ -327,8 +333,12 @@ def test_run_mode_option_is_respected(monkeypatch):
 
 
 def test_xss_payload_unchanged_and_non_destructive(monkeypatch):
-    """Only the existing probes are sent: the two SQLi probes and the
-    single XSS token payload — nothing else, no data extraction."""
+    """Only the allowed probes are sent: the two SQLi error probes, the
+    boolean true/false pair and the single XSS token payload — nothing
+    else, no data extraction, no delay-inducing payload.
+
+    v7.9.0 upgrade: 5 probe URLs per parameter (was 3 before the
+    boolean differential pair was added)."""
     seen = []
 
     def recording_fetch(session, url, timeout=None, allow_private=False):
@@ -338,6 +348,12 @@ def test_xss_payload_unchanged_and_non_destructive(monkeypatch):
     monkeypatch.setattr("isf.plugins.ethical_tools.safe_fetch", recording_fetch)
     probe_sqli_xss(URL_SINGLE, mode="both", timeout=5)
     probe_urls = [u for u in seen if u != URL_SINGLE]
-    assert len(probe_urls) == 3
+    assert len(probe_urls) == 5
     assert any("1%27+OR+%271%27%3D%271" in u or "1' OR '1'='1" in u for u in probe_urls)
     assert any(XSS_PAYLOAD.split("<")[0] in u for u in probe_urls)
+    assert any("AND+%271%27%3D%271" in u for u in probe_urls)  # boolean true
+    assert any("AND+%271%27%3D%272" in u for u in probe_urls)  # boolean false
+    joined = " ".join(probe_urls).lower()
+    for forbidden in ("sleep(", "benchmark(", "union", "drop table",
+                      "delete from", "insert into", "load_file"):
+        assert forbidden not in joined

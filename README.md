@@ -4,7 +4,7 @@
 
 # IBRAHIM SECURITY FRAMEWORK (ISF) v7.9.0 PREMIUM EDITION
 
-**Terminal Cybersecurity Toolkit — 32 Tools, CLI + Menu, Reports**
+**Terminal Cybersecurity Toolkit — 41 Tools, CLI + Menu, Reports**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -33,7 +33,7 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## Features
 
-- **32 tools** in 6 categories (see the table below)
+- **41 tools** in 6 categories (see the table below)
 - **Interactive menu** with search/filter (`/text` or `search text`), `help` command and 3 themes (`dark`, `hacker`, `minimal`)
 - **CLI mode** — run any tool without the menu: `isf --tool port-scan -t example.com --ports 1-1000 --json`
 - **Report export** — save any result as JSON, HTML (dark theme) or TXT in `~/.isf/reports/` with a timestamped filename
@@ -44,7 +44,7 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection (v5.0.2)** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, redirects are re-validated, responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 603 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 680 automated tests (pytest) + GitHub Actions CI
 
 ## What's new in v7.9.0
 
@@ -54,7 +54,7 @@ Six new ethical power tools (38 total, Exit is now 39) plus three network tools 
 - **Google Dorking Query Builder** (`dorking`): builds Google dork queries (`site:`, `filetype:`, `inurl:`, `intitle:`) and search links for a domain + optional keyword. It never scrapes Google.
 - **Image EXIF Analyzer** (`exif-analyze`): reads EXIF/GPS metadata from a local image file with the standard library only (no upload, no Pillow needed) and scores the privacy risk. Warns that GPS data is sensitive.
 - **Instagram & Username OSINT** (`username-osint`): checks a username on public profiles (GitHub, GitLab, X, Instagram, Reddit, YouTube, TikTok) with no login and no private data. A platform that blocks the check is reported as blocked, never guessed.
-- **SQLi / XSS Checker** (`sqli-xss`): non-destructive probes (DB-error trigger, reflected-token test) for authorized targets only. Reports candidates with evidence, never exploits, exfiltrates or deletes anything.
+- **SQLi / XSS Checker** (`sqli-xss`, menu 24): professional upgrade — Web Input Discovery and SQL Injection Assessment Engine. Discovers GET query parameters (duplicates preserved), HTML forms (GET + POST, same host only) and JSON inputs; assesses with DB-error patterns, baseline comparison, boolean differential analysis and measured response-time anomalies (no SLEEP()/BENCHMARK() payload is ever sent). Same-host scope enforcement, explicit authorization, 0.3s rate limiting, max 60 requests per scan, coverage reporting (discovered / assessed / skipped / failed, coverage %), and JSON/HTML/TXT reports with confidence (0-100) and Medium severity at most. Findings are always POTENTIAL CANDIDATE, never a verified vulnerability — confirm by hand. See `docs/sqli-xss.md` and the report examples in `docs/sqli-xss-examples/`.
 - **Password Strength & Hash Audit** (`pass-audit`): fully offline entropy/strength estimate and a dictionary check of your own hash against a small built-in common-password list. Your password is never printed in full and nothing leaves the machine.
 
 Tools are numbered 01-41 in menu order, sequentially by category: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41 (Exit is 42).
@@ -86,10 +86,6 @@ Tools are numbered 01-41 in menu order, sequentially by category: Network Scanne
 - **Version 7.9.0 everywhere**; ISF stays completely free (MIT) through v8.0.8 — no paid tiers, no license activation, no feature restrictions.
 - **Tests expanded from 350 to 416** (66 new Android tests + registry updates).
 
-## Security hardening (2026-12-03, same 7.8.0 release)
-
-A full audit of the v7.8.0 code found and fixed 7 issues (full report: `docs/security-audit.md`): quarantine path traversal, APK ZIP-bomb limits, forensic-log memory exhaustion, unbounded file reads (device reports, connections files, IOC rules, observables), C2 IOC regex ReDoS guard, IP validation inside `ip_api_lookup()`, and AXML component false positives. The suite grew to **448 tests, all passing, with 84% real code coverage** (measured with pytest-cov). No version change — this is a hardening pass on 7.8.0, not a new release.
-
 ## What's new in v5.0.2
 
 - **SSRF protection** on all six URL-fetching tools (Header Analyzer, URL Scanner, Admin Finder, Technology Detector, CORS Checker, Open Redirect Checker) — centralized `safe_fetch()` with DNS resolution, redirect re-validation, hop and body-size limits.
@@ -107,41 +103,44 @@ A full audit of the v7.8.0 code found and fixed 7 issues (full report: `docs/sec
 | 01 | IP Pinger | Network Scanner | Ping a host (ICMP + TCP fallback), input validated against injection |
 | 02 | Port Scanner | Network Scanner | Custom ranges, top-100/top-1000, banner grabbing, progress bar |
 | 03 | DNS Lookup | Network Scanner | A/AAAA/MX/NS/TXT/CNAME/SOA + SPF & DMARC check |
-| 04 | Security Header Analyzer | Network Scanner | Final response after redirects (chain shown), documented scoring (HSTS 25, CSP 30, XFO 15, XCTO 10, Referrer-Policy 10, Permissions-Policy 10), HSTS preload as its own finding, per-header valid/weak/invalid/n/a, score 0–100, grade A–F |
-| 05 | IP Tracker | OSINT | Geolocation, ISP and map link for a public IP — ipwho.is (primary, HTTPS) + ip-api.com fallback (HTTPS, HTTP on 403), provider shown |
-| 06 | My IP Info | OSINT | Local, LAN and public IP with ISP info |
-| 07 | Phone Info | OSINT | Country, carrier, line type, timezone (`phonenumbers`) |
-| 08 | Username Search (GitHub) | OSINT | Check a username on GitHub, show profile |
-| 09 | WHOIS Lookup | OSINT | Registrar, creation/expiry dates, name servers |
-| 10 | URL Scanner | Web Utilities | Up/down, status code, response time, server header |
-| 11 | Admin Panel Finder | Web Utilities | Common admin paths with soft-404 filtering |
-| 12 | Subdomain Finder | Web Utilities | crt.sh + wordlist (+ custom wordlist), wildcard detection, de-duplicated |
-| 13 | SSL Certificate Info | Web Utilities | Subject, issuer, expiry date, days left, SANs |
-| 14 | Technology Detector | Web Utilities | CMS, frameworks and servers from headers + HTML |
-| 15 | CORS Misconfiguration Checker | Web Utilities | Reflected-origin / wildcard CORS verdict |
-| 16 | Open Redirect Checker | Web Utilities | Tests common redirect parameters for open redirects |
-| 17 | MD5 Hash Generator | Security Utilities | MD5 hash of any text |
-| 18 | SHA-256 Hash Generator | Security Utilities | SHA-256 hash of any text |
-| 19 | Password Generator | Security Utilities | Strong random password, 8–64 chars |
-| 20 | Base64 Encoder / Decoder | Security Utilities | Encode / decode Base64 |
-| 21 | MAC Address Lookup | Security Utilities | Vendor (OUI) lookup for a MAC address |
-| 22 | Hash Identifier | Security Utilities | Identify MD5, SHA-1, SHA-256, SHA-512, bcrypt, Argon2... |
-| 23 | JWT Decoder | Security Utilities | Decode JWT header/payload (signature NOT verified) |
-| 24 | System Info | System Info | OS, CPU, Python version, host details |
-| 25 | Check VPN / Proxy | System Info | VPN/proxy heuristic via public IP and ISP data |
-| 26 | Android RAT Detection | Android Security & Malware Intelligence | RAT/spyware indicator scoring for an APK (static) |
-| 27 | APK Security Analysis | Android Security & Malware Intelligence | Manifest, permissions, certificate, ZIP integrity |
-| 28 | Android Network Threat Monitor | Android Security & Malware Intelligence | C2 indicators in supplied connections/domains |
-| 29 | C2 Indicator Intelligence | Android Security & Malware Intelligence | IOC matching (domains, IPs, hashes, URLs, ports) |
-| 30 | Android Device Security Audit | Android Security & Malware Intelligence | Device posture from a supplied JSON report |
-| 31 | Android Forensic Log Analysis | Android Security & Malware Intelligence | Suspicious events, timeline, evidence metadata |
-| 32 | Malware Sample Quarantine | Android Security & Malware Intelligence | Safe sample isolation (copy, SHA-256 verified) |
-| 33 | Website Vulnerability Scanner | Web Utilities | Tech detection + real NVD CVE lookup, score 0-100 + grade |
-| 34 | Google Dorking Query Builder | OSINT | Google dork queries + search links for a domain (no scraping) |
-| 35 | Image EXIF Analyzer | OSINT | EXIF/GPS metadata from a local image, privacy risk score (no upload) |
-| 36 | Instagram & Username OSINT | OSINT | Username check on public profiles, no login (blocked = reported) |
-| 37 | SQLi / XSS Checker | Web Utilities | Non-destructive SQLi/XSS probes for authorized targets, candidates only |
-| 38 | Password Strength & Hash Audit | Security Utilities | Offline password strength + hash audit, common-password dictionary check |
+| 04 | Security Header Analyzer | Network Scanner | Grade security headers (HSTS, CSP, XFO...) A-F |
+| 05 | DNS Resolution Time | Network Scanner | Real DNS resolution time in ms (per-query + average) |
+| 06 | IPv4 / IPv6 Detection | Network Scanner | IPv4/IPv6 addresses, dual-stack status and reachability |
+| 07 | Network Quality Classification | Network Scanner | Latency + loss, graded Excellent/Good/Fair/Poor |
+| 08 | IP Tracker | OSINT | Geolocation, ISP and map link for a public IP |
+| 09 | My IP Info | OSINT | Local, LAN and public IP with ISP info |
+| 10 | Phone Info | OSINT | Country, carrier, line type, timezone (`phonenumbers`) |
+| 11 | Username Search (GitHub) | OSINT | Check a username on GitHub, show profile |
+| 12 | WHOIS Lookup | OSINT | Registrar, creation/expiry dates, name servers |
+| 13 | Google Dorking Query Builder | OSINT | Google dork queries + search links for a domain (no scraping) |
+| 14 | Image EXIF Analyzer | OSINT | EXIF/GPS metadata from a local image, privacy risk score (no upload) |
+| 15 | Instagram & Username OSINT | OSINT | Username check on public profiles, no login (blocked = reported) |
+| 16 | URL Scanner | Web Utilities | Up/down, status code, response time, server header |
+| 17 | Admin Panel Finder | Web Utilities | Common admin paths with soft-404 filtering |
+| 18 | Subdomain Finder | Web Utilities | crt.sh + wordlist (+ custom wordlist), wildcard detection |
+| 19 | SSL Certificate Info | Web Utilities | Subject, issuer, expiry date, days left, SANs |
+| 20 | Technology Detector | Web Utilities | CMS, frameworks and servers from headers + HTML |
+| 21 | CORS Misconfiguration Checker | Web Utilities | Reflected-origin / wildcard CORS verdict |
+| 22 | Open Redirect Checker | Web Utilities | Tests common redirect parameters for open redirects |
+| 23 | Website Vulnerability Scanner | Web Utilities | Tech detection + real NVD CVE lookup, score 0-100 + grade |
+| 24 | SQLi / XSS Checker | Web Utilities | Input discovery (GET/forms/JSON) + SQLi/XSS assessment, coverage + confidence, candidates only |
+| 25 | MD5 Hash Generator | Security Utilities | MD5 hash of any text |
+| 26 | SHA-256 Hash Generator | Security Utilities | SHA-256 hash of any text |
+| 27 | Password Generator | Security Utilities | Strong random password, 8–64 chars |
+| 28 | Base64 Encoder / Decoder | Security Utilities | Encode / decode Base64 |
+| 29 | MAC Address Lookup | Security Utilities | Vendor (OUI) lookup for a MAC address |
+| 30 | Hash Identifier | Security Utilities | Identify MD5, SHA-1, SHA-256, SHA-512, bcrypt, Argon2... |
+| 31 | JWT Decoder | Security Utilities | Decode JWT header/payload (signature NOT verified) |
+| 32 | Password Strength & Hash Audit | Security Utilities | Offline password strength + hash audit, common-password dictionary check |
+| 33 | System Info | System Info | OS, CPU, Python version, host details |
+| 34 | Check VPN / Proxy | System Info | VPN/proxy heuristic via public IP and ISP data |
+| 35 | Android RAT Detection | Android Security & Malware Intelligence | RAT/spyware indicator scoring for an APK (static) |
+| 36 | APK Security Analysis | Android Security & Malware Intelligence | Manifest, permissions, certificate, ZIP integrity |
+| 37 | Android Network Threat Monitor | Android Security & Malware Intelligence | C2 indicators in supplied connections/domains |
+| 38 | C2 Indicator Intelligence | Android Security & Malware Intelligence | IOC matching (domains, IPs, hashes, URLs, ports) |
+| 39 | Android Device Security Audit | Android Security & Malware Intelligence | Device posture from a supplied JSON report |
+| 40 | Android Forensic Log Analysis | Android Security & Malware Intelligence | Suspicious events, timeline, evidence metadata |
+| 41 | Malware Sample Quarantine | Android Security & Malware Intelligence | Safe sample isolation (copy, SHA-256 verified) |
 
 **System command:** `42` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
 
@@ -338,8 +337,8 @@ ISF-v7.8.0/
 │       ├── security.py     # Hashes, password, Base64, MAC, hash-id, JWT
 │       ├── system.py       # System info, VPN check
 │       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
-│       └── android.py      # 7 Android tools (menu numbers 26-32)
-├── tests/                  # pytest test suite (603 tests)
+│       └── android.py      # 7 Android tools (menu numbers 35-41)
+├── tests/                  # pytest test suite (680 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -367,7 +366,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-603 automated tests — the suite runs fully offline, no network access needed.
+680 automated tests — the suite runs fully offline, no network access needed.
 
 ## Known limitations
 

@@ -1,8 +1,41 @@
 # Changelog
 
+## [Unreleased] - 2026-12-04 - OPTION 24 SQLi/XSS PROFESSIONAL UPGRADE
+
+- **SQLi / XSS Checker** (`sqli-xss`, menu 24) upgraded to a modular Web Input Discovery and SQL Injection Assessment Engine (`isf/plugins/sqli_engine.py`, ~1000 lines; `isf/plugins/ethical_tools.py` keeps `probe_sqli_xss`, `run_sqli_xss`, `detect_sqli_errors`, `reflection_found`, `SQLI_PROBES`, `XSS_TOKEN`, `MAX_TEST_PARAMS` as thin wrappers, so existing imports and tests keep working).
+- **Input discovery**: GET query parameters (duplicates preserved, each name tested once with all occurrences replaced), HTML forms (GET + POST via stdlib `html.parser`, no new dependency), JSON inputs (top-level keys, depth <= 2), URL query parsing, input source tracking (`url-query` / `form-get` / `form-post` / `json` / `default`), and discovery limitations reporting (JavaScript-rendered inputs are not discovered, file/submit inputs and multipart forms are skipped, nested JSON beyond depth 2 is not tested).
+- **SQLi assessment**: DB error patterns (12, was 9), baseline response comparison (status, length, body), boolean differential analysis (true condition must behave like the baseline, false must not), controlled response-time anomaly detection (timing is only measured — no SLEEP() / BENCHMARK() or delay-inducing payload is ever sent; a timing anomaly alone is inconclusive, never a finding), parameter-specific assessment, confidence scoring (db_error 70, reflected_token 65, boolean_differential 55) and false-positive reduction (errors already in the baseline are subtracted; XSS needs the token AND an unencoded `<script>` tag in the same reflection — see the B1 fix below).
+- **Scope and safety**: explicit authorization via the shared `require_authorization()` gate before any request; all forms/actions restricted to the target host (out-of-scope form actions are skipped, out-of-scope redirects stop the scan); conservative rate limiting (0.3s between requests in menu/CLI mode); request limit (default 60, `--max-requests`); per-parameter limit (default 4, `--max-params` 1-20); timeout from the configured `ctx.timeout`; fail-fast transport (no retries on 429/5xx).
+- **Coverage engine**: discovered / assessed / skipped / failed counts, coverage % (verified ÷ all known inputs — see the P0 fix below), inconclusive results with reasons, per-check failure reasons (timeout / blocked / connection / dns / http_403 / http_404 / http_500 / redirect / request_limit). Coverage is never reported as complete while inputs remain untested (`coverage_complete` is False when anything was skipped or failed).
+- **P0 fixes (2026-12-04 audit, before upload)**:
+  - **B1 (XSS false positive)**: `reflection_found()` now requires the token and an unencoded `<script>` tag to belong to the *same* reflection — the exact payload, or a `<script` tag within 64 characters after the token. A token echoed as plain text on a page that merely contains an unrelated `<script>` elsewhere is no longer a finding. `reflection_context()` also records the context (`html` / `tag_attribute` / `escaped_or_unrelated`) in the finding.
+  - **B2 (blocked probes counted as completed)**: a probe that returns HTTP 403/404/500 or a 3xx redirect is now a FAILED probe (`probes_failed`, `complete` False), not a completed one. A scan whose probes were blocked reports `scan_incomplete` with 0% verified coverage — never `no_candidates` at 100%. A baseline HTTP 4xx/5xx also forces `scan_incomplete`.
+  - **B3 (coverage %)**: `coverage_percent` is now verified coverage — inputs with at least one completed HTTP 2xx probe and no failed check, divided by *all* known inputs (discovered inputs plus inputs skipped at discovery, e.g. submit/file inputs). `verified_coverage_percent`, `verified` and `total` are also reported. The old assessed ÷ discovered formula could read 100% while inputs were skipped.
+  - **B7 (timeout misclassified)**: `classify_fetch_error()` now unwraps the exception cause chain, so a `ReadTimeoutError` wrapped in a `ConnectionError` is classified `timeout`, not `connection`.
+  - **B4 (CLI mode digits)**: `--mode 1` / `2` / `3` now map to `sqli` / `xss` / `both` in CLI mode too (previously they silently became `both`).
+  - **B8 (findings lost in TXT/HTML)**: findings are now label/value rows in `run_sqli_xss` (parameter, method, confidence, severity and evidence visible in every format), and `render_txt()` / `render_html()` in `isf/core/report.py` now use the union of all row keys instead of only the first row's keys, so mixed rows can never render as empty cells again.
+- **Reporting**: the full assessment dict is in every report (`ToolResult.extra["assessment"]` — JSON carries it verbatim; TXT already rendered `extra`; HTML now renders an "Extra details" section too). Verdicts: `no_candidates` / `potential_candidate` / `inconclusive` (new: baseline HTTP 4xx/5xx, empty body, ambiguous boolean result, timing anomaly) / `scan_incomplete`. Findings are always POTENTIAL CANDIDATE with confidence and severity Medium at most — this scanner can never report a "verified vulnerability". Report examples from a local lab server only: `docs/sqli-xss-examples/`.
+- **CLI**: new flags `--max-params` and `--max-requests` for `sqli-xss` (wired through `isf/main.py`; plugin `cli_flags` updated so `validate_plugin_cli_flags` stays green). Menu behaviour unchanged (URL + mode prompts). Slug `sqli-xss`, menu number 24 and tool name unchanged.
+- **Tests**: new `tests/test_sqli_xss_engine.py` (37 tests at first, 45 after the P0 fixes) — GET/POST/JSON discovery, duplicates, multiple parameters, empty responses, HTTP 403/404/500, timeouts, redirects (in-scope followed, out-of-scope stopped), false positives (baseline error, token without `<script>`, boolean both-like-baseline), scope enforcement, rate limiting, request limit, report generation, and a local `http.server` lab on 127.0.0.1 (vulnerable search, forms, JSON, redirect, 403). P0 regression tests added: XSS token as plain text + unrelated `<script>` is not a finding (B1); baseline 200 with all probes 403 is `scan_incomplete` at 0% coverage (B2); 1 assessed input + 1 skipped submit input is 50% verified coverage (B3); a timeout wrapped in a ConnectionError is classified `timeout` (B7); CLI `--mode 1` / `2` map to sqli / xss (B4); findings are visible in the TXT/HTML tables, not only in the JSON blob (B8). Existing tests updated only where behaviour intentionally changed: clean scans now send 5 probes per parameter (2 SQLi error + 2 boolean + 1 XSS, was 3); when the boolean true probe fails the false probe is skipped (4 attempts, not 5); a baseline HTTP 4xx/5xx or a blocked probe now gives `scan_incomplete` instead of `inconclusive`. Full suite: **680 passed** (measured 2026-12-04 after the P0 fixes; was 672 before them).
+- **Docs**: new `docs/sqli-xss.md` (capabilities, limitations, Kali NetHunter Rootless install + verify steps).
+
+### Known limitations (Option 24)
+- Findings are candidates, not proof — confirm by hand. No exploitation, no data extraction, no authentication bypass.
+- JavaScript-rendered inputs are not discovered (no browser); JavaScript-heavy apps will show low coverage honestly.
+- Boolean differential can be fooled by dynamic pages; timing anomalies are inconclusive only.
+- Kali / Termux / NetHunter Rootless / ARM64 were NOT verified in the build environment (Python 3.12 only) — verify on your own device with the steps in `docs/sqli-xss.md`.
+
+## [Unreleased] - 2026-12-04 - MENU RENUMBERING
+
+- **Menu numbers 01-42, sequential by category** - tools are now numbered in display order: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41, Exit 42. Tool slugs (`isf --tool <slug>`) and all tool behaviour are unchanged; only the menu numbers changed. No version change.
+
 ## [7.9.0] - 2026-12-03 - ETHICAL POWER TOOLS
 
-Six new ethical tools (38 total, Exit is now 39). Version bumped to 7.9.0 everywhere (code, pyproject, README badge, User-Agent). The original 01-32 tool numbers are unchanged; the new tools are appended as 33-38.
+Version 7.9.0 grew in two stages — do not mix their counts:
+
+- **Stage 1 (2026-12-03):** six new ethical tools added to the 32 tools of v7.8.0, making **38 tools total** (Exit was then 39). Version bumped to 7.9.0 everywhere (code, pyproject, README badge, User-Agent). The original 01-32 tool numbers are unchanged at this stage; the new tools are appended as 33-38.
+- **Stage 2 (2026-12-03):** three network tools added (`dns-timing`, `ip-version`, `net-quality`), making **41 tools total** (Exit is now 42). The menu was then renumbered 01-41 sequentially by category — see the "MENU RENUMBERING" section above.
+- **Stage 3 (Unreleased, 2026-12-04):** the Option 24 SQLi/XSS upgrade plus the P0 audit fixes — see the top of this file. No new tools, still **41 tools**; the full test suite is now **680 tests**.
 
 ### Added
 - **Website Vulnerability Scanner** (`vuln-scan`, Web Utilities): ported from the standalone Vulnerability Scanner v3.0.6 — version-aware tech detection + real NVD CVE lookup, score 0-100 + grade. CVEs are candidates, not proof.
@@ -39,7 +72,7 @@ Six new ethical tools (38 total, Exit is now 39). Version bumped to 7.9.0 everyw
 - New `tests/test_ip_lookup.py` (23 tests): primary ipwho.is success (incl. 103.153.170.4 Bangladesh/Chittagong), primary 429 then fallback success, fallback 403-then-HTTP success, both providers failing, rate limit on both (Retry-After reported), connection/DNS/timeout failures, invalid JSON, success=false with the provider message, 9 non-public IP rejections (private/loopback/CGNAT/link-local/multicast/unspecified/reserved), missing fields, free-tier hosting/proxy keys omitted. Header analyzer: `tests/test_grading.py` grew to 23 tests (scoring boundaries, CSP tiers, preload, HSTS on HTTP, frame-ancestors, malformed values, every deduction explained) and `tests/test_plugins_network.py` gained 4 run-level tests (redirect chain, no-redirect, HTTP target, scoring model + limitations rows).
 
 ### Tests
-- New test file `tests/test_plugins_ethical.py` plus registry/menu contract updates (32 -> 38 tools). Hardening copy: 450 -> 603 tests, all passing. Base copy: 418 -> 571 tests, all passing.
+- New test file `tests/test_plugins_ethical.py` plus registry/menu contract updates (32 -> 38 tools). At this stage the counts were: hardening copy 450 -> **603 tests**, all passing; base copy 418 -> **571 tests**, all passing. Those were the counts at the 7.9.0 release stage — the Option 24 upgrade (Unreleased, 2026-12-04, top of this file) later grew the base suite to **680 tests** (672 after the upgrade, 680 after the P0 fixes).
 
 ### Known limitations
 - NVD lookup is keyword-based and rate-limited (8s pause, no API key); CVEs are candidates, not proof of exploitability.
@@ -48,31 +81,6 @@ Six new ethical tools (38 total, Exit is now 39). Version bumped to 7.9.0 everyw
 - Kali / Termux / NetHunter Rootless / ARM64 were NOT verified in the build environment (Python 3.12 only) — verify on your own device.
 
 All notable changes to the IBRAHIM SECURITY FRAMEWORK (ISF) are documented here.
-
-## [Unreleased] - 2026-12-03 - PROFESSIONAL ENGINEERING FIX & SECURITY HARDENING
-
-Full repository audit, bug fixing, documentation synchronisation and security hardening of v7.8.0. No version change — this is a hardening pass on the same 7.8.0 release, not a new release. Not uploaded to GitHub yet. Full report: `docs/security-audit.md`.
-
-- **Menu renumbering (2026-12-04)** - tools are now numbered 01-41 sequentially by category (Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41; Exit 42). Slugs and tool behaviour are unchanged; only the menu numbers changed. No version change.
-
-### Security fixed
-- **Quarantine path traversal (HIGH)** — `verify_quarantine` / `restore_file` used a user-supplied stored name directly as a path component, so `../../secret.txt` could escape the quarantine directory. Stored names are now validated (`is_safe_stored_name`: single plain file name only) and symlinked quarantine directories / stored files / metadata files are refused.
-- **APK ZIP bomb (MEDIUM)** — `analyze_apk` decompressed entries (`testzip()`, `zf.read()`) with no cap. Total decompressed size (1 GB), entry count (100,000) and manifest size (20 MB, capped read) are now checked before decompression; an oversized manifest is reported once, never parsed.
-- **Forensic log memory exhaustion (MEDIUM)** — `analyze_log_file` read the whole file into memory twice with no size cap. A 100 MB size cap is enforced first and the log is now streamed line by line.
-- **Unbounded file reads (MEDIUM)** — device reports (10 MB), connections files (50 MB), IOC rules (1 MB) and observables files (10 MB) are now size-capped before reading (`isf.android.read_text_capped`).
-- **C2 IOC regex ReDoS (LOW)** — analyst-supplied URL patterns are regexes run per observable. Patterns over 500 chars or with nested quantifiers (`(a+)+`, `(?:\w*)*`) are now dropped with a warning; rule lists are capped (1,000 patterns, 10,000 other entries); observables are capped at 4,096 chars / 100,000 per run; hash files are capped at 500 MB.
-- **IP-in-URL validation (LOW)** — `ip_api_lookup()` interpolated its argument into the request path without validating it. It now rejects anything that is not a valid IPv4 address before any network call.
-- **AXML false positives (LOW)** — binary-manifest component detection used substring matching (`"Service" in value`), misclassifying strings like `ServiceHelper`. Components now need a class-name shape (suffix or dotted last segment).
-
-### Changed
-- `SECURITY.md` corrected: the SSRF claim now says exactly what is true — *user-supplied* URLs go through `safe_fetch()`; the three fixed-host API calls (GitHub username search, MAC vendor lookup, release update check) use strictly validated input, timeouts and TLS verification, and were reviewed in the audit.
-- `docs/android-audit.md` corrected: test-suite line now says 17 files / 448 tests / 32-tool contract (was 16 files / 350 tests / 25-tool contract).
-- Test count: 416 → **448 tests** (32 new hardening regression tests in `tests/test_hardening.py`), all passing. Real code coverage measured for the first time: **84% total** (baseline 83%), above the 80% target.
-
-### Known limitations (unchanged)
-- DNS rebinding TOCTOU window remains (documented in SECURITY.md): `safe_fetch()` validates the resolved IP immediately before connecting but does not pin the TCP connection to it.
-- The ReDoS guard is a heuristic (length + nested-quantifier rejection), not a proof — a pathological regex could still be slow; treat shared IOC feeds as untrusted data.
-- Kali / Termux / NetHunter Rootless / ARM64 were NOT verified in the build environment (Python 3.12 only) — verify on your own device.
 
 ## [7.8.0] - 2026-12-03 - ANDROID SECURITY & MALWARE INTELLIGENCE
 
@@ -94,7 +102,7 @@ A new defensive subsystem: **ISF ANDROID SECURITY & MALWARE INTELLIGENCE**. Seve
 - Registry contract tests updated from 25 to 32 tools; version tests updated to 7.8.0.
 
 ### Tests
-- Test suite expanded from 350 to **416 tests** (66 new Android tests covering all seven engines, plugin wrappers and CLI smoke tests). All 416 pass. Coverage measured later in the 2026-12-03 hardening pass: 83% total at 416 tests, 84% at 448 tests.
+- Test suite expanded from 350 to **416 tests** (66 new Android tests covering all seven engines, plugin wrappers and CLI smoke tests). All 416 pass. Coverage was not measured (pytest-cov is not installed in the build environment).
 
 ### Known limitations
 - Static, offline analysis only — no live-device access, no app install/run/remove.

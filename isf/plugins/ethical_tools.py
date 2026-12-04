@@ -1010,48 +1010,44 @@ def run_username_osint(ctx: ToolContext) -> Optional[ToolResult]:
 
 
 # ---------------------------------------------------------------------------
-# 37. SQLi / XSS Checker (non-destructive probes, authorized targets only)
+# 24. SQLi / XSS Checker (non-destructive probes, authorized targets only)
+#
+# The assessment engine lives in isf/plugins/sqli_engine.py
+# (discovery, boolean differential, timing, coverage, scope). This
+# module keeps the original public names as thin wrappers so existing
+# imports and tests keep working: detect_sqli_errors,
+# reflection_found, probe_sqli_xss, run_sqli_xss, SQLI_PROBES,
+# XSS_TOKEN, XSS_PAYLOAD and MAX_TEST_PARAMS.
 # ---------------------------------------------------------------------------
 
-SQLI_ERROR_PATTERNS = [
-    (r"you have an error in your sql syntax", "MySQL syntax error"),
-    (r"warning: mysql", "MySQL warning"),
-    (r"unclosed quotation mark after the character string", "MSSQL error"),
-    (r"ORA-01756|ORA-00933|ORA-00936", "Oracle error"),
-    (r"SQLite.*error|sqlite3\.OperationalError", "SQLite error"),
-    (r"PG::SyntaxError|unterminated quoted string", "PostgreSQL error"),
-    (r"supplied argument is not a valid MySQL", "MySQL error"),
-    (r"Microsoft OLE DB Provider", "OLE DB error"),
-    (r"java\.sql\.SQLException", "JDBC SQL error"),
+from isf.plugins.sqli_engine import (  # noqa: E402
+    DEFAULT_MAX_REQUESTS,
+    DEFAULT_MIN_DELAY,
+    MAX_TEST_PARAMS,
+    SQLI_ERROR_PATTERNS,
+    SQLI_PROBES,
+    XSS_PAYLOAD,
+    XSS_TOKEN,
+    assess_url,
+    detect_sqli_errors,
+    reflection_context,
+    reflection_found,
+)
+
+__all__ = [
+    "detect_sqli_errors", "reflection_found", "reflection_context",
+    "probe_sqli_xss",
+    "run_sqli_xss", "SQLI_ERROR_PATTERNS", "SQLI_PROBES",
+    "XSS_TOKEN", "XSS_PAYLOAD", "MAX_TEST_PARAMS",
 ]
-
-XSS_TOKEN = "isfxss7d3"
-XSS_PAYLOAD = XSS_TOKEN + "<script>alert(1)</script>"
-SQLI_PROBES = ["'", "1' OR '1'='1"]
-MAX_TEST_PARAMS = 4
-
-
-def detect_sqli_errors(body):
-    """Return the DB error descriptions found in a response body (pure)."""
-    found = []
-    text = body or ""
-    for pattern, label in SQLI_ERROR_PATTERNS:
-        if re.search(pattern, text, re.IGNORECASE):
-            found.append(label)
-    return found
-
-
-def reflection_found(body, token=XSS_TOKEN):
-    """Return True when the token AND an unencoded <script> tag are
-    reflected in the response body (pure function)."""
-    text = body or ""
-    if token not in text:
-        return False
-    return "<script>" in text
 
 
 def _test_url(base_url, param, value):
-    """Return a copy of ``base_url`` with ``param`` set to ``value``."""
+    """Return a copy of ``base_url`` with ``param`` set to ``value``.
+
+    Kept for backward compatibility; the engine replaces every
+    occurrence of ``param`` instead of collapsing duplicates.
+    """
     parsed = urlparse(base_url)
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
     query[param] = value
@@ -1061,9 +1057,9 @@ def _test_url(base_url, param, value):
 def _fetch_body(session, url, timeout, allow_private):
     """Fetch one URL via safe_fetch and return (status, body) or None.
 
-    Any fetch failure (blocked, unreachable, timeout, transport
-    error) returns None so the caller can count it as a failed
-    probe instead of crashing the scan.
+    Kept for backward compatibility. Any fetch failure (blocked,
+    unreachable, timeout, transport error) returns None so the
+    caller can count it as a failed probe instead of crashing.
     """
     try:
         response = safe_fetch(session, url, timeout=timeout, allow_private=allow_private)
@@ -1072,143 +1068,89 @@ def _fetch_body(session, url, timeout, allow_private):
         return None
 
 
-def probe_sqli_xss(url, session=None, mode="both", timeout=10, allow_private=False):
+def _ethical_get(session, url, timeout, allow_private):
+    """GET transport for the engine, using this module's ``safe_fetch``.
+
+    ``safe_fetch`` is looked up on this module (not imported into the
+    engine) so tests that monkeypatch
+    ``isf.plugins.ethical_tools.safe_fetch`` still control every GET.
+    Exceptions propagate so the engine can classify them (timeout /
+    blocked / connection) instead of losing the reason.
+    """
+    return safe_fetch(session, url, timeout=timeout, allow_private=allow_private)
+
+
+def _int_option(value, default, low, high):
+    """Parse an integer option, clamped to [low, high]."""
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def probe_sqli_xss(url, session=None, mode="both", timeout=10, allow_private=False,
+                   max_params=MAX_TEST_PARAMS, max_requests=DEFAULT_MAX_REQUESTS,
+                   min_delay=0.0):
     """Probe a URL for SQLi / XSS candidates. Returns a findings dict.
 
+    Thin wrapper over :func:`isf.plugins.sqli_engine.assess_url`.
     ``mode`` is "sqli", "xss" or "both". Only non-destructive probes
-    are sent: a quote that can trigger a DB error message, and a
-    unique token inside a <script> tag to test reflection. Nothing
-    is exploited, exfiltrated or deleted. Findings are candidates
-    with evidence, never proof of exploitability — this scanner can
-    only report POTENTIAL CANDIDATE findings, never a confirmed
-    vulnerability.
+    are sent: a quote that can trigger a DB error message, a
+    boolean true/false condition pair, and a unique token inside a
+    <script> tag to test reflection. Nothing is exploited,
+    exfiltrated or deleted. Findings are candidates with evidence,
+    confidence and severity, never proof of exploitability — this
+    scanner can only report POTENTIAL CANDIDATE findings, never a
+    confirmed vulnerability.
 
     Coverage reporting (all keys are always present):
 
     * ``params`` — the parameters actually tested (at most
-      ``MAX_TEST_PARAMS``); ``params_from_url`` — every parameter
-      found in the URL; ``params_skipped`` — parameters beyond the
-      cap that were NOT tested.
+      ``max_params``); ``params_from_url`` — every parameter
+      found in the URL; ``params_skipped`` — URL parameters beyond
+      the cap that were NOT tested.
     * ``param_source`` — "url" when the URL had query parameters,
       "default" when the URL had none and the default parameter
       "q" was invented for the test.
+    * ``discovered_inputs`` — every input found (URL query, HTML
+      form, JSON), each with its source; ``skipped_inputs`` —
+      inputs found but not tested, each with a reason.
     * ``injection_points`` — one ``{"parameter", "test", "probes"}``
       entry per (parameter, test) actually attempted.
     * ``probes_attempted`` / ``probes_completed`` / ``probes_failed``
-      and ``failed_probes`` (``{"parameter", "test", "probe"}``).
+      and ``failed_probes`` (``{"parameter", "test", "probe"}``);
+      ``failed_checks`` adds the reason for every failed check
+      (timeout / blocked / connection / http_403 / http_404 /
+      http_500 / redirect / request_limit).
+    * ``coverage`` — discovered / assessed / skipped / failed
+      counts, ``verified`` (inputs with a completed 2xx probe and
+      no failed check) and ``coverage_percent`` (verified ÷ all
+      known inputs, including inputs skipped at discovery);
+      ``coverage_complete`` is True only when nothing was skipped
+      or failed.
     * ``complete`` — True only when the baseline fetch succeeded
-      and no probe fetch failed.
+      and no check failed (transport, HTTP error, redirect or
+      request limit). A probe that got HTTP 403/404/500 is a
+      failed probe, not a completed one.
     * ``verdict`` — "no_candidates" (clean completed scan),
       "potential_candidate" (at least one finding, scan complete),
-      or "scan_incomplete" (baseline unreachable, or any probe
-      fetch failed — even when candidates were also found).
+      "inconclusive" (responses received but the assessment could
+      not decide, e.g. an empty body or an ambiguous boolean
+      result),
+      or "scan_incomplete" (baseline unreachable or HTTP 4xx/5xx,
+      any probe fetch or HTTP error failed, or the request limit
+      was hit — even when candidates were also found).
     """
-    mode = (mode or "both").strip().lower()
-    if mode not in ("sqli", "xss", "both"):
-        mode = "both"
-    result = {"url": url, "mode": mode, "params": [], "findings": [],
-              "baseline_status": None, "error": "",
-              "param_source": "url", "params_from_url": [],
-              "params_skipped": [], "injection_points": [],
-              "probes_attempted": 0, "probes_completed": 0,
-              "probes_failed": 0, "failed_probes": [],
-              "complete": False, "verdict": "scan_incomplete"}
-    target = normalize_url(url)
-    if not target:
-        result["error"] = "No URL given."
-        return result
-    parsed = urlparse(target)
-    params_from_url = [k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)]
-    result["params_from_url"] = params_from_url
-    if not params_from_url:
-        result["param_source"] = "default"
-        params = ["q"]
-        target = _test_url(target, "q", "test")
-    else:
-        params = params_from_url[:MAX_TEST_PARAMS]
-        result["params_skipped"] = params_from_url[MAX_TEST_PARAMS:]
-    result["params"] = params
-    own_session = session is None
-    if own_session:
-        session = get_session(timeout=timeout)
-    points: dict[tuple[str, str], int] = {}
-    probes_attempted = 0
-    probes_completed = 0
-    failed_probes: list[dict[str, str]] = []
-    try:
-        baseline = _fetch_body(session, target, timeout, allow_private)
-        if baseline is None:
-            result["error"] = "Could not fetch the target (blocked or unreachable)."
-            return result
-        result["baseline_status"] = baseline[0]
-        baseline_body = baseline[1]
-        baseline_errors = detect_sqli_errors(baseline_body)
-
-        def _do_probe(param, test, probe, probe_url):
-            """Fetch one probe URL, tracking attempts and failures."""
-            nonlocal probes_attempted, probes_completed
-            probes_attempted += 1
-            points[(param, test)] = points.get((param, test), 0) + 1
-            fetched = _fetch_body(session, probe_url, timeout, allow_private)
-            if fetched is None:
-                failed_probes.append(
-                    {"parameter": param, "test": test, "probe": probe})
-                return None
-            probes_completed += 1
-            return fetched
-
-        for param in params:
-            if mode in ("sqli", "both"):
-                for probe in SQLI_PROBES:
-                    fetched = _do_probe(
-                        param, "SQLi", probe,
-                        _test_url(target, param, probe))
-                    if fetched is None:
-                        continue
-                    errors = [e for e in detect_sqli_errors(fetched[1]) if e not in baseline_errors]
-                    if errors:
-                        result["findings"].append({
-                            "parameter": param, "test": "SQLi",
-                            "result": "POTENTIAL CANDIDATE",
-                            "evidence": "DB error after probe {!r}: {}".format(probe, ", ".join(errors)),
-                        })
-                        break
-            if mode in ("xss", "both"):
-                fetched = _do_probe(
-                    param, "XSS", XSS_PAYLOAD,
-                    _test_url(target, param, XSS_PAYLOAD))
-                if fetched is not None and reflection_found(fetched[1]):
-                    result["findings"].append({
-                        "parameter": param, "test": "XSS",
-                        "result": "POTENTIAL CANDIDATE",
-                        "evidence": "Token '{}' and an unencoded <script> tag were reflected in the response.".format(XSS_TOKEN),
-                    })
-        result["injection_points"] = [
-            {"parameter": param, "test": test, "probes": count}
-            for (param, test), count in points.items()
-        ]
-        result["probes_attempted"] = probes_attempted
-        result["probes_completed"] = probes_completed
-        result["probes_failed"] = len(failed_probes)
-        result["failed_probes"] = failed_probes
-        result["complete"] = not failed_probes
-        if failed_probes:
-            result["verdict"] = "scan_incomplete"
-        elif result["findings"]:
-            result["verdict"] = "potential_candidate"
-        else:
-            result["verdict"] = "no_candidates"
-    finally:
-        if own_session:
-            try:
-                session.close()
-            except Exception:
-                pass
-    return result
+    return assess_url(
+        url, session=session, mode=mode, timeout=timeout,
+        allow_private=allow_private, max_params=max_params,
+        max_requests=max_requests, min_delay=min_delay,
+        get_fn=_ethical_get,
+    )
 
 
 def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
-    """[37] Test for SQLi / XSS candidates (authorized targets only)."""
+    """[24] Test for SQLi / XSS candidates (authorized targets only)."""
     raw = ctx.target or ctx.ask("\n[?] Enter target URL (only sites you own or may test): ", key="target")
     url = normalize_url(raw)
     if not url:
@@ -1220,28 +1162,66 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
     if ctx.interactive:
         choice = ctx.ask("[?] Test (1=SQLi, 2=XSS, 3=both, default 3): ", key="mode", default="3")
         mode = {"1": "sqli", "2": "xss", "3": "both"}.get(str(choice).strip(), "both")
+    else:
+        # B4: the CLI digits 1/2/3 mean the same as in the menu.
+        mode = {"1": "sqli", "2": "xss", "3": "both"}.get(
+            str(mode).strip().lower(), str(mode).strip().lower() or "both")
+    max_params = _int_option(ctx.options.get("max_params"), MAX_TEST_PARAMS, 1, 20)
+    max_requests = _int_option(ctx.options.get("max_requests"), DEFAULT_MAX_REQUESTS, 1, 200)
+    try:
+        min_delay = float(ctx.options.get("min_delay", DEFAULT_MIN_DELAY))
+    except (TypeError, ValueError):
+        min_delay = DEFAULT_MIN_DELAY
+    min_delay = max(0.0, min_delay)
     result = probe_sqli_xss(
         url, mode=mode, timeout=ctx.timeout,
         allow_private=bool(ctx.options.get("allow_private", False)),
+        max_params=max_params, max_requests=max_requests, min_delay=min_delay,
     )
+    verdict_label = {
+        "no_candidates": "no candidates detected",
+        "potential_candidate": "potential candidate(s) — manual verification required",
+        "inconclusive": "inconclusive — manual verification required",
+        "scan_incomplete": "scan incomplete",
+    }[result["verdict"]]
+    extra = {
+        "candidates": len(result["findings"]), "verdict": result["verdict"],
+        "probes_attempted": result["probes_attempted"],
+        "probes_failed": result["probes_failed"],
+        "complete": result["complete"],
+        "assessment": result,
+    }
     if result["error"]:
         ctx.console.print("[red][!] {}[/red]".format(result["error"]))
         return ToolResult(
             "sqli-xss", "SQLi / XSS Checker", url,
             [{"label": "URL", "value": url},
+             {"label": "Authorization", "value": "Confirmed — authorized target only."},
              {"label": "Result", "value": result["error"]},
-             {"label": "Verdict", "value": "Scan incomplete — the baseline request failed, so no parameters were probed."}],
+             {"label": "Verdict", "value": "Scan incomplete — the baseline request failed, so no parameters were probed."},
+             {"label": "Coverage", "value": "0 inputs assessed (baseline failed)."},
+             {"label": "Limitations", "value": "; ".join(result["limitations"]) or "None recorded."}],
             "Check failed: {}.".format(result["error"]),
+            extra,
         )
     verdict_text = {
         "no_candidates": "No candidates detected",
         "potential_candidate": "Potential candidate(s) — manual verification required",
+        "inconclusive": "Inconclusive — {} ".format(
+            "; ".join(result["inconclusive_reasons"]) or "the assessment could not decide"),
         "scan_incomplete": "Scan incomplete — {} probe(s) failed, results partial".format(result["probes_failed"]),
     }[result["verdict"]]
+    coverage = result["coverage"]
     rows = [
         {"label": "URL", "value": url},
+        {"label": "Authorization", "value": "Confirmed — authorized target only."},
         {"label": "Mode", "value": result["mode"]},
-        {"label": "Parameters tested", "value": ", ".join(result["params"])},
+        {"label": "Scope", "value": "Host {} (verified). Final URL: {}".format(
+            result["scope"]["host"], result["scope"]["final_url"] or url)},
+        {"label": "Parameters tested", "value": ", ".join(result["params"]) or "None"},
+        {"label": "Discovered inputs", "value": "; ".join(
+            "{} ({}, {})".format(item["name"], item["source"], item["method"])
+            for item in result["discovered_inputs"]) or "None"},
         {"label": "Baseline HTTP status", "value": str(result["baseline_status"])},
     ]
     if result["param_source"] == "default":
@@ -1252,10 +1232,22 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
         rows.append({"label": "Parameter source",
                      "value": "URL query string ({} parameter(s) found)".format(
                          len(result["params_from_url"]))})
+    if result["forms_found"]:
+        rows.append({"label": "Forms found", "value": str(result["forms_found"])})
+    if result["json_keys"]:
+        rows.append({"label": "JSON inputs", "value": ", ".join(result["json_keys"])})
+    if result["duplicate_params"]:
+        rows.append({"label": "Duplicate parameters",
+                     "value": ", ".join(result["duplicate_params"])})
     if result["params_skipped"]:
         rows.append({"label": "Parameters skipped",
                      "value": "{} (limit of {} parameters per scan)".format(
-                         ", ".join(result["params_skipped"]), MAX_TEST_PARAMS)})
+                         ", ".join(result["params_skipped"]), max_params)})
+    if result["skipped_inputs"]:
+        rows.append({"label": "Skipped inputs",
+                     "value": "; ".join(
+                         "{} ({}): {}".format(item["name"], item["source"], item["reason"])
+                         for item in result["skipped_inputs"])})
     if result["injection_points"]:
         rows.append({"label": "Injection points tested",
                      "value": "; ".join(
@@ -1268,47 +1260,73 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
                  "value": "{} attempted, {} completed, {} failed".format(
                      result["probes_attempted"], result["probes_completed"],
                      result["probes_failed"])})
+    rows.append({"label": "Coverage",
+                 "value": "{} of {} input(s) assessed ({}%), {} skipped, {} failed check(s){}".format(
+                     coverage["assessed"], coverage["discovered"],
+                     coverage["coverage_percent"], coverage["skipped"],
+                     coverage["failed"],
+                     "" if coverage["coverage_complete"] else " — coverage is NOT complete")})
     if result["failed_probes"]:
         rows.append({"label": "Failed probes",
                      "value": "; ".join(
                          "{}/{} ({!r})".format(
                              failed["parameter"], failed["test"], failed["probe"])
                          for failed in result["failed_probes"])})
+    if result["failed_checks"]:
+        rows.append({"label": "Failed checks",
+                     "value": "; ".join(
+                         "{}/{}: {} ({})".format(
+                             check["parameter"] or "baseline", check["test"],
+                             check["reason"], check["detail"][:100])
+                         for check in result["failed_checks"])})
     rows.append({"label": "Verdict", "value": verdict_text})
+    if result["inconclusive_reasons"]:
+        rows.append({"label": "Inconclusive", "value": "; ".join(result["inconclusive_reasons"])})
+    if result["timing"]["anomalies"]:
+        rows.append({"label": "Timing anomalies",
+                     "value": "; ".join(
+                         "{}/{} took {} ms (baseline {} ms) — timing alone is not evidence".format(
+                             item["parameter"], item["test"],
+                             item["elapsed_ms"], item["baseline_ms"])
+                         for item in result["timing"]["anomalies"])})
     if len(result["params"]) == 1:
         rows.append({"label": "Coverage note",
                      "value": "Only 1 parameter was available for testing "
                               "({}). No other parameters were found on this "
                               "URL, so coverage is limited to that one "
                               "parameter.".format(result["params"][0])})
-    table_rows = []
-    for finding in result["findings"]:
-        table_rows.append({
-            "parameter": finding["parameter"],
-            "test": finding["test"],
-            "result": finding["result"],
-            "evidence": finding["evidence"],
-        })
-    if table_rows:
-        rows.extend(table_rows)
+    # B8: findings are label/value rows, not a second table shape.
+    # Mixed label/value + finding-dict rows used to render as empty
+    # cells in TXT/HTML/terminal; as label/value rows the parameter,
+    # method, confidence and evidence are visible in every format.
+    # The structured findings stay in extra["assessment"]["findings"].
+    if result["findings"]:
+        for finding in result["findings"]:
+            rows.append({
+                "label": "Finding: {} / {}".format(
+                    finding["parameter"], finding["test"]),
+                "value": "{} — method {}, confidence {}, severity {}. "
+                         "Evidence: {}".format(
+                             finding["result"], finding.get("method", ""),
+                             finding.get("confidence", 0),
+                             finding.get("severity", "Medium"),
+                             finding["evidence"]),
+            })
     else:
         rows.append({"label": "Result", "value": "No SQLi/XSS candidates found on the tested parameters."})
+    rows.append({"label": "Limitations",
+                 "value": "; ".join(result["limitations"]) or "None recorded."})
     rows.append({"label": "Note",
-                 "value": "Candidates only, not proof of exploitability. "
+                 "value": "Candidates only, never a verified vulnerability. "
                           "Confirm each finding by hand before reporting it. "
                           "Probes were non-destructive: no data was changed, "
-                          "deleted or exfiltrated."})
+                          "deleted or exfiltrated, and no delay-inducing "
+                          "payload was sent. Severity is Medium at most."})
     return ToolResult(
         "sqli-xss", "SQLi / XSS Checker", url, rows,
         "SQLi/XSS check: {} candidate(s) on {} parameter(s). Verdict: {}.".format(
-            len(result["findings"]), len(result["params"]),
-            {"no_candidates": "no candidates detected",
-             "potential_candidate": "potential candidate(s) — manual verification required",
-             "scan_incomplete": "scan incomplete"}[result["verdict"]]),
-        {"candidates": len(result["findings"]), "verdict": result["verdict"],
-         "probes_attempted": result["probes_attempted"],
-         "probes_failed": result["probes_failed"],
-         "complete": result["complete"]},
+            len(result["findings"]), len(result["params"]), verdict_label),
+        extra,
     )
 
 
@@ -1507,7 +1525,9 @@ PLUGINS = [
            run_username_osint, ["-t/--target"], requires_authorization=True),
     Plugin("sqli-xss", "SQLi / XSS Checker", "Web Utilities",
            "Non-destructive SQLi/XSS probes for authorized targets.",
-           run_sqli_xss, ["-t/--target", "--mode"], requires_authorization=True),
+           run_sqli_xss, ["-t/--target", "--mode", "--max-params",
+                           "--max-requests", "--allow-private"],
+           requires_authorization=True),
     Plugin("pass-audit", "Password Strength & Hash Audit", "Security Utilities",
            "Offline password strength and hash audit (your own hash).",
            run_pass_audit, ["--text", "--hash"]),

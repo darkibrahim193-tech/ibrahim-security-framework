@@ -176,6 +176,7 @@ def show_help(theme: dict[str, str]) -> None:
             "  isf --tool apk-analyze --file sample.apk\n"
             "  isf --tool rat-detect --file sample.apk\n"
             "  isf --tool vuln-scan -t example.com --authorize\n"
+            "  isf --tool sqli-xss -t 'https://example.com/search?q=1' --authorize\n"
             "  isf --tool dorking -t example.com --keyword admin\n"
             "  isf --tool exif-analyze --file photo.jpg\n"
             "  isf --tool pass-audit --text 'MyPass123!'\n"
@@ -388,6 +389,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Password length for password-gen (8-64)")
     parser.add_argument("--keyword", metavar="WORD",
                         help="Keyword for dorking (Google Dorking Query Builder)")
+    parser.add_argument("--max-params", metavar="N", type=int,
+                        help="SQLi/XSS checker: max parameters to test (1-20, default 4)")
+    parser.add_argument("--max-requests", metavar="N", type=int,
+                        help="SQLi/XSS checker: max requests per scan (default 60)")
     parser.add_argument("--json", action="store_true",
                         help="Save the result as a JSON report")
     parser.add_argument("--html", action="store_true",
@@ -459,6 +464,8 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "file": args.file,
         "ioc_file": args.ioc_file,
         "quarantine_dir": args.quarantine_dir,
+        "max_params": args.max_params,
+        "max_requests": args.max_requests,
     }
     ctx = ToolContext(console=console, config=cfg, interactive=False,
                       target=args.target, options=options)

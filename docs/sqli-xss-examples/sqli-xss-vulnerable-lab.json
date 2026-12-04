@@ -1,0 +1,198 @@
+{
+  "tool": "sqli-xss",
+  "title": "SQLi / XSS Checker",
+  "version": "7.9.0",
+  "timestamp": "2026-12-04 05:25:37 UTC",
+  "target": "http://127.0.0.1:45767/search?q=1",
+  "summary": "SQLi/XSS check: 2 candidate(s) on 1 parameter(s). Verdict: potential candidate(s) — manual verification required.",
+  "results": [
+    {
+      "label": "URL",
+      "value": "http://127.0.0.1:45767/search?q=1"
+    },
+    {
+      "label": "Authorization",
+      "value": "Confirmed — authorized target only."
+    },
+    {
+      "label": "Mode",
+      "value": "both"
+    },
+    {
+      "label": "Scope",
+      "value": "Host 127.0.0.1 (verified). Final URL: http://127.0.0.1:45767/search?q=1"
+    },
+    {
+      "label": "Parameters tested",
+      "value": "q"
+    },
+    {
+      "label": "Discovered inputs",
+      "value": "q (url-query, GET)"
+    },
+    {
+      "label": "Baseline HTTP status",
+      "value": "200"
+    },
+    {
+      "label": "Parameter source",
+      "value": "URL query string (1 parameter(s) found)"
+    },
+    {
+      "label": "Injection points tested",
+      "value": "q — SQLi: 1 probe(s); q — XSS: 1 probe(s)"
+    },
+    {
+      "label": "Probes",
+      "value": "2 attempted, 2 completed, 0 failed"
+    },
+    {
+      "label": "Coverage",
+      "value": "1 of 1 input(s) assessed (100.0%), 0 skipped, 0 failed check(s)"
+    },
+    {
+      "label": "Verdict",
+      "value": "Potential candidate(s) — manual verification required"
+    },
+    {
+      "label": "Coverage note",
+      "value": "Only 1 parameter was available for testing (q). No other parameters were found on this URL, so coverage is limited to that one parameter."
+    },
+    {
+      "label": "Finding: q / SQLi",
+      "value": "POTENTIAL CANDIDATE — method db_error, confidence 70, severity Medium. Evidence: DB error after probe \"'\": MySQL syntax error"
+    },
+    {
+      "label": "Finding: q / XSS",
+      "value": "POTENTIAL CANDIDATE — method reflected_token, confidence 65, severity Medium. Evidence: Token 'isfxss7d3' and an unencoded <script> tag were reflected in the response (reflection context: html)."
+    },
+    {
+      "label": "Limitations",
+      "value": "Inputs rendered only by JavaScript are not discovered (no browser is used)."
+    },
+    {
+      "label": "Note",
+      "value": "Candidates only, never a verified vulnerability. Confirm each finding by hand before reporting it. Probes were non-destructive: no data was changed, deleted or exfiltrated, and no delay-inducing payload was sent. Severity is Medium at most."
+    }
+  ],
+  "extra": {
+    "candidates": 2,
+    "verdict": "potential_candidate",
+    "probes_attempted": 2,
+    "probes_failed": 0,
+    "complete": true,
+    "assessment": {
+      "url": "http://127.0.0.1:45767/search?q=1",
+      "mode": "both",
+      "params": [
+        "q"
+      ],
+      "findings": [
+        {
+          "parameter": "q",
+          "test": "SQLi",
+          "result": "POTENTIAL CANDIDATE",
+          "evidence": "DB error after probe \"'\": MySQL syntax error",
+          "method": "db_error",
+          "detection_method": "db_error",
+          "confidence": 70,
+          "severity": "Medium",
+          "input_source": "url-query"
+        },
+        {
+          "parameter": "q",
+          "test": "XSS",
+          "result": "POTENTIAL CANDIDATE",
+          "evidence": "Token 'isfxss7d3' and an unencoded <script> tag were reflected in the response (reflection context: html).",
+          "method": "reflected_token",
+          "detection_method": "reflected_token",
+          "confidence": 65,
+          "severity": "Medium",
+          "input_source": "url-query",
+          "reflection_context": "html"
+        }
+      ],
+      "baseline_status": 200,
+      "error": "",
+      "param_source": "url",
+      "params_from_url": [
+        "q"
+      ],
+      "params_skipped": [],
+      "injection_points": [
+        {
+          "parameter": "q",
+          "test": "SQLi",
+          "probes": 1
+        },
+        {
+          "parameter": "q",
+          "test": "XSS",
+          "probes": 1
+        }
+      ],
+      "probes_attempted": 2,
+      "probes_completed": 2,
+      "probes_failed": 0,
+      "failed_probes": [],
+      "complete": true,
+      "verdict": "potential_candidate",
+      "discovered_inputs": [
+        {
+          "name": "q",
+          "source": "url-query",
+          "method": "GET",
+          "action": "http://127.0.0.1:45767/search?q=1",
+          "content_type": null,
+          "value": "1",
+          "occurrences": 1,
+          "form_index": null
+        }
+      ],
+      "assessed_inputs": [
+        "q"
+      ],
+      "skipped_inputs": [],
+      "failed_checks": [],
+      "coverage": {
+        "discovered": 1,
+        "assessed": 1,
+        "skipped": 0,
+        "failed": 0,
+        "coverage_percent": 100.0,
+        "verified": 1,
+        "total": 1,
+        "verified_coverage_percent": 100.0,
+        "complete": true,
+        "coverage_complete": true
+      },
+      "inconclusive_reasons": [],
+      "limitations": [
+        "Inputs rendered only by JavaScript are not discovered (no browser is used)."
+      ],
+      "scope": {
+        "host": "127.0.0.1",
+        "verified": true,
+        "final_url": "http://127.0.0.1:45767/search?q=1",
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:45767/search?q=1",
+            "status": 200
+          }
+        ],
+        "out_of_scope_skipped": 0
+      },
+      "timing": {
+        "baseline_ms": 2.0,
+        "anomalies": []
+      },
+      "authorization_status": "authorized",
+      "requests_made": 3,
+      "requests_limit": 60,
+      "rate_limit_delay": 0.3,
+      "forms_found": 0,
+      "json_keys": [],
+      "duplicate_params": []
+    }
+  }
+}

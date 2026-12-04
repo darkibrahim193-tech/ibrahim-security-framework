@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISF Report - SQLi / XSS Checker</title>
+<style>
+body { background: #0a0a0f; color: #e8e8e8; font-family: Arial, Helvetica, sans-serif; margin: 0; padding: 0; }
+header { background: #1a0000; border-bottom: 3px solid #e10600; padding: 24px; text-align: center; }
+header h1 { color: #e10600; margin: 0; letter-spacing: 2px; }
+header p { color: #b0b0b0; margin: 6px 0 0; }
+main { max-width: 900px; margin: 0 auto; padding: 20px; }
+h2 { color: #ff3b30; }
+.meta { color: #9a9a9a; }
+table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+th, td { border: 1px solid #333; padding: 8px 10px; text-align: left; word-break: break-word; }
+th { background: #1f1f26; color: #ff6b61; }
+tr:nth-child(even) td { background: #14141a; }
+.summary { background: #14141a; border-left: 4px solid #e10600; padding: 12px; }
+pre { background: #14141a; border: 1px solid #333; padding: 12px; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+footer { text-align: center; color: #777; font-size: 12px; padding: 20px; }
+</style>
+</head>
+<body>
+<header><h1>DARK IBRAHIM</h1><p>IBRAHIM SECURITY FRAMEWORK (ISF) v7.9.0 - Security Report</p></header>
+<main>
+<h2>SQLi / XSS Checker</h2>
+<p class="meta">Target: http://127.0.0.1:45767/search?q=1<br>Date: 2026-12-04 05:25:37 UTC</p>
+<table><tr><th>Field</th><th>Value</th></tr><tr><td>URL</td><td>http://127.0.0.1:45767/search?q=1</td></tr><tr><td>Authorization</td><td>Confirmed — authorized target only.</td></tr><tr><td>Mode</td><td>both</td></tr><tr><td>Scope</td><td>Host 127.0.0.1 (verified). Final URL: http://127.0.0.1:45767/search?q=1</td></tr><tr><td>Parameters tested</td><td>q</td></tr><tr><td>Discovered inputs</td><td>q (url-query, GET)</td></tr><tr><td>Baseline HTTP status</td><td>200</td></tr><tr><td>Parameter source</td><td>URL query string (1 parameter(s) found)</td></tr><tr><td>Injection points tested</td><td>q — SQLi: 1 probe(s); q — XSS: 1 probe(s)</td></tr><tr><td>Probes</td><td>2 attempted, 2 completed, 0 failed</td></tr><tr><td>Coverage</td><td>1 of 1 input(s) assessed (100.0%), 0 skipped, 0 failed check(s)</td></tr><tr><td>Verdict</td><td>Potential candidate(s) — manual verification required</td></tr><tr><td>Coverage note</td><td>Only 1 parameter was available for testing (q). No other parameters were found on this URL, so coverage is limited to that one parameter.</td></tr><tr><td>Finding: q / SQLi</td><td>POTENTIAL CANDIDATE — method db_error, confidence 70, severity Medium. Evidence: DB error after probe &quot;&#x27;&quot;: MySQL syntax error</td></tr><tr><td>Finding: q / XSS</td><td>POTENTIAL CANDIDATE — method reflected_token, confidence 65, severity Medium. Evidence: Token &#x27;isfxss7d3&#x27; and an unencoded &lt;script&gt; tag were reflected in the response (reflection context: html).</td></tr><tr><td>Limitations</td><td>Inputs rendered only by JavaScript are not discovered (no browser is used).</td></tr><tr><td>Note</td><td>Candidates only, never a verified vulnerability. Confirm each finding by hand before reporting it. Probes were non-destructive: no data was changed, deleted or exfiltrated, and no delay-inducing payload was sent. Severity is Medium at most.</td></tr></table>
+<p class='summary'>SQLi/XSS check: 2 candidate(s) on 1 parameter(s). Verdict: potential candidate(s) — manual verification required.</p>
+<h2>Extra details</h2><pre>{
+  &quot;candidates&quot;: 2,
+  &quot;verdict&quot;: &quot;potential_candidate&quot;,
+  &quot;probes_attempted&quot;: 2,
+  &quot;probes_failed&quot;: 0,
+  &quot;complete&quot;: true,
+  &quot;assessment&quot;: {
+    &quot;url&quot;: &quot;http://127.0.0.1:45767/search?q=1&quot;,
+    &quot;mode&quot;: &quot;both&quot;,
+    &quot;params&quot;: [
+      &quot;q&quot;
+    ],
+    &quot;findings&quot;: [
+      {
+        &quot;parameter&quot;: &quot;q&quot;,
+        &quot;test&quot;: &quot;SQLi&quot;,
+        &quot;result&quot;: &quot;POTENTIAL CANDIDATE&quot;,
+        &quot;evidence&quot;: &quot;DB error after probe \&quot;&#x27;\&quot;: MySQL syntax error&quot;,
+        &quot;method&quot;: &quot;db_error&quot;,
+        &quot;detection_method&quot;: &quot;db_error&quot;,
+        &quot;confidence&quot;: 70,
+        &quot;severity&quot;: &quot;Medium&quot;,
+        &quot;input_source&quot;: &quot;url-query&quot;
+      },
+      {
+        &quot;parameter&quot;: &quot;q&quot;,
+        &quot;test&quot;: &quot;XSS&quot;,
+        &quot;result&quot;: &quot;POTENTIAL CANDIDATE&quot;,
+        &quot;evidence&quot;: &quot;Token &#x27;isfxss7d3&#x27; and an unencoded &lt;script&gt; tag were reflected in the response (reflection context: html).&quot;,
+        &quot;method&quot;: &quot;reflected_token&quot;,
+        &quot;detection_method&quot;: &quot;reflected_token&quot;,
+        &quot;confidence&quot;: 65,
+        &quot;severity&quot;: &quot;Medium&quot;,
+        &quot;input_source&quot;: &quot;url-query&quot;,
+        &quot;reflection_context&quot;: &quot;html&quot;
+      }
+    ],
+    &quot;baseline_status&quot;: 200,
+    &quot;error&quot;: &quot;&quot;,
+    &quot;param_source&quot;: &quot;url&quot;,
+    &quot;params_from_url&quot;: [
+      &quot;q&quot;
+    ],
+    &quot;params_skipped&quot;: [],
+    &quot;injection_points&quot;: [
+      {
+        &quot;parameter&quot;: &quot;q&quot;,
+        &quot;test&quot;: &quot;SQLi&quot;,
+        &quot;probes&quot;: 1
+      },
+      {
+        &quot;parameter&quot;: &quot;q&quot;,
+        &quot;test&quot;: &quot;XSS&quot;,
+        &quot;probes&quot;: 1
+      }
+    ],
+    &quot;probes_attempted&quot;: 2,
+    &quot;probes_completed&quot;: 2,
+    &quot;probes_failed&quot;: 0,
+    &quot;failed_probes&quot;: [],
+    &quot;complete&quot;: true,
+    &quot;verdict&quot;: &quot;potential_candidate&quot;,
+    &quot;discovered_inputs&quot;: [
+      {
+        &quot;name&quot;: &quot;q&quot;,
+        &quot;source&quot;: &quot;url-query&quot;,
+        &quot;method&quot;: &quot;GET&quot;,
+        &quot;action&quot;: &quot;http://127.0.0.1:45767/search?q=1&quot;,
+        &quot;content_type&quot;: null,
+        &quot;value&quot;: &quot;1&quot;,
+        &quot;occurrences&quot;: 1,
+        &quot;form_index&quot;: null
+      }
+    ],
+    &quot;assessed_inputs&quot;: [
+      &quot;q&quot;
+    ],
+    &quot;skipped_inputs&quot;: [],
+    &quot;failed_checks&quot;: [],
+    &quot;coverage&quot;: {
+      &quot;discovered&quot;: 1,
+      &quot;assessed&quot;: 1,
+      &quot;skipped&quot;: 0,
+      &quot;failed&quot;: 0,
+      &quot;coverage_percent&quot;: 100.0,
+      &quot;verified&quot;: 1,
+      &quot;total&quot;: 1,
+      &quot;verified_coverage_percent&quot;: 100.0,
+      &quot;complete&quot;: true,
+      &quot;coverage_complete&quot;: true
+    },
+    &quot;inconclusive_reasons&quot;: [],
+    &quot;limitations&quot;: [
+      &quot;Inputs rendered only by JavaScript are not discovered (no browser is used).&quot;
+    ],
+    &quot;scope&quot;: {
+      &quot;host&quot;: &quot;127.0.0.1&quot;,
+      &quot;verified&quot;: true,
+      &quot;final_url&quot;: &quot;http://127.0.0.1:45767/search?q=1&quot;,
+      &quot;redirect_chain&quot;: [
+        {
+          &quot;url&quot;: &quot;http://127.0.0.1:45767/search?q=1&quot;,
+          &quot;status&quot;: 200
+        }
+      ],
+      &quot;out_of_scope_skipped&quot;: 0
+    },
+    &quot;timing&quot;: {
+      &quot;baseline_ms&quot;: 2.0,
+      &quot;anomalies&quot;: []
+    },
+    &quot;authorization_status&quot;: &quot;authorized&quot;,
+    &quot;requests_made&quot;: 3,
+    &quot;requests_limit&quot;: 60,
+    &quot;rate_limit_delay&quot;: 0.3,
+    &quot;forms_found&quot;: 0,
+    &quot;json_keys&quot;: [],
+    &quot;duplicate_params&quot;: []
+  }
+}</pre>
+</main>
+<footer>For educational purposes and authorized security testing only.<br>
+DARK IBRAHIM - https://github.com/darkibrahim193-tech</footer>
+</body>
+</html>
