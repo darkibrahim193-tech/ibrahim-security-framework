@@ -466,7 +466,45 @@ class SSRFBlockedError(ValueError):
     A ``ValueError`` subclass so callers can treat a blocked fetch as
     invalid input; distinct from ``requests`` errors so tools can print
     a clear "blocked" message instead of a generic connection error.
+
+    ``code`` is the stable machine-readable error classification:
+    ``SSRF_POLICY_BLOCKED`` for a policy refusal. Subclasses carry
+    their own codes for failures that are NOT policy blocks, so a DNS
+    failure is never reported as an SSRF block again.
     """
+
+    code = "SSRF_POLICY_BLOCKED"
+
+
+class DNSResolutionError(SSRFBlockedError):
+    """The hostname could not be resolved (NXDOMAIN, SERVFAIL, timeout).
+
+    This is a DNS failure, not an SSRF policy block. It subclasses
+    ``SSRFBlockedError`` only so existing ``except SSRFBlockedError``
+    handlers keep failing closed; check ``code`` (or the class) to
+    tell it apart from a policy refusal.
+    """
+
+    code = "DNS_RESOLUTION_FAILED"
+
+
+class RedirectBlockedError(SSRFBlockedError):
+    """A redirect was refused: private target, loop, or too many hops."""
+
+    code = "REDIRECT_BLOCKED"
+
+
+def describe_fetch_error(exc: BaseException) -> str:
+    """Human label for a fetch-guard error, with the correct category.
+
+    A DNS failure reads "DNS resolution failed: ...", never
+    "Blocked by SSRF protection".
+    """
+    if isinstance(exc, DNSResolutionError):
+        return "DNS resolution failed: {}".format(exc)
+    if isinstance(exc, RedirectBlockedError):
+        return "Redirect blocked: {}".format(exc)
+    return "Blocked by SSRF protection: {}".format(exc)
 
 
 def is_public_ip(ip_text: str) -> bool:
@@ -501,25 +539,29 @@ def is_public_ip(ip_text: str) -> bool:
     return True
 
 
-def resolve_hostname(host: str, timeout: float = 5.0) -> list[str]:
-    """Resolve a hostname to its IP addresses, with a real timeout.
+def resolve_hostname_detailed(
+    host: str, timeout: float = 5.0
+) -> tuple[list[str], str]:
+    """Resolve a hostname, returning ``(ips, error_detail)``.
 
-    Returns a de-duplicated list of IP strings, or an empty list when
-    resolution fails or times out. ``socket.getaddrinfo`` has no timeout
-    of its own, so the lookup runs in a worker thread and the call
-    gives up after ``timeout`` seconds.
+    ``error_detail`` is "" on success; on failure it names the real
+    reason (the ``gaierror`` message, or a timeout) instead of being
+    swallowed, so callers can report DNS_RESOLUTION_FAILED accurately
+    instead of mislabelling it as an SSRF block.
     """
-    def _lookup() -> list[str]:
+    def _lookup() -> tuple[list[str], str]:
         try:
             infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-        except (socket.gaierror, OSError, UnicodeError):
-            return []
+        except (socket.gaierror, OSError, UnicodeError) as exc:
+            return [], "{}: {}".format(type(exc).__name__, exc)
         seen: list[str] = []
         for info in infos:
             ip = info[4][0]
             if ip not in seen:
                 seen.append(ip)
-        return seen
+        if not seen:
+            return [], "resolver returned no addresses"
+        return seen, ""
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:
@@ -527,11 +569,24 @@ def resolve_hostname(host: str, timeout: float = 5.0) -> list[str]:
         try:
             return future.result(timeout=max(0.1, timeout))
         except Exception:
-            return []
+            return [], "DNS lookup timed out after {}s".format(timeout)
     finally:
         # Do not wait for a stalled lookup; the worker thread is a
         # daemon thread and finishes on its own.
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+def resolve_hostname(host: str, timeout: float = 5.0) -> list[str]:
+    """Resolve a hostname to its IP addresses, with a real timeout.
+
+    Returns a de-duplicated list of IP strings, or an empty list when
+    resolution fails or times out. ``socket.getaddrinfo`` has no timeout
+    of its own, so the lookup runs in a worker thread and the call
+    gives up after ``timeout`` seconds. Use
+    ``resolve_hostname_detailed`` when the failure reason matters.
+    """
+    ips, _detail = resolve_hostname_detailed(host, timeout=timeout)
+    return ips
 
 
 def _validate_fetch_url(url: str, allow_private: bool = False) -> str:
@@ -568,9 +623,11 @@ def _validate_fetch_url(url: str, allow_private: bool = False) -> str:
                 "IP address {} is not a public address.".format(host)
             )
         return url
-    ips = resolve_hostname(host, timeout=5.0)
+    ips, dns_error = resolve_hostname_detailed(host, timeout=5.0)
     if not ips:
-        raise SSRFBlockedError("Could not resolve host {!r}.".format(host))
+        raise DNSResolutionError(
+            "Could not resolve host {!r} ({}).".format(
+                host, dns_error or "DNS resolution failed"))
     if not allow_private:
         bad = [ip for ip in ips if not is_public_ip(ip)]
         if bad:
@@ -678,12 +735,18 @@ def safe_fetch(
                     response.close()
                 except Exception:
                     pass
-                raise SSRFBlockedError(
+                raise RedirectBlockedError(
                     "Too many redirects (more than {} hops).".format(max_redirects)
                 )
-            current = _validate_fetch_url(
-                urljoin(current, location), allow_private=allow_private
-            )
+            try:
+                current = _validate_fetch_url(
+                    urljoin(current, location), allow_private=allow_private
+                )
+            except DNSResolutionError:
+                raise
+            except SSRFBlockedError as exc:
+                raise RedirectBlockedError(
+                    "Redirect blocked: {}".format(exc)) from exc
             try:
                 response.close()
             except Exception:

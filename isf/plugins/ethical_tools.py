@@ -43,6 +43,7 @@ import requests
 from isf.core.report import ToolResult
 from isf.core.utils import (
     SSRFBlockedError,
+    describe_fetch_error,
     get_session,
     normalize_domain,
     normalize_url,
@@ -380,7 +381,7 @@ def scan_vuln(url, session=None, nvd_delay=NVD_DELAY, allow_private=False):
         response = safe_fetch(session, target, timeout=10, allow_private=allow_private)
     except SSRFBlockedError as exc:
         result["status"] = "blocked"
-        result["error"] = "Blocked by SSRF protection: {}".format(exc)
+        result["error"] = describe_fetch_error(exc)
         return result
     except requests.RequestException as exc:
         result["status"] = "error"

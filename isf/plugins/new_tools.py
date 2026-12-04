@@ -20,6 +20,7 @@ import requests
 from isf.core.report import ToolResult
 from isf.core.utils import (
     SSRFBlockedError,
+    describe_fetch_error,
     get_session,
     is_public_ip,
     normalize_domain,
@@ -246,7 +247,7 @@ def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
             allow_private=bool(ctx.options.get("allow_private", False)),
         )
     except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
         return ToolResult(
             "tech-detect", "Technology Detector", url,
             [{"label": "URL", "value": url},
@@ -323,7 +324,7 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
             allow_private=bool(ctx.options.get("allow_private", False)),
         )
     except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
         return ToolResult(
             "cors-check", "CORS Misconfiguration Checker", url,
             [{"label": "URL", "value": url},

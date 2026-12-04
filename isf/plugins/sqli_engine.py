@@ -51,6 +51,8 @@ import requests
 
 from isf.core.utils import (
     MAX_RESPONSE_BYTES,
+    DNSResolutionError,
+    RedirectBlockedError,
     SSRFBlockedError,
     _validate_fetch_url,
     get_session,
@@ -512,12 +514,21 @@ def _is_timeout_error(exc: BaseException) -> bool:
 def classify_fetch_error(exc: BaseException) -> tuple[str, str]:
     """Classify a fetch exception as (reason, detail).
 
-    Reasons: ``timeout``, ``blocked``, ``connection``, ``dns``,
-    ``http`` or ``error``. The reason is never swallowed — every
-    failed check carries it.
+    Reasons: ``dns`` (DNS_RESOLUTION_FAILED), ``blocked``
+    (SSRF_POLICY_BLOCKED), ``redirect_blocked`` (REDIRECT_BLOCKED),
+    ``tls`` (TLS_FAILED), ``timeout`` (TIMEOUT), ``connection``
+    (CONNECTION_FAILED) or ``error``. A DNS failure is never
+    reported as an SSRF block. The reason is never swallowed —
+    every failed check carries it.
     """
+    if isinstance(exc, DNSResolutionError):
+        return "dns", "DNS resolution failed: {}".format(exc)
+    if isinstance(exc, RedirectBlockedError):
+        return "redirect_blocked", "Redirect blocked: {}".format(exc)
     if isinstance(exc, SSRFBlockedError):
         return "blocked", "Blocked by SSRF protection: {}".format(exc)
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "tls", "TLS failed: {}".format(exc)
     # B7: urllib3 wraps a ReadTimeoutError inside a ConnectionError,
     # so a timeout must be detected by unwrapping the __cause__ /
     # __context__ chain (and by the message) before the plain

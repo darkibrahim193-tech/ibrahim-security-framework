@@ -37,6 +37,7 @@ from isf.core.report import ToolResult
 from isf.core.utils import (
     MAX_REDIRECTS,
     SSRFBlockedError,
+    describe_fetch_error,
     get_session,
     normalize_domain,
     normalize_url,
@@ -513,7 +514,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 allow_private=allow_private, follow_redirects=False,
             )
         except SSRFBlockedError as exc:
-            ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+            ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
             return None
         except requests.RequestException:
             baseline_failures += 1

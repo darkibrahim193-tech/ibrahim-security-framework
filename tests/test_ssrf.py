@@ -14,7 +14,10 @@ import pytest
 
 from isf.core import utils
 from isf.core.utils import (
+    DNSResolutionError,
+    RedirectBlockedError,
     SSRFBlockedError,
+    describe_fetch_error,
     is_public_ip,
     is_valid_ipv4,
     resolve_host,
@@ -146,7 +149,8 @@ class _Session:
 def _public(monkeypatch):
     """Make every DNS lookup return one public IP."""
     monkeypatch.setattr(
-        "isf.core.utils.resolve_hostname", lambda host, timeout=5: [PUBLIC]
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5: ([PUBLIC], ""),
     )
 
 
@@ -194,19 +198,26 @@ def test_safe_fetch_blocks_dangerous_urls(monkeypatch, url):
 
 
 def test_safe_fetch_blocks_unresolvable_host(monkeypatch):
-    monkeypatch.setattr("isf.core.utils.resolve_hostname", lambda host, timeout=5: [])
+    """DNS failure is DNS_RESOLUTION_FAILED, never an SSRF policy block."""
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5: ([], "gaierror: Name or service not known"))
     session = _Session([_response()])
-    with pytest.raises(SSRFBlockedError) as excinfo:
+    with pytest.raises(DNSResolutionError) as excinfo:
         safe_fetch(session, "https://nonexistent.invalid/", timeout=5)
+    assert excinfo.value.code == "DNS_RESOLUTION_FAILED"
     assert "Could not resolve host" in str(excinfo.value)
+    assert "gaierror" in str(excinfo.value)
+    assert describe_fetch_error(excinfo.value).startswith(
+        "DNS resolution failed:")
     assert session.calls == []
 
 
 def test_safe_fetch_blocks_dns_rebinding(monkeypatch):
     """A hostname resolving to BOTH a public and a private IP is blocked."""
     monkeypatch.setattr(
-        "isf.core.utils.resolve_hostname",
-        lambda host, timeout=5: [PUBLIC, "127.0.0.1"],
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5: ([PUBLIC, "127.0.0.1"], ""),
     )
     session = _Session([_response()])
     with pytest.raises(SSRFBlockedError):
@@ -217,7 +228,8 @@ def test_safe_fetch_blocks_dns_rebinding(monkeypatch):
 def test_safe_fetch_allows_private_with_flag(monkeypatch):
     """--allow-private is the explicit opt-in for local testing."""
     monkeypatch.setattr(
-        "isf.core.utils.resolve_hostname", lambda host, timeout=5: ["127.0.0.1"]
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5: (["127.0.0.1"], ""),
     )
     session = _Session([_response(text="local", url="http://127.0.0.1:8765/")])
     resp = safe_fetch(session, "http://127.0.0.1:8765/", timeout=5, allow_private=True)
@@ -234,8 +246,9 @@ def test_safe_fetch_redirect_to_internal_is_blocked(monkeypatch):
         url="https://example.com/redirect",
     )
     session = _Session([redirect])
-    with pytest.raises(SSRFBlockedError) as excinfo:
+    with pytest.raises(RedirectBlockedError) as excinfo:
         safe_fetch(session, "https://example.com/redirect", timeout=5)
+    assert excinfo.value.code == "REDIRECT_BLOCKED"
     # The redirect target is rejected during re-validation of its IP.
     assert "127.0.0.1" in str(excinfo.value)
     assert len(session.calls) == 1
@@ -265,7 +278,7 @@ def test_safe_fetch_redirect_loop_is_blocked(monkeypatch):
         for i in range(1, 8)
     ]
     session = _Session(hops)
-    with pytest.raises(SSRFBlockedError) as excinfo:
+    with pytest.raises(RedirectBlockedError) as excinfo:
         safe_fetch(session, "https://example.com/0", timeout=5, max_redirects=5)
     assert "redirect" in str(excinfo.value).lower()
     assert len(session.calls) == 6  # 1 initial + 5 allowed hops

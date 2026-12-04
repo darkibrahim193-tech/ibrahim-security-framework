@@ -720,3 +720,38 @@ def test_lab_boolean_differential_on_real_server(lab_base):
     # The lab returns a DB error on the quote probe, so the boolean
     # pair is not needed; the finding must be the db_error one.
     assert result["findings"][0]["method"] == "db_error"
+
+
+def test_dns_failure_is_not_reported_as_ssrf_block():
+    """Regression: validation-stage DNS failure must read as dns."""
+    from isf.core.utils import DNSResolutionError, RedirectBlockedError
+
+    reason, detail = classify_fetch_error(
+        DNSResolutionError("Could not resolve host 'www.example.com' "
+                           "(gaierror: Name or service not known)."))
+    assert reason == "dns"
+    assert "Blocked by SSRF" not in detail
+    reason, _ = classify_fetch_error(
+        RedirectBlockedError("Redirect blocked: private target"))
+    assert reason == "redirect_blocked"
+    reason, _ = classify_fetch_error(
+        requests.exceptions.SSLError("certificate verify failed"))
+    assert reason == "tls"
+
+
+def test_baseline_dns_failure_zero_probes_never_clean():
+    from isf.core.utils import DNSResolutionError
+
+    calls = {"n": 0}
+
+    def dns_fail_get(session, url, timeout=None, allow_private=False):
+        calls["n"] += 1
+        raise DNSResolutionError("Could not resolve host 'www.example.com'.")
+
+    result = assess_url(URL_SINGLE, mode="both", get_fn=dns_fail_get)
+    assert calls["n"] == 1  # baseline only, zero probes
+    assert result["verdict"] == "scan_incomplete"
+    assert result["coverage"]["assessed"] == 0
+    assert result["coverage"]["coverage_percent"] == 0
+    assert result["failed_checks"][0]["reason"] == "dns"
+    assert "Blocked by SSRF" not in result["error"]

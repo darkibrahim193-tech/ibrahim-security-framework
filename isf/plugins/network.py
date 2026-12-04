@@ -34,6 +34,7 @@ from isf.core.utils import (
     TOP_100_PORTS,
     TOP_1000_PORTS,
     SSRFBlockedError,
+    describe_fetch_error,
     get_session,
     normalize_domain,
     normalize_url,
@@ -1260,7 +1261,7 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
             allow_private=bool(ctx.options.get("allow_private", False)),
         )
     except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
         return ToolResult(
             "header-analyzer", "Security Header Analyzer", url,
             [{"label": "URL", "value": url},
