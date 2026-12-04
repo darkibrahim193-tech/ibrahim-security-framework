@@ -91,19 +91,17 @@ def show_menu(plugins: list[Plugin], theme: dict[str, str]) -> dict[str, Plugin]
     medium-thick (HEAVY) border all around it, with the category
     name in the top border. On a narrow phone terminal the boxes
     stack instead of squeezing into 3 unreadable columns, so long
-    tool names are never cut. Numbers are the stable 01..NN
-    positions of the full plugin list, so a filtered view still
-    accepts the same numbers. Exit (39) sits at the bottom of the
-    last box.
+    tool names are never cut. Numbers are the 01..NN positions of
+    the full plugin list, sequential by category, so a filtered view
+    still accepts the same numbers. Exit (42) sits at the bottom of
+    the last box.
     """
     full = get_plugins()
     full_numbers = {plugin.slug: str(i + 1).zfill(2) for i, plugin in enumerate(full)}
 
     # Group the displayed plugins by category, keeping first-seen
-    # category order. Plugins of one category are merged into a
-    # single box even when they are not adjacent in menu order
-    # (the v7.9.0 tools are appended as 33-38, after the Android
-    # tools, so OSINT / Web / Security occur twice in the list).
+    # category order. MENU_ORDER lists the tools sequentially by
+    # category, so each category forms one box in number order.
     grouped: list[tuple[str, list[Plugin]]] = []
     by_category: dict[str, list[Plugin]] = {}
     for plugin in plugins:
@@ -370,6 +368,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Port-scan: banner read timeout in seconds (default 2.0)")
     parser.add_argument("--wordlist", metavar="FILE",
                         help="Subdomain finder: custom wordlist file")
+    parser.add_argument("--http-check", action="store_true",
+                        help="Subdomain finder: probe HTTP/HTTPS reachability (active check)")
     parser.add_argument("--file", metavar="FILE",
                         help="File path for file-based tools (APK, log, JSON report, sample, observables)")
     parser.add_argument("--ioc-file", metavar="FILE",
@@ -445,6 +445,7 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "top1000": args.top1000,
         "banner": args.banner,
         "wordlist": args.wordlist,
+        "http_check": args.http_check,
         "hash": args.hash_value,
         "token": args.token,
         "text": args.text,

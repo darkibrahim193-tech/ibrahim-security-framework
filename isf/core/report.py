@@ -113,6 +113,19 @@ def render_txt(result: ToolResult) -> str:
     if result.summary:
         lines.append("-" * 60)
         lines.append(result.summary)
+    if result.extra:
+        # Extra details (e.g. a tool's full SAN list) are part of the
+        # report: JSON already carries ``extra`` verbatim, and the TXT
+        # export must not silently drop it. The terminal view may show
+        # a truncated version; the exports never do.
+        lines.append("-" * 60)
+        lines.append("Extra details:")
+        for key, value in result.extra.items():
+            if isinstance(value, (dict, list)):
+                rendered = json.dumps(value, ensure_ascii=False)
+            else:
+                rendered = str(value)
+            lines.append("  {}: {}".format(key, rendered))
     lines.append("=" * 60)
     lines.append("For educational purposes and authorized security testing only.")
     return "\n".join(lines) + "\n"

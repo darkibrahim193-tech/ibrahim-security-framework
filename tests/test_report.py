@@ -67,6 +67,25 @@ def test_label_value_rows_render_in_txt(tmp_path):
     assert "MD5" in text and "abc123" in text
 
 
+def test_txt_report_includes_extra_details(tmp_path):
+    # Extra data (e.g. an SSL tool's full SAN list) must reach the TXT
+    # export, not only the JSON one; a result without extra is unchanged.
+    result = ToolResult("ssl-info", "SSL Certificate Info", "example.com",
+                        [{"label": "Subject", "value": "example.com"}],
+                        "SSL certificate for example.com: VALID.",
+                        {"subject_alt_names": ["example.com", "www.example.com"],
+                         "overall": "VALID"})
+    path = save_report(result, "txt", report_dir=tmp_path)
+    text = path.read_text(encoding="utf-8")
+    assert "www.example.com" in text
+    assert "Extra details:" in text
+    plain = ToolResult("md5", "MD5 Hash Generator", "",
+                       [{"label": "MD5", "value": "abc123"}], "MD5: abc123")
+    plain_text = save_report(plain, "txt", report_dir=tmp_path).read_text(
+        encoding="utf-8")
+    assert "Extra details:" not in plain_text
+
+
 def test_unknown_format_raises():
     with pytest.raises(ValueError):
         save_report(_sample_result(), "pdf", report_dir="/tmp")
