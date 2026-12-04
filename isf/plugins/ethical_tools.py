@@ -443,11 +443,8 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(url):
+    if not ctx.require_authorization(url):
         return None
-    ctx.console.print(
-        "[yellow][!] Only test targets you own or are authorized to test.[/yellow]"
-    )
     result = scan_vuln(url, allow_private=bool(ctx.options.get("allow_private", False)))
     if result["status"] != "ok":
         ctx.console.print("[red][!] {}[/red]".format(result["error"]))
@@ -1062,11 +1059,16 @@ def _test_url(base_url, param, value):
 
 
 def _fetch_body(session, url, timeout, allow_private):
-    """Fetch one URL via safe_fetch and return (status, body) or None."""
+    """Fetch one URL via safe_fetch and return (status, body) or None.
+
+    Any fetch failure (blocked, unreachable, timeout, transport
+    error) returns None so the caller can count it as a failed
+    probe instead of crashing the scan.
+    """
     try:
         response = safe_fetch(session, url, timeout=timeout, allow_private=allow_private)
         return response.status_code, response.text or ""
-    except (SSRFBlockedError, requests.RequestException):
+    except Exception:
         return None
 
 
@@ -1077,27 +1079,62 @@ def probe_sqli_xss(url, session=None, mode="both", timeout=10, allow_private=Fal
     are sent: a quote that can trigger a DB error message, and a
     unique token inside a <script> tag to test reflection. Nothing
     is exploited, exfiltrated or deleted. Findings are candidates
-    with evidence, never proof of exploitability.
+    with evidence, never proof of exploitability — this scanner can
+    only report POTENTIAL CANDIDATE findings, never a confirmed
+    vulnerability.
+
+    Coverage reporting (all keys are always present):
+
+    * ``params`` — the parameters actually tested (at most
+      ``MAX_TEST_PARAMS``); ``params_from_url`` — every parameter
+      found in the URL; ``params_skipped`` — parameters beyond the
+      cap that were NOT tested.
+    * ``param_source`` — "url" when the URL had query parameters,
+      "default" when the URL had none and the default parameter
+      "q" was invented for the test.
+    * ``injection_points`` — one ``{"parameter", "test", "probes"}``
+      entry per (parameter, test) actually attempted.
+    * ``probes_attempted`` / ``probes_completed`` / ``probes_failed``
+      and ``failed_probes`` (``{"parameter", "test", "probe"}``).
+    * ``complete`` — True only when the baseline fetch succeeded
+      and no probe fetch failed.
+    * ``verdict`` — "no_candidates" (clean completed scan),
+      "potential_candidate" (at least one finding, scan complete),
+      or "scan_incomplete" (baseline unreachable, or any probe
+      fetch failed — even when candidates were also found).
     """
     mode = (mode or "both").strip().lower()
     if mode not in ("sqli", "xss", "both"):
         mode = "both"
     result = {"url": url, "mode": mode, "params": [], "findings": [],
-              "baseline_status": None, "error": ""}
+              "baseline_status": None, "error": "",
+              "param_source": "url", "params_from_url": [],
+              "params_skipped": [], "injection_points": [],
+              "probes_attempted": 0, "probes_completed": 0,
+              "probes_failed": 0, "failed_probes": [],
+              "complete": False, "verdict": "scan_incomplete"}
     target = normalize_url(url)
     if not target:
         result["error"] = "No URL given."
         return result
     parsed = urlparse(target)
-    params = [k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)]
-    if not params:
+    params_from_url = [k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)]
+    result["params_from_url"] = params_from_url
+    if not params_from_url:
+        result["param_source"] = "default"
         params = ["q"]
         target = _test_url(target, "q", "test")
-    params = params[:MAX_TEST_PARAMS]
+    else:
+        params = params_from_url[:MAX_TEST_PARAMS]
+        result["params_skipped"] = params_from_url[MAX_TEST_PARAMS:]
     result["params"] = params
     own_session = session is None
     if own_session:
         session = get_session(timeout=timeout)
+    points: dict[tuple[str, str], int] = {}
+    probes_attempted = 0
+    probes_completed = 0
+    failed_probes: list[dict[str, str]] = []
     try:
         baseline = _fetch_body(session, target, timeout, allow_private)
         if baseline is None:
@@ -1106,28 +1143,61 @@ def probe_sqli_xss(url, session=None, mode="both", timeout=10, allow_private=Fal
         result["baseline_status"] = baseline[0]
         baseline_body = baseline[1]
         baseline_errors = detect_sqli_errors(baseline_body)
+
+        def _do_probe(param, test, probe, probe_url):
+            """Fetch one probe URL, tracking attempts and failures."""
+            nonlocal probes_attempted, probes_completed
+            probes_attempted += 1
+            points[(param, test)] = points.get((param, test), 0) + 1
+            fetched = _fetch_body(session, probe_url, timeout, allow_private)
+            if fetched is None:
+                failed_probes.append(
+                    {"parameter": param, "test": test, "probe": probe})
+                return None
+            probes_completed += 1
+            return fetched
+
         for param in params:
             if mode in ("sqli", "both"):
                 for probe in SQLI_PROBES:
-                    fetched = _fetch_body(session, _test_url(target, param, probe), timeout, allow_private)
+                    fetched = _do_probe(
+                        param, "SQLi", probe,
+                        _test_url(target, param, probe))
                     if fetched is None:
                         continue
                     errors = [e for e in detect_sqli_errors(fetched[1]) if e not in baseline_errors]
                     if errors:
                         result["findings"].append({
                             "parameter": param, "test": "SQLi",
-                            "result": "CANDIDATE",
+                            "result": "POTENTIAL CANDIDATE",
                             "evidence": "DB error after probe {!r}: {}".format(probe, ", ".join(errors)),
                         })
                         break
             if mode in ("xss", "both"):
-                fetched = _fetch_body(session, _test_url(target, param, XSS_PAYLOAD), timeout, allow_private)
+                fetched = _do_probe(
+                    param, "XSS", XSS_PAYLOAD,
+                    _test_url(target, param, XSS_PAYLOAD))
                 if fetched is not None and reflection_found(fetched[1]):
                     result["findings"].append({
                         "parameter": param, "test": "XSS",
-                        "result": "CANDIDATE",
+                        "result": "POTENTIAL CANDIDATE",
                         "evidence": "Token '{}' and an unencoded <script> tag were reflected in the response.".format(XSS_TOKEN),
                     })
+        result["injection_points"] = [
+            {"parameter": param, "test": test, "probes": count}
+            for (param, test), count in points.items()
+        ]
+        result["probes_attempted"] = probes_attempted
+        result["probes_completed"] = probes_completed
+        result["probes_failed"] = len(failed_probes)
+        result["failed_probes"] = failed_probes
+        result["complete"] = not failed_probes
+        if failed_probes:
+            result["verdict"] = "scan_incomplete"
+        elif result["findings"]:
+            result["verdict"] = "potential_candidate"
+        else:
+            result["verdict"] = "no_candidates"
     finally:
         if own_session:
             try:
@@ -1144,15 +1214,12 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(url):
+    if not ctx.require_authorization(url):
         return None
     mode = ctx.options.get("mode") or "both"
     if ctx.interactive:
         choice = ctx.ask("[?] Test (1=SQLi, 2=XSS, 3=both, default 3): ", key="mode", default="3")
         mode = {"1": "sqli", "2": "xss", "3": "both"}.get(str(choice).strip(), "both")
-    ctx.console.print(
-        "[yellow][!] Only test targets you own or are authorized to test.[/yellow]"
-    )
     result = probe_sqli_xss(
         url, mode=mode, timeout=ctx.timeout,
         allow_private=bool(ctx.options.get("allow_private", False)),
@@ -1162,15 +1229,58 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
         return ToolResult(
             "sqli-xss", "SQLi / XSS Checker", url,
             [{"label": "URL", "value": url},
-             {"label": "Result", "value": result["error"]}],
+             {"label": "Result", "value": result["error"]},
+             {"label": "Verdict", "value": "Scan incomplete — the baseline request failed, so no parameters were probed."}],
             "Check failed: {}.".format(result["error"]),
         )
+    verdict_text = {
+        "no_candidates": "No candidates detected",
+        "potential_candidate": "Potential candidate(s) — manual verification required",
+        "scan_incomplete": "Scan incomplete — {} probe(s) failed, results partial".format(result["probes_failed"]),
+    }[result["verdict"]]
     rows = [
         {"label": "URL", "value": url},
         {"label": "Mode", "value": result["mode"]},
         {"label": "Parameters tested", "value": ", ".join(result["params"])},
         {"label": "Baseline HTTP status", "value": str(result["baseline_status"])},
     ]
+    if result["param_source"] == "default":
+        rows.append({"label": "Parameter source",
+                     "value": "Default only — the URL had no query parameters, "
+                              "so only the default parameter \"q\" was tested."})
+    else:
+        rows.append({"label": "Parameter source",
+                     "value": "URL query string ({} parameter(s) found)".format(
+                         len(result["params_from_url"]))})
+    if result["params_skipped"]:
+        rows.append({"label": "Parameters skipped",
+                     "value": "{} (limit of {} parameters per scan)".format(
+                         ", ".join(result["params_skipped"]), MAX_TEST_PARAMS)})
+    if result["injection_points"]:
+        rows.append({"label": "Injection points tested",
+                     "value": "; ".join(
+                         "{} — {}: {} probe(s)".format(
+                             point["parameter"], point["test"], point["probes"])
+                         for point in result["injection_points"])})
+    else:
+        rows.append({"label": "Injection points tested", "value": "None attempted."})
+    rows.append({"label": "Probes",
+                 "value": "{} attempted, {} completed, {} failed".format(
+                     result["probes_attempted"], result["probes_completed"],
+                     result["probes_failed"])})
+    if result["failed_probes"]:
+        rows.append({"label": "Failed probes",
+                     "value": "; ".join(
+                         "{}/{} ({!r})".format(
+                             failed["parameter"], failed["test"], failed["probe"])
+                         for failed in result["failed_probes"])})
+    rows.append({"label": "Verdict", "value": verdict_text})
+    if len(result["params"]) == 1:
+        rows.append({"label": "Coverage note",
+                     "value": "Only 1 parameter was available for testing "
+                              "({}). No other parameters were found on this "
+                              "URL, so coverage is limited to that one "
+                              "parameter.".format(result["params"][0])})
     table_rows = []
     for finding in result["findings"]:
         table_rows.append({
@@ -1190,9 +1300,15 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
                           "deleted or exfiltrated."})
     return ToolResult(
         "sqli-xss", "SQLi / XSS Checker", url, rows,
-        "SQLi/XSS check: {} candidate(s) on {} parameter(s).".format(
-            len(result["findings"]), len(result["params"])),
-        {"candidates": len(result["findings"])},
+        "SQLi/XSS check: {} candidate(s) on {} parameter(s). Verdict: {}.".format(
+            len(result["findings"]), len(result["params"]),
+            {"no_candidates": "no candidates detected",
+             "potential_candidate": "potential candidate(s) — manual verification required",
+             "scan_incomplete": "scan incomplete"}[result["verdict"]]),
+        {"candidates": len(result["findings"]), "verdict": result["verdict"],
+         "probes_attempted": result["probes_attempted"],
+         "probes_failed": result["probes_failed"],
+         "complete": result["complete"]},
     )
 
 

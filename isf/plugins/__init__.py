@@ -133,6 +133,23 @@ class ToolContext:
         )
         return False
 
+    def require_authorization(self, target: str) -> bool:
+        """Single shared authorization gate for tools that probe a target.
+
+        Wraps :meth:`confirm_authorization`: on confirmation it prints
+        one positive confirmation line (never a warning), on denial it
+        returns False (the abort message was already printed by
+        ``confirm_authorization``). Callers must return None
+        immediately when this is False, before any network request.
+        """
+        if not self.confirm_authorization(target):
+            return False
+        label = (target or "").strip() or "this target"
+        self.console.print(
+            "[green][+] Authorization confirmed for {}.[/green]".format(label)
+        )
+        return True
+
     def require(self, key: str, prompt: str, cli_hint: str = "") -> Optional[str]:
         """Get a required value, or print a friendly error and return None.
 
