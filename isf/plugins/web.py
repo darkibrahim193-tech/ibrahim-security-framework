@@ -10,6 +10,8 @@ without network access.
 from __future__ import annotations
 
 import base64
+import difflib
+import html
 import hashlib
 import os
 import re
@@ -148,19 +150,160 @@ REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 #: Every classification an admin-panel probe can end with. A redirect is
 #: never a confirmed panel, so "FOUND" is deliberately not one of them.
+#: "CONFIRMED CANDIDATE" requires evidence (a login form in an admin
+#: context, or a known panel fingerprint); a bare HTTP 200 that merely
+#: differs from the baseline is "UNVERIFIED", never confirmed.
 ADMIN_CLASSIFICATIONS = (
-    "CONFIRMED CANDIDATE", "REDIRECT", "LOGIN PAGE", "ACCESS RESTRICTED",
-    "NOT FOUND", "SOFT-404", "INCONCLUSIVE",
+    "CONFIRMED CANDIDATE", "LOGIN PAGE", "ACCESS RESTRICTED",
+    "UNVERIFIED", "REDIRECT", "CATCH-ALL", "SOFT-404", "NOT FOUND",
+    "RATE LIMITED", "SERVER ERROR", "INCONCLUSIVE",
 )
 
 #: Findings a human should review; counted in ``extra["found"]``.
 ADMIN_ACTIONABLE = frozenset({"CONFIRMED CANDIDATE", "LOGIN PAGE", "ACCESS RESTRICTED"})
 
+#: How many random impossible paths are probed to build the baseline.
+ADMIN_BASELINE_COUNT = 4
+
+#: Similarity above this ratio against a baseline means soft-404.
+ADMIN_SIMILARITY_THRESHOLD = 0.90
+
+#: At or above this share of identical responses the site is catch-all.
+ADMIN_CATCH_ALL_RATIO = 0.80
+
 #: URL path segments that mark a login page.
 _LOGIN_PATH_MARKERS = ("login", "signin", "sign-in", "sign_in", "logon", "auth", "authenticate")
 
-#: Markers of a login form in a response body.
-_PASSWORD_MARKERS = ('type="password"', "type='password'", 'name="password"', "name='password'")
+#: Path/title words that mark an administrative (not generic) login.
+_ADMIN_CONTEXT_MARKERS = (
+    "admin", "administrator", "wp-admin", "cpanel", "dashboard",
+    "backend", "manager", "controlpanel", "control-panel", "phpmyadmin",
+    "plesk", "webmin", "adminer",
+)
+
+#: Known panel fingerprints: (name, markers searched in title + body).
+#: A marker must appear in the page itself — the probed path alone is
+#: never evidence.
+_PANEL_FINGERPRINTS = (
+    ("WordPress login", ("wp-login.php", "wordpress")),
+    ("cPanel", ("cpanel",)),
+    ("phpMyAdmin", ("phpmyadmin",)),
+    ("Plesk", ("plesk",)),
+    ("Webmin", ("webmin",)),
+    ("Adminer", ("adminer",)),
+    ("Joomla administrator", ("joomla",)),
+)
+
+_PASSWORD_INPUT_RE = re.compile(
+    r"<input[^>]*\btype\s*=\s*[\"']?password\b", re.IGNORECASE)
+_FORM_RE = re.compile(r"<form\b[^>]*>", re.IGNORECASE)
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style|noscript)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+_TOKEN_RE = re.compile(r"\b[0-9a-f]{8,}\b|\b\d+\b", re.IGNORECASE)
+
+
+def _clean_base_url(raw: str) -> Optional[str]:
+    """Reduce a target URL to scheme + host (+ port) only.
+
+    Query strings, fragments, paths and any userinfo are dropped, so a
+    pasted URL such as ``https://example.com/?srsltid=abc`` probes the
+    site root instead of carrying tracking parameters into every path.
+    """
+    url = normalize_url(raw)
+    if not url:
+        return None
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):  # IPv6 literal
+        host = "[{}]".format(host)
+    netloc = host
+    try:
+        if parsed.port:
+            netloc = "{}:{}".format(host, parsed.port)
+    except ValueError:
+        return None
+    return "{}://{}".format(parsed.scheme, netloc)
+
+
+def _extract_title(body: bytes) -> str:
+    """Return the page <title> text, or "" when there is none."""
+    text = (body or b"").decode("utf-8", errors="ignore")
+    match = _TITLE_RE.search(text)
+    if not match:
+        return ""
+    return " ".join(html.unescape(_TAG_RE.sub(" ", match.group(1))).split())
+
+
+def _extract_text(body: bytes) -> str:
+    """Return visible text: scripts, styles and tags removed."""
+    text = (body or b"").decode("utf-8", errors="ignore")
+    text = _SCRIPT_STYLE_RE.sub(" ", text)
+    text = _TAG_RE.sub(" ", text)
+    return " ".join(html.unescape(text).split())
+
+
+def _normalize_text(text: str, path: str = "") -> str:
+    """Normalize page text for similarity comparison.
+
+    Lowercases, removes the reflected probe path, long hex tokens and
+    numbers (request IDs, timestamps), and collapses whitespace, so a
+    dynamic soft-404 page still matches its baseline.
+    """
+    normalized = (text or "").lower()
+    if path:
+        normalized = normalized.replace(path.lower(), " ")
+    normalized = _TOKEN_RE.sub(" ", normalized)
+    return " ".join(normalized.split())
+
+
+def _make_baseline(path: str, status: int, body: bytes) -> dict:
+    """Build one baseline record from a random-path response."""
+    title = _extract_title(body)
+    text = _normalize_text(_extract_text(body), path)
+    return {
+        "path": path,
+        "status": status,
+        "title": title,
+        "text": text,
+        "hash": _fingerprint(text.encode("utf-8")),
+        "length": len(body or b""),
+    }
+
+
+def _baseline_match(status: int, title: str, text: str,
+                    baselines: list[dict]) -> tuple[str, str, float]:
+    """Compare a response with the baselines.
+
+    Returns ``(kind, evidence, best_ratio)`` where kind is "ratio"
+    (difflib similarity above the threshold), "title" (same non-empty
+    title as a baseline) or "" (no match).
+    """
+    best_ratio = 0.0
+    for baseline in baselines:
+        base_text = baseline.get("text", "")
+        if len(text) >= 10 and len(base_text) >= 10:
+            ratio = difflib.SequenceMatcher(
+                None, text[:20000], base_text[:20000]).ratio()
+            best_ratio = max(best_ratio, ratio)
+            if ratio > ADMIN_SIMILARITY_THRESHOLD:
+                return ("ratio",
+                        "content similarity {:.2f} with baseline {} "
+                        "(HTTP {})".format(ratio, baseline["path"],
+                                           baseline["status"]),
+                        ratio)
+    if title:
+        for baseline in baselines:
+            if baseline.get("title") and \
+                    baseline["title"].lower() == title.lower():
+                return ("title",
+                        "same <title> as baseline {} ({!r})".format(
+                            baseline["path"], title),
+                        best_ratio)
+    return "", "", best_ratio
 
 
 def _is_login_segment(segment: str) -> bool:
@@ -173,39 +316,77 @@ def _is_login_segment(segment: str) -> bool:
     return "login" in seg or "signin" in seg or "sign-in" in seg or "sign_in" in seg
 
 
-def _looks_like_login_page(path: str, body: bytes) -> bool:
-    """True when a 200 response is a login form, not an admin dashboard.
+def _has_password_form(body: bytes) -> bool:
+    """True when the page contains a password input field."""
+    text = (body or b"").decode("utf-8", errors="ignore")
+    return bool(_PASSWORD_INPUT_RE.search(text))
 
-    Both halves must hold: the path must be a login path and the body
-    must contain a password field. The word "login" alone in the body
-    does not count — an admin dashboard may say "Admin Login".
+
+def _looks_like_login_page(path: str, body: bytes) -> bool:
+    """True when a response is a login form (password input present).
+
+    The path alone never proves a login page, and the word "login" in
+    plain text does not count — a password field is required.
     """
-    segments = [seg for seg in (path or "/").lower().split("/") if seg]
-    if not any(_is_login_segment(seg) for seg in segments):
-        return False
+    return _has_password_form(body)
+
+
+def _panel_fingerprint(title: str, body: bytes) -> str:
+    """Return the known-panel name fingerprinted in the page, or ""."""
+    haystack = "{} {}".format(
+        title, (body or b"").decode("utf-8", errors="ignore")).lower()
+    for name, markers in _PANEL_FINGERPRINTS:
+        if any(marker in haystack for marker in markers):
+            return name
+    return ""
+
+
+def _has_admin_context(path: str, title: str) -> bool:
+    """True when the path or title marks an administrative page."""
+    haystack = "{} {}".format(path or "", title or "").lower()
+    return any(marker in haystack for marker in _ADMIN_CONTEXT_MARKERS)
+
+
+def _is_js_shell(body: bytes, visible_text: str) -> bool:
+    """True when the page is a JavaScript shell with no real content.
+
+    A small body alone is not enough (a plain-text page can be small);
+    the page must look like an HTML/JS app shell: script tags or a
+    root/app mount point, with almost no visible text.
+    """
     text = (body or b"").decode("utf-8", errors="ignore").lower()
-    return any(marker in text for marker in _PASSWORD_MARKERS)
+    if len(visible_text.strip()) >= 50:
+        return False
+    has_script = "<script" in text
+    has_mount = ('id="root"' in text or "id='root'" in text
+                 or 'id="app"' in text or "id='app'" in text)
+    return has_script or has_mount
 
 
 def _normalize_host(netloc: str) -> str:
     """Lowercase a netloc and drop a default port, for same-host checks."""
     host = (netloc or "").lower()
+    if "@" in host:  # drop any userinfo
+        host = host.rsplit("@", 1)[1]
     if host.endswith(":80") or host.endswith(":443"):
         host = host.rsplit(":", 1)[0]
-    return host
+    return host.rstrip(".")
 
 
-def _redirect_destination_kind(base_url: str, location: Optional[str]) -> tuple[str, str]:
+def _redirect_destination_kind(base_url: str, location: Optional[str],
+                               current_url: Optional[str] = None) -> tuple[str, str]:
     """Classify a redirect destination without fetching it.
 
-    Returns ``(kind, resolved_url)`` where kind is "missing" (no usable
+    Relative locations resolve against ``current_url`` (the page that
+    issued the redirect), not the site root. Returns
+    ``(kind, resolved_url)`` where kind is "missing" (no usable
     Location header), "external" (a different host than the authorized
     target — must not be followed), "homepage", "login" or "internal"
     (same host, neither homepage nor login — safe to follow).
     """
     if not location or not location.strip():
         return "missing", ""
-    resolved = urljoin(base_url + "/", location.strip())
+    resolved = urljoin(current_url or (base_url + "/"), location.strip())
     parsed = urlparse(resolved)
     if not parsed.scheme or not parsed.netloc:
         return "missing", resolved
@@ -227,192 +408,368 @@ def _classify_final_response(
     body: bytes,
     final_path: str,
     baseline: tuple[int, int, str],
+    headers: Optional[dict] = None,
+    baselines: Optional[list[dict]] = None,
 ) -> tuple[str, str]:
-    """Classify a non-redirect response against the soft-404 baseline.
+    """Classify a non-redirect response. Returns ``(classification, evidence)``.
 
-    Returns ``(classification, note)``. A status code alone never
-    confirms an admin panel: a 200 must also differ from the baseline
-    soft-404 page, and a login form is reported as a login page.
+    Evidence rules: CONFIRMED CANDIDATE needs a known panel
+    fingerprint, or a password form in an admin context. A generic
+    password form is a LOGIN PAGE. A bare 200 that only differs from
+    the baseline is UNVERIFIED. Content matching a baseline
+    (similarity > 0.90, or the same title) is SOFT-404.
     """
-    baseline_status, baseline_length, baseline_fp = baseline
-    if is_soft_404(baseline_status, baseline_length, baseline_fp, status, length, fingerprint):
-        return "SOFT-404", "matches the baseline soft-404 page"
+    headers = headers or {}
+    title = _extract_title(body)
+    text = _normalize_text(_extract_text(body), final_path)
+    if baselines:
+        match_kind, match_evidence, _ratio = _baseline_match(
+            status, title, text, baselines)
+    else:
+        baseline_status, baseline_length, baseline_fp = baseline
+        legacy = is_soft_404(baseline_status, baseline_length, baseline_fp,
+                             status, length, fingerprint)
+        match_kind = "ratio" if legacy else ""
+        match_evidence = "matches the baseline soft-404 page" if legacy else ""
+
+    if status == 429:
+        retry_after = headers.get("Retry-After") or headers.get("retry-after")
+        evidence = "HTTP 429 - rate limited by the server"
+        if retry_after:
+            evidence += " (Retry-After: {})".format(retry_after)
+        return "RATE LIMITED", evidence
+    if 500 <= status <= 599:
+        return "SERVER ERROR", "HTTP {} - server error, result unreliable".format(status)
+    if status == 401:
+        auth = headers.get("WWW-Authenticate") or headers.get("www-authenticate")
+        if auth:
+            return ("ACCESS RESTRICTED",
+                    "HTTP 401 with WWW-Authenticate: {}".format(auth))
+        return ("ACCESS RESTRICTED",
+                "HTTP 401 without WWW-Authenticate - restriction unverified")
+    if status == 403:
+        evidence = "HTTP 403 - access refused (may be a WAF, not a panel)"
+        if match_kind:
+            evidence += "; also matches the baseline ({})".format(match_evidence)
+        return "ACCESS RESTRICTED", evidence
+    if status in (404, 410):
+        return "NOT FOUND", "HTTP {}".format(status)
     if status == 200:
-        if _looks_like_login_page(final_path, body):
-            return "LOGIN PAGE", "login form"
-        return "CONFIRMED CANDIDATE", "differs from the baseline soft-404 page"
-    if status in (401, 403):
-        return "ACCESS RESTRICTED", "HTTP {} - the server refuses access".format(status)
-    if status == 404:
-        return "NOT FOUND", "HTTP 404"
+        if match_kind == "ratio":
+            return "SOFT-404", match_evidence
+        if _is_js_shell(body, _extract_text(body)):
+            return ("INCONCLUSIVE",
+                    "JavaScript shell page - content is rendered client-side, "
+                    "cannot verify from HTML")
+        panel = _panel_fingerprint(title, body)
+        if panel and _has_password_form(body):
+            return ("CONFIRMED CANDIDATE",
+                    "known panel fingerprint: {} with a password form".format(panel))
+        if _has_password_form(body):
+            if _has_admin_context(final_path, title):
+                return ("CONFIRMED CANDIDATE",
+                        "admin login form (password field) at {}".format(final_path))
+            return "LOGIN PAGE", "login form (password field)"
+        if panel:
+            return ("UNVERIFIED",
+                    "{} markers present but no login form - not confirmed".format(panel))
+        if match_kind == "title":
+            return "SOFT-404", match_evidence
+        return ("UNVERIFIED",
+                "HTTP 200 differs from the baseline but has no login form "
+                "or panel fingerprint - not confirmed")
     return "INCONCLUSIVE", "HTTP {} - unexpected status".format(status)
 
 
 def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
-    """[10] Find admin panels: soft-404 filtering plus redirect verification.
+    """[17] Find admin panels with evidence-based classification.
 
-    A 301/302/303/307/308 is never a confirmed panel — the redirect
-    destination is inspected, followed only while it stays on the
-    authorized target's host, and the final response is compared with
-    the baseline soft-404 page.
+    Baselines come from several random impossible paths; every probe
+    is compared with them by content similarity and title. A redirect
+    is never a confirmed panel: the chain is tracked hop by hop on the
+    authorized host only, the final URL is reported, and CONFIRMED
+    requires evidence (login form / panel fingerprint). If most paths
+    return identical content the site is catch-all and the result is
+    reported as unreliable instead of confirmed.
     """
     raw = ctx.target or ctx.ask("\n[?] Enter target site URL: ", key="target")
-    base_url = normalize_url(raw)
+    base_url = _clean_base_url(raw or "")
     if not base_url:
-        ctx.console.print("[red][!] No URL entered.[/red]")
+        ctx.console.print("[red][!] No valid URL entered.[/red]")
         return None
-    base_url = base_url.rstrip("/")
     if not ctx.confirm_authorization(base_url):
         return None
-    session = get_session(timeout=ctx.timeout)
+    session = get_session(timeout=ctx.timeout, retries=1)
     allow_private = bool(ctx.options.get("allow_private", False))
-    random_path = "/isf-random-" + secrets.token_hex(4)
-    try:
-        baseline = safe_fetch(
-            session, base_url + random_path, timeout=ctx.timeout,
-            allow_private=allow_private, follow_redirects=False,
-        )
-        baseline_status = baseline.status_code
-        baseline_length = len(baseline.content or b"")
-        baseline_fp = _fingerprint(baseline.content or b"")
-    except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
-        return None
-    except requests.RequestException:
-        ctx.console.print("[red][!] Could not reach the target site.[/red]")
-        return None
-    ctx.console.print(
-        "[cyan][*] Baseline soft-404: HTTP {} ({} bytes). Probing {} paths ...[/cyan]".format(
-            baseline_status, baseline_length, len(ADMIN_PATHS))
-    )
+    probe_timeout = max(1, min(ctx.timeout, 15))
 
-    baseline_info = (baseline_status, baseline_length, baseline_fp)
-
-    def _follow_redirect(path: str, status: int, location: Optional[str]) -> dict[str, str]:
-        """Resolve one redirect chain, staying on the target host.
-
-        External, homepage and login destinations are reported without
-        being fetched. A redirect is never a confirmed panel.
-        """
-        kind, resolved = _redirect_destination_kind(base_url, location)
-        if kind == "missing":
-            return {"path": path, "status": str(status), "classification": "INCONCLUSIVE",
-                    "detail": "redirect with no Location header"}
-        if kind == "external":
-            return {"path": path, "status": str(status), "classification": "REDIRECT",
-                    "detail": "redirects to {} (outside the target host - not followed)".format(resolved)}
-        if kind == "homepage":
-            return {"path": path, "status": str(status), "classification": "REDIRECT",
-                    "detail": "redirects to the homepage"}
-        if kind == "login":
-            return {"path": path, "status": str(status), "classification": "LOGIN PAGE",
-                    "detail": "redirects to login page {}".format(resolved)}
-        # Same-host redirect: follow hop by hop, re-checking every hop.
-        current_url = resolved
-        current_status = status
-        for _hop in range(MAX_REDIRECTS):
-            try:
-                hop = safe_fetch(
-                    session, current_url, timeout=5,
-                    allow_private=allow_private, follow_redirects=False,
-                )
-            except (SSRFBlockedError, requests.RequestException):
-                return {"path": path, "status": str(current_status), "classification": "INCONCLUSIVE",
-                        "detail": "redirect target {} could not be fetched".format(current_url)}
-            hop_status = hop.status_code
-            hop_body = hop.content or b""
-            hop_location = hop.headers.get("Location") if hop.headers else None
-            if hop_status not in REDIRECT_STATUSES:
-                classification, note = _classify_final_response(
-                    hop_status, len(hop_body), _fingerprint(hop_body), hop_body,
-                    urlparse(current_url).path or "/", baseline_info)
-                return {"path": path, "status": str(hop_status), "classification": classification,
-                        "detail": "{} (final URL {})".format(note, current_url),
-                        "final_url": current_url}
-            kind, resolved = _redirect_destination_kind(base_url, hop_location)
-            if kind == "missing":
-                return {"path": path, "status": str(hop_status), "classification": "INCONCLUSIVE",
-                        "detail": "redirect chain ends without a Location header"}
-            if kind == "external":
-                return {"path": path, "status": str(hop_status), "classification": "REDIRECT",
-                        "detail": "redirect chain leaves the target host to {} (not followed)".format(resolved)}
-            if kind == "homepage":
-                return {"path": path, "status": str(hop_status), "classification": "REDIRECT",
-                        "detail": "redirect chain ends at the homepage"}
-            if kind == "login":
-                return {"path": path, "status": str(hop_status), "classification": "LOGIN PAGE",
-                        "detail": "redirect chain ends at login page {}".format(resolved)}
-            current_url = resolved
-            current_status = hop_status
-        return {"path": path, "status": str(current_status), "classification": "INCONCLUSIVE",
-                "detail": "redirect chain longer than {} hops".format(MAX_REDIRECTS)}
-
-    def _probe(path: str) -> dict[str, str]:
-        """Probe one admin path and classify the result."""
+    baselines: list[dict] = []
+    baseline_failures = 0
+    for _ in range(ADMIN_BASELINE_COUNT):
+        random_path = "/zx9q-" + secrets.token_hex(4)
         try:
             response = safe_fetch(
-                session, base_url + path, timeout=5,
+                session, base_url + random_path, timeout=probe_timeout,
                 allow_private=allow_private, follow_redirects=False,
             )
-        except (SSRFBlockedError, requests.RequestException):
-            return {"path": path, "status": "", "classification": "INCONCLUSIVE",
-                    "detail": "request failed or was blocked"}
-        status = response.status_code
-        body = response.content or b""
-        if status in REDIRECT_STATUSES:
-            location = response.headers.get("Location") if response.headers else None
-            return _follow_redirect(path, status, location)
-        classification, note = _classify_final_response(
-            status, len(body), _fingerprint(body), body, path, baseline_info)
-        return {"path": path, "status": str(status), "classification": classification,
-                "detail": note, "final_url": base_url + path}
+        except SSRFBlockedError as exc:
+            ctx.console.print("[red][!] Blocked by SSRF protection: {}[/red]".format(exc))
+            return None
+        except requests.RequestException:
+            baseline_failures += 1
+            continue
+        baselines.append(_make_baseline(
+            random_path, response.status_code, response.content or b""))
+    if not baselines:
+        ctx.console.print("[red][!] Could not reach the target site.[/red]")
+        return None
+    baseline_info = (baselines[0]["status"], baselines[0]["length"],
+                     _fingerprint(b""))
+    ctx.console.print(
+        "[cyan][*] Baselines: {} random path(s), statuses {}. "
+        "Probing {} paths ...[/cyan]".format(
+            len(baselines),
+            ", ".join(str(b["status"]) for b in baselines),
+            len(ADMIN_PATHS))
+    )
+
+    def _probe(path: str) -> dict:
+        """Probe one admin path, tracking the full redirect chain."""
+        original_url = base_url + path
+        chain: list[dict] = []
+        visited = {original_url}
+        current_url = original_url
+        result = {
+            "path": path,
+            "original_url": original_url,
+            "final_url": original_url,
+            "status": "",
+            "classification": "INCONCLUSIVE",
+            "evidence": "",
+            "chain": chain,
+            "failed": False,
+            "_content_key": "",
+        }
+        for _hop in range(MAX_REDIRECTS + 1):
+            try:
+                response = safe_fetch(
+                    session, current_url, timeout=probe_timeout,
+                    allow_private=allow_private, follow_redirects=False,
+                )
+            except (SSRFBlockedError, requests.RequestException) as exc:
+                result["failed"] = True
+                result["evidence"] = "request failed or was blocked ({})".format(
+                    type(exc).__name__)
+                result["final_url"] = current_url
+                return result
+            status = response.status_code
+            body = response.content or b""
+            headers = dict(response.headers or {})
+            location = headers.get("Location") or headers.get("location")
+            chain.append({"url": current_url, "status": status,
+                          "location": location or ""})
+            result["status"] = str(status)
+            result["final_url"] = current_url
+            if status not in REDIRECT_STATUSES:
+                classification, evidence = _classify_final_response(
+                    status, len(body), _fingerprint(body), body,
+                    urlparse(current_url).path or "/", baseline_info,
+                    headers=headers, baselines=baselines)
+                if len(chain) > 1:
+                    evidence = "{} (after {} redirect(s))".format(
+                        evidence, len(chain) - 1)
+                result["classification"] = classification
+                result["evidence"] = evidence
+                if status == 200:
+                    text = _normalize_text(
+                        _extract_text(body), urlparse(current_url).path or "")
+                    result["_content_key"] = "{}|{}|{}".format(
+                        status, _extract_title(body).lower(),
+                        _fingerprint(text.encode("utf-8")))
+                return result
+            kind, resolved = _redirect_destination_kind(
+                base_url, location, current_url=current_url)
+            if kind == "missing":
+                result["evidence"] = "redirect with no usable Location header"
+                return result
+            result["final_url"] = resolved
+            if kind == "external":
+                result["classification"] = "REDIRECT"
+                result["evidence"] = (
+                    "redirects outside the target host to {} "
+                    "(not followed, unverified)".format(resolved))
+                return result
+            if kind == "homepage":
+                result["classification"] = "REDIRECT"
+                result["evidence"] = "redirects to the homepage {}".format(resolved)
+                return result
+            if resolved in visited:
+                result["evidence"] = (
+                    "redirect loop detected ({} already visited)".format(resolved))
+                return result
+            visited.add(resolved)
+            current_url = resolved
+        result["evidence"] = "redirect chain longer than {} hops".format(MAX_REDIRECTS)
+        return result
+
+    results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for item in pool.map(_probe, ADMIN_PATHS):
+            results.append(item)
+    checked = len(results)
+
+    # Catch-all detection: most paths returning identical HTTP 200
+    # content means the site answers everything the same way, so no
+    # individual path can be trusted as a panel.
+    catch_all = False
+    content_groups: dict[str, list[dict]] = {}
+    for item in results:
+        if item["_content_key"]:
+            content_groups.setdefault(item["_content_key"], []).append(item)
+    if content_groups:
+        largest = max(content_groups.values(), key=len)
+        if checked and len(largest) / checked >= ADMIN_CATCH_ALL_RATIO:
+            catch_all = True
+            for item in largest:
+                if item["classification"] in (
+                        "CONFIRMED CANDIDATE", "LOGIN PAGE", "UNVERIFIED",
+                        "SOFT-404"):
+                    item["classification"] = "CATCH-ALL"
+                    item["evidence"] = (
+                        "identical content on {}/{} paths - catch-all site, "
+                        "result unreliable (was: {})".format(
+                            len(largest), checked, item["evidence"]))
 
     counts = {name: 0 for name in ADMIN_CLASSIFICATIONS}
-    results: list[dict[str, str]] = []
-    checked = 0
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        for item in pool.map(_probe, ADMIN_PATHS):
-            checked += 1
-            counts[item["classification"]] += 1
-            results.append(item)
-            classification = item["classification"]
-            status = item["status"] or "?"
-            if classification == "CONFIRMED CANDIDATE":
-                ctx.console.print("[green][+] CONFIRMED CANDIDATE[/green] {}  (HTTP {})".format(item["path"], status))
-            elif classification == "LOGIN PAGE":
-                ctx.console.print("[yellow][+] LOGIN PAGE[/yellow] {}  (HTTP {}) - {}".format(item["path"], status, item["detail"]))
-            elif classification == "ACCESS RESTRICTED":
-                ctx.console.print("[yellow][+] ACCESS RESTRICTED[/yellow] {}  (HTTP {})".format(item["path"], status))
-            elif classification == "REDIRECT":
-                ctx.console.print("[dim]      REDIRECT      {}  (HTTP {}) - {}[/dim]".format(item["path"], status, item["detail"]))
-            elif classification == "SOFT-404":
-                ctx.console.print("[dim]      soft-404      {}  (HTTP {})[/dim]".format(item["path"], status))
-            elif classification == "INCONCLUSIVE":
-                ctx.console.print("[dim]      inconclusive  {}  (HTTP {}) - {}[/dim]".format(item["path"], status, item["detail"]))
-            else:
-                ctx.console.print("[dim]      not found     {}  (HTTP {})[/dim]".format(item["path"], status))
-    actionable = counts["CONFIRMED CANDIDATE"] + counts["LOGIN PAGE"] + counts["ACCESS RESTRICTED"]
+    for item in results:
+        counts[item["classification"]] += 1
+    failed = sum(1 for item in results if item["failed"])
+
+    login_groups: dict[str, list[str]] = {}
+    for item in results:
+        if item["classification"] in ("CONFIRMED CANDIDATE", "LOGIN PAGE"):
+            login_groups.setdefault(item["final_url"], []).append(item["path"])
+
+    for item in results:
+        classification = item["classification"]
+        status = item["status"] or "?"
+        if classification == "CONFIRMED CANDIDATE":
+            ctx.console.print("[green][+] CONFIRMED CANDIDATE[/green] {}  (HTTP {}) - {}".format(
+                item["path"], status, item["evidence"]))
+        elif classification == "LOGIN PAGE":
+            ctx.console.print("[yellow][+] LOGIN PAGE[/yellow] {}  (HTTP {}) - {}".format(
+                item["path"], status, item["evidence"]))
+        elif classification == "ACCESS RESTRICTED":
+            ctx.console.print("[yellow][+] ACCESS RESTRICTED[/yellow] {}  (HTTP {}) - {}".format(
+                item["path"], status, item["evidence"]))
+        elif classification == "UNVERIFIED":
+            ctx.console.print("[yellow][?] UNVERIFIED[/yellow] {}  (HTTP {}) - {}".format(
+                item["path"], status, item["evidence"]))
+        elif classification == "CATCH-ALL":
+            ctx.console.print("[red][!] CATCH-ALL[/red] {}  (HTTP {})".format(
+                item["path"], status))
+        elif classification == "REDIRECT":
+            ctx.console.print("[dim]      REDIRECT      {}  (HTTP {}) - {}[/dim]".format(
+                item["path"], status, item["evidence"]))
+        elif classification == "SOFT-404":
+            ctx.console.print("[dim]      soft-404      {}  (HTTP {}) - {}[/dim]".format(
+                item["path"], status, item["evidence"]))
+        elif classification in ("RATE LIMITED", "SERVER ERROR", "INCONCLUSIVE"):
+            ctx.console.print("[dim]      {}  {}  (HTTP {}) - {}[/dim]".format(
+                classification.lower(), item["path"], status, item["evidence"]))
+        else:
+            ctx.console.print("[dim]      not found     {}  (HTTP {})[/dim]".format(
+                item["path"], status))
+    if catch_all:
+        ctx.console.print(
+            "[red][!] Catch-all site - results unreliable. "
+            "Most paths return identical content.[/red]")
+
+    actionable = counts["CONFIRMED CANDIDATE"] + counts["LOGIN PAGE"] \
+        + counts["ACCESS RESTRICTED"]
     summary = (
-        "Admin panel scan: {} confirmed candidate(s), {} login page(s), {} access restricted, "
-        "{} redirect(s), {} soft-404, {} not found, {} inconclusive ({} paths checked). "
-        "A redirect is never a confirmed panel.".format(
-            counts["CONFIRMED CANDIDATE"], counts["LOGIN PAGE"], counts["ACCESS RESTRICTED"],
-            counts["REDIRECT"], counts["SOFT-404"], counts["NOT FOUND"],
-            counts["INCONCLUSIVE"], checked)
+        "Admin panel scan: {} confirmed candidate(s), {} login page(s), "
+        "{} access restricted, {} unverified, {} catch-all, {} redirect(s), "
+        "{} soft-404, {} not found, {} rate limited, {} server error(s), "
+        "{} inconclusive ({} paths checked, {} unique login destination(s)). "
+        "A redirect is never a confirmed panel; UNVERIFIED is not confirmed."
+        .format(
+            counts["CONFIRMED CANDIDATE"], counts["LOGIN PAGE"],
+            counts["ACCESS RESTRICTED"], counts["UNVERIFIED"],
+            counts["CATCH-ALL"], counts["REDIRECT"], counts["SOFT-404"],
+            counts["NOT FOUND"], counts["RATE LIMITED"],
+            counts["SERVER ERROR"], counts["INCONCLUSIVE"], checked,
+            len(login_groups))
     )
-    rows = ([{"label": "Baseline soft-404", "value": "HTTP {} ({} bytes)".format(baseline_status, baseline_length)}]
-            + [{"label": item["path"],
-                "value": "HTTP {} - {}: {}".format(item["status"] or "?", item["classification"], item["detail"])}
-               for item in results])
+    if catch_all:
+        summary = "Catch-all site - results unreliable. " + summary
+
+    def _chain_text(item: dict) -> str:
+        parts = ["{} (HTTP {})".format(hop["url"], hop["status"])
+                 for hop in item["chain"]]
+        if item["final_url"] and (not item["chain"]
+                                  or item["chain"][-1]["url"] != item["final_url"]):
+            parts.append(item["final_url"])
+        return " -> ".join(parts)
+
+    rows = [{
+        "label": "Baselines",
+        "value": "{} random path(s): {}".format(
+            len(baselines),
+            "; ".join("{} HTTP {} title={!r}".format(
+                b["path"], b["status"], b["title"]) for b in baselines)),
+    }]
+    if catch_all:
+        rows.append({"label": "Warning",
+                     "value": "Catch-all site - results unreliable."})
+    for item in results:
+        rows.append({
+            "label": item["path"],
+            "value": "HTTP {} - {}: {} | final URL: {} | chain: {}".format(
+                item["status"] or "?", item["classification"],
+                item["evidence"], item["final_url"], _chain_text(item)),
+        })
+
+    findings = [{
+        "path": item["path"],
+        "original_url": item["original_url"],
+        "final_url": item["final_url"],
+        "status": item["status"],
+        "classification": item["classification"],
+        "evidence": item["evidence"],
+        "redirect_chain": item["chain"],
+        "failed": item["failed"],
+    } for item in results]
+
     return ToolResult("admin-finder", "Admin Panel Finder", base_url, rows, summary,
                       {"found": actionable, "checked": checked,
                        "confirmed": counts["CONFIRMED CANDIDATE"],
                        "login": counts["LOGIN PAGE"],
                        "restricted": counts["ACCESS RESTRICTED"],
+                       "unverified": counts["UNVERIFIED"],
+                       "catch_all": counts["CATCH-ALL"],
+                       "catch_all_detected": catch_all,
                        "redirects": counts["REDIRECT"],
                        "soft_404": counts["SOFT-404"],
                        "not_found": counts["NOT FOUND"],
-                       "inconclusive": counts["INCONCLUSIVE"]})
+                       "rate_limited": counts["RATE LIMITED"],
+                       "server_error": counts["SERVER ERROR"],
+                       "inconclusive": counts["INCONCLUSIVE"],
+                       "failed": failed,
+                       "skipped": 0,
+                       "unique_login_destinations": len(login_groups),
+                       "login_destination_groups": login_groups,
+                       "baselines": [{
+                           "path": b["path"], "status": b["status"],
+                           "title": b["title"], "hash": b["hash"],
+                           "length": b["length"]} for b in baselines],
+                       "baseline_failures": baseline_failures,
+                       "findings": findings,
+                       "limitations": (
+                           "Static HTML analysis only; JavaScript-rendered "
+                           "panels are INCONCLUSIVE. A login form proves a "
+                           "login page, not a vulnerability. No login was "
+                           "attempted.")})
 
 
 #: Per-subdomain states reported by the subdomain finder. "DNS
@@ -1171,7 +1528,7 @@ PLUGINS = [
            "Check if a URL is up or down, with status and response time.",
            run_url_scan, ["-t/--target"], requires_authorization=True),
     Plugin("admin-finder", "Admin Panel Finder", "Web Utilities",
-           "Find admin panels: soft-404 filtering and redirect verification (a redirect is never a confirmed panel).",
+           "Find admin panels: multi-baseline soft-404/catch-all filtering, redirect-chain tracking and evidence-based confirmation (a bare 200 is UNVERIFIED, never confirmed).",
            run_admin_finder, ["-t/--target"], requires_authorization=True),
     Plugin("subdomain-finder", "Subdomain Finder", "Web Utilities",
            "crt.sh + wordlist subdomains with source attribution, A/AAAA/CNAME validation and wildcard detection. --http-check adds an active HTTP/HTTPS reachability probe.",

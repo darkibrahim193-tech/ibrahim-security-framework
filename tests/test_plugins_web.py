@@ -105,10 +105,15 @@ def test_url_scan_connection_error(monkeypatch):
 def _admin_fetch(session, url, **kwargs):
     """Baseline is a 200 soft-404 page; /admin is a real hit;
     /wp-admin returns the same soft-404 body and must be filtered."""
-    if "isf-random-" in url:
+    if "zx9q-" in url:
         return FakeResponse(status_code=200, text="page not found", url=url)
     if url.endswith("/admin"):
-        return FakeResponse(status_code=200, text="Admin Login", url=url)
+        return FakeResponse(
+            status_code=200,
+            text='<html><title>Admin Login</title><form>'
+                 '<input type="text" name="user">'
+                 '<input type="password" name="password"></form></html>',
+            url=url)
     if url.endswith("/wp-admin"):
         # Same status, length and body as the baseline -> soft-404.
         return FakeResponse(status_code=200, text="page not found", url=url)
@@ -170,7 +175,7 @@ def _route_fetch_factory(routes, baseline_status=404, baseline_text="page not fo
 
     def fake_fetch(session, url, **kwargs):
         called.append(url)
-        if "isf-random-" in url:
+        if "zx9q-" in url:
             return FakeResponse(status_code=baseline_status, text=baseline_text, url=url)
         if url in routes:
             return routes[url]
@@ -226,12 +231,18 @@ def test_admin_finder_login_redirect(monkeypatch):
         "https://example.com/admin": FakeResponse(
             status_code=301, headers={"Location": "/login"}, text="",
             url="https://example.com/admin"),
+        "https://example.com/login": FakeResponse(
+            status_code=200,
+            text='<form><input type="password" name="password"></form>',
+            url="https://example.com/login"),
     })
     monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
     result = run_admin_finder(make_ctx(target="https://example.com"))
     assert "LOGIN PAGE" in _row_value(result, "/admin")
-    assert result.extra["login"] == 1
-    assert result.extra["found"] == 1
+    # /admin -> /login, and /login itself: two rows, one destination.
+    assert result.extra["login"] == 2
+    assert result.extra["unique_login_destinations"] == 1
+    assert result.extra["found"] == 2
 
 
 def test_admin_finder_external_redirect_not_followed(monkeypatch):
@@ -254,7 +265,10 @@ def test_admin_finder_redirect_chain_to_candidate(monkeypatch):
             status_code=301, headers={"Location": "/admin/home"}, text="",
             url="https://example.com/admin"),
         "https://example.com/admin/home": FakeResponse(
-            status_code=200, text="Admin dashboard", url="https://example.com/admin/home"),
+            status_code=200,
+            text='<html><title>Admin</title><form>'
+                 '<input type="password" name="password"></form></html>',
+            url="https://example.com/admin/home"),
     })
     monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
     result = run_admin_finder(make_ctx(target="https://example.com"))
@@ -287,13 +301,19 @@ def test_admin_finder_redirect_chain_to_login(monkeypatch):
         "https://example.com/dashboard": FakeResponse(
             status_code=302, headers={"Location": "/auth"}, text="",
             url="https://example.com/dashboard"),
+        "https://example.com/auth": FakeResponse(
+            status_code=200,
+            text='<form><input type="password" name="password"></form>',
+            url="https://example.com/auth"),
     })
     monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
     result = run_admin_finder(make_ctx(target="https://example.com"))
     assert "LOGIN PAGE" in _row_value(result, "/dashboard")
     assert result.extra["login"] == 1
-    # The login destination itself was classified, not fetched.
-    assert not any(url.endswith("/auth") for url in fake_fetch.called)
+    # The login destination was fetched and verified (same host only),
+    # and the final URL is reported as evidence.
+    assert any(url.endswith("/auth") for url in fake_fetch.called)
+    assert "final URL: https://example.com/auth" in _row_value(result, "/dashboard")
 
 
 def test_admin_finder_redirect_without_location_is_inconclusive(monkeypatch):
@@ -320,7 +340,7 @@ def test_admin_finder_redirect_loop_is_inconclusive(monkeypatch):
     monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
     result = run_admin_finder(make_ctx(target="https://example.com"))
     assert "INCONCLUSIVE" in _row_value(result, "/admin")
-    assert "hops" in _row_value(result, "/admin")
+    assert "loop" in _row_value(result, "/admin")
     # Both /admin and /admin/ loop, so both end inconclusive.
     assert result.extra["inconclusive"] == 2
     assert result.extra["found"] == 0
@@ -371,22 +391,28 @@ def test_redirect_destination_kind():
 
 def test_classify_final_response():
     baseline = (404, len(b"page not found"), _fingerprint(b"page not found"))
-    # Same status, length and body as the baseline -> soft-404.
+    # A real HTTP 404 is NOT FOUND (soft-404 is a 200 pretending).
     assert _classify_final_response(
         404, len(b"page not found"), _fingerprint(b"page not found"),
-        b"page not found", "/wp-admin", baseline)[0] == "SOFT-404"
-    # A 200 that differs from the baseline is a candidate.
+        b"page not found", "/wp-admin", baseline)[0] == "NOT FOUND"
+    # A bare 200 that only differs from the baseline is UNVERIFIED,
+    # never confirmed without evidence.
     assert _classify_final_response(
         200, 15, _fingerprint(b"Admin dashboard"), b"Admin dashboard",
-        "/admin", baseline)[0] == "CONFIRMED CANDIDATE"
+        "/admin", baseline)[0] == "UNVERIFIED"
+    # An admin login form is evidence -> CONFIRMED CANDIDATE.
+    admin_form = b'<form><input type="password" name="password"></form>'
+    assert _classify_final_response(
+        200, len(admin_form), _fingerprint(admin_form),
+        admin_form, "/admin", baseline)[0] == "CONFIRMED CANDIDATE"
     # A 200 login form on a login path is a login page, not a panel.
     assert _classify_final_response(
         200, 60, _fingerprint(b'<input type="password">'),
         b'<input type="password">', "/login", baseline)[0] == "LOGIN PAGE"
-    # "Admin Login" as plain text is not a login form -> still a candidate.
+    # "Admin Login" as plain text is not a login form -> UNVERIFIED.
     assert _classify_final_response(
         200, 11, _fingerprint(b"Admin Login"), b"Admin Login",
-        "/admin", baseline)[0] == "CONFIRMED CANDIDATE"
+        "/admin", baseline)[0] == "UNVERIFIED"
     assert _classify_final_response(
         403, 12, _fingerprint(b"Forbidden"), b"Forbidden",
         "/admin", baseline)[0] == "ACCESS RESTRICTED"
@@ -395,7 +421,205 @@ def test_classify_final_response():
         "/admin", baseline)[0] == "NOT FOUND"
     assert _classify_final_response(
         500, 5, _fingerprint(b"error"), b"error",
-        "/admin", baseline)[0] == "INCONCLUSIVE"
+        "/admin", baseline)[0] == "SERVER ERROR"
+    assert _classify_final_response(
+        429, 5, _fingerprint(b"slow"), b"slow",
+        "/admin", baseline,
+        headers={"Retry-After": "60"})[0] == "RATE LIMITED"
+    # 401 evidence names the WWW-Authenticate header when present.
+    cls, evidence = _classify_final_response(
+        401, 5, _fingerprint(b"auth"), b"auth", "/admin", baseline,
+        headers={"WWW-Authenticate": 'Basic realm="admin"'})
+    assert cls == "ACCESS RESTRICTED" and "WWW-Authenticate" in evidence
+
+
+# --- Admin Finder: catch-all / evidence / cleanup ---------------------------
+
+
+def test_admin_finder_catch_all_site_is_unreliable(monkeypatch):
+    """Every path answers the same HTTP 200 shell: nothing is confirmed."""
+    shell = ("<html><title>Welcome</title><body>Welcome to our site. "
+             "Please enable JavaScript to continue browsing our pages."
+             "</body></html>")
+
+    def fake_fetch(session, url, **kwargs):
+        if "zx9q-" in url:
+            return FakeResponse(status_code=404, text="page not found", url=url)
+        return FakeResponse(status_code=200, text=shell, url=url)
+
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(make_ctx(target="https://example.com"))
+    assert result.extra["catch_all_detected"] is True
+    assert result.extra["catch_all"] == result.extra["checked"] == 20
+    assert result.extra["confirmed"] == 0
+    assert result.extra["found"] == 0
+    assert "Catch-all site - results unreliable" in result.summary
+
+
+def test_admin_finder_dynamic_soft_404_by_similarity(monkeypatch):
+    """Soft-404 bodies with a changing token still match by similarity."""
+    counter = {"n": 0}
+
+    def fake_fetch(session, url, **kwargs):
+        counter["n"] += 1
+        body = ("<html><title>Not Found</title><body>Sorry, the page you "
+                "requested could not be found on this server. Reference "
+                "number {} please go back to the homepage and try again."
+                "</body></html>".format(counter["n"] * 7919))
+        return FakeResponse(status_code=200, text=body, url=url)
+
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(make_ctx(target="https://example.com"))
+    assert result.extra["confirmed"] == 0
+    assert result.extra["found"] == 0
+    # Identical-after-normalization content: soft-404 or catch-all,
+    # never a confirmed/unverified panel.
+    assert result.extra["soft_404"] + result.extra["catch_all"] == 20
+
+
+def test_admin_finder_url_cleanup_strips_query_and_fragment(monkeypatch):
+    fake_fetch = _route_fetch_factory({})
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(
+        make_ctx(target="https://example.com/some/page?srsltid=abc123#top"))
+    assert result.target == "https://example.com"
+    assert fake_fetch.called
+    assert all("srsltid" not in url and "#" not in url
+               for url in fake_fetch.called)
+    assert all(url.startswith("https://example.com/")
+               for url in fake_fetch.called)
+
+
+def test_admin_finder_relative_redirect_resolves_against_current_page(monkeypatch):
+    """Location: login from /admin/ means /admin/login, not /login."""
+    fake_fetch = _route_fetch_factory({
+        "https://example.com/admin/": FakeResponse(
+            status_code=302, headers={"Location": "login"}, text="",
+            url="https://example.com/admin/"),
+        "https://example.com/admin/login": FakeResponse(
+            status_code=200,
+            text='<form><input type="password" name="password"></form>',
+            url="https://example.com/admin/login"),
+    })
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(make_ctx(target="https://example.com"))
+    assert "https://example.com/admin/login" in fake_fetch.called
+    assert "CONFIRMED CANDIDATE" in _row_value(result, "/admin/")
+
+
+def test_admin_finder_duplicate_login_destinations_grouped(monkeypatch):
+    routes = {
+        "https://example.com/login": FakeResponse(
+            status_code=200,
+            text='<form><input type="password" name="password"></form>',
+            url="https://example.com/login"),
+    }
+    for path in ("/admin", "/dashboard", "/panel"):
+        routes["https://example.com" + path] = FakeResponse(
+            status_code=302, headers={"Location": "/login"}, text="",
+            url="https://example.com" + path)
+    fake_fetch = _route_fetch_factory(routes)
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(make_ctx(target="https://example.com"))
+    # /login itself plus 3 redirects to it = one unique destination.
+    assert result.extra["unique_login_destinations"] == 1
+    assert result.extra["login_destination_groups"][
+        "https://example.com/login"]
+
+
+def test_admin_finder_js_shell_is_inconclusive(monkeypatch):
+    shell = ('<html><head><title>App</title></head><body>'
+             '<div id="root"></div><script src="/app.js"></script>'
+             '</body></html>')
+    fake_fetch = _route_fetch_factory({
+        "https://example.com/admin": FakeResponse(
+            status_code=200, text=shell, url="https://example.com/admin"),
+    })
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(make_ctx(target="https://example.com"))
+    assert "INCONCLUSIVE" in _row_value(result, "/admin")
+    assert "JavaScript shell" in _row_value(result, "/admin")
+
+
+def test_admin_finder_rate_limited_and_server_error(monkeypatch):
+    fake_fetch = _route_fetch_factory({
+        "https://example.com/admin": FakeResponse(
+            status_code=429, headers={"Retry-After": "30"}, text="slow down",
+            url="https://example.com/admin"),
+        "https://example.com/dashboard": FakeResponse(
+            status_code=503, text="unavailable",
+            url="https://example.com/dashboard"),
+    })
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(make_ctx(target="https://example.com"))
+    assert result.extra["rate_limited"] == 1
+    assert result.extra["server_error"] == 1
+    assert "RATE LIMITED" in _row_value(result, "/admin")
+
+
+def test_admin_finder_reports_carry_evidence(monkeypatch):
+    from isf.core.report import render_html
+
+    fake_fetch = _route_fetch_factory({
+        "https://example.com/admin": FakeResponse(
+            status_code=302, headers={"Location": "/login"}, text="",
+            url="https://example.com/admin"),
+        "https://example.com/login": FakeResponse(
+            status_code=200,
+            text='<form><input type="password" name="password"></form>',
+            url="https://example.com/login"),
+    })
+    monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
+    result = run_admin_finder(make_ctx(target="https://example.com"))
+    for rendered in (render_json(result), render_txt(result),
+                     render_html(result)):
+        assert "final URL: https://example.com/login" in rendered
+        assert "evidence" in rendered
+        assert "unique_login_destinations" in rendered
+
+
+def test_admin_finder_against_local_mock_web_app():
+    """End-to-end against a real local HTTP server (no mocks)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path in ("/admin", "/login"):
+                body = (b"<html><title>Admin Login</title><form>"
+                        b'<input type="password" name="password">'
+                        b"</form></html>")
+                self.send_response(200)
+            elif self.path == "/dashboard":
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                body = b""
+            else:
+                body = b"<html><title>Not Found</title>page not found</html>"
+                self.send_response(404)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        target = "http://127.0.0.1:{}".format(server.server_address[1])
+        result = run_admin_finder(
+            make_ctx(target=target, options={"allow_private": True}))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result is not None
+    assert "CONFIRMED CANDIDATE" in _row_value(result, "/admin")
+    assert "CONFIRMED CANDIDATE" in _row_value(result, "/dashboard")
+    assert result.extra["confirmed"] >= 1
+    assert result.extra["catch_all_detected"] is False
 
 
 # --- Subdomain Finder ---------------------------------------------------------
