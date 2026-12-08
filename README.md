@@ -43,8 +43,8 @@ Website   : https://darkibrahim193-tech.github.io/
 - **Android Security & Malware Intelligence (v7.8.0)** — 7 new defensive tools: RAT Detection, APK Analysis, Network Threat Monitor, C2 IOC Intelligence, Device Security Audit, Forensic Log Analysis and Malware Sample Quarantine (see below)
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
-- **SSRF protection (v5.0.2)** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, redirects are re-validated, responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 680 automated tests (pytest) + GitHub Actions CI
+- **SSRF protection** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, the connection is pinned to the validated IP address (Host header, TLS SNI and certificate check keep the original hostname), redirects are re-validated and re-pinned hop by hop, and responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
+- **Tested** — 699 automated tests (pytest) + GitHub Actions CI
 
 ## What's new in v7.9.0
 
@@ -88,7 +88,7 @@ Tools are numbered 01-41 in menu order, sequentially by category: Network Scanne
 
 ## What's new in v5.0.2
 
-- **SSRF protection** on all six URL-fetching tools (Header Analyzer, URL Scanner, Admin Finder, Technology Detector, CORS Checker, Open Redirect Checker) — centralized `safe_fetch()` with DNS resolution, redirect re-validation, hop and body-size limits.
+- **SSRF protection** on all six URL-fetching tools (Header Analyzer, URL Scanner, Admin Finder, Technology Detector, CORS Checker, Open Redirect Checker) — centralized `safe_fetch()` with DNS validation, connection pinning to the validated IP, redirect re-validation, hop and body-size limits.
 - **DNS Lookup works on Termux / Kali NetHunter rootless** — when the system resolver cannot be configured (no `/etc/resolv.conf`), ISF falls back to public resolvers (8.8.8.8, 1.1.1.1) and tells you it did.
 - **JWT Decoder** no longer crashes on oversized `exp`/`iat`/`nbf` values; malformed tokens fail cleanly. The decoder presents the header, payload and expiry details in a clean, readable report.
 - **Bangladesh operator fix** — the 014 prefix is now correctly identified as Banglalink.
@@ -337,7 +337,7 @@ ISF-v7.8.0/
 │       ├── system.py       # System info, VPN check
 │       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
 │       └── android.py      # 7 Android tools (menu numbers 35-41)
-├── tests/                  # pytest test suite (680 tests)
+├── tests/                  # pytest test suite (699 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -365,7 +365,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-680 automated tests — the suite runs fully offline, no network access needed.
+699 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 

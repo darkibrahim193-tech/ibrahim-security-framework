@@ -80,8 +80,9 @@ bypasses authentication. Every finding is a POTENTIAL CANDIDATE.
 - Every form action and every redirect hop must stay on the target
   host. An out-of-scope redirect stops the scan; out-of-scope
   forms are skipped and reported.
-- SSRF protection (`safe_fetch`) applies to every GET; POSTs are
-  validated the same way. `--allow-private` is needed for local
+- SSRF protection applies to every GET (`safe_fetch`) and POST
+  (`safe_post`): DNS validation plus connection pinning to the
+  validated IP address on every request. `--allow-private` is needed for local
   lab targets (127.0.0.1 / private IPs) and must only be used for
   your own local services.
 - Rate limiting: 0.3 s minimum between requests (menu/CLI mode).

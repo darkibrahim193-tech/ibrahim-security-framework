@@ -22,8 +22,9 @@ Audit date: 2026-12-03. Base: ISF v5.0.2 (350 tests, all passing before changes)
 - `isf/core/config.py`: `~/.isf/config.yaml`, themes dark/hacker/minimal.
 - `isf/core/report.py`: `ToolResult`, `save_report()`, timestamped files.
 - `isf/core/logger.py`: `setup_logger()`, `log_run()`.
-- `isf/core/utils.py`: `safe_fetch()` SSRF protection (public-IP only,
-  redirect re-validation, 1 MB cap), `get_session()`, DNS helpers,
+- `isf/core/utils.py`: `safe_fetch()` / `safe_post()` SSRF protection
+  (public-IP only, connection pinning, redirect re-validation,
+  1 MB cap), `get_session()`, DNS helpers,
   `normalize_domain` / `normalize_url`, port lists.
 
 ## CLI

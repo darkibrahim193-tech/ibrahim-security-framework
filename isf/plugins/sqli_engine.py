@@ -54,10 +54,10 @@ from isf.core.utils import (
     DNSResolutionError,
     RedirectBlockedError,
     SSRFBlockedError,
-    _validate_fetch_url,
     get_session,
     normalize_url,
     safe_fetch,
+    safe_post,
 )
 
 # ---------------------------------------------------------------------------
@@ -566,26 +566,14 @@ def _default_get(session: Any, url: str, timeout: int, allow_private: bool) -> A
 def _default_post(
     session: Any, url: str, data: Any, json_body: Any, timeout: int, allow_private: bool
 ) -> Any:
-    """Default POST transport: SSRF validation, then ``session.post``.
+    """Default POST transport: pinned, SSRF-guarded ``safe_post``.
 
     Redirects are not followed for POSTs (a redirect to another host
     must never be followed blindly). The body is capped at 1 MB.
     """
-    _validate_fetch_url(url, allow_private=allow_private)
-    kwargs: dict[str, Any] = {"timeout": timeout, "allow_redirects": False}
-    if json_body is not None:
-        kwargs["json"] = json_body
-    elif data is not None:
-        kwargs["data"] = data
-    response = session.post(url, **kwargs)
-    try:
-        content = response.content or b""
-        if len(content) > MAX_RESPONSE_BYTES:
-            response._content = content[:MAX_RESPONSE_BYTES]
-            response.isf_body_truncated = True
-    except Exception:
-        pass
-    return response
+    return safe_post(
+        session, url, data=data, json_body=json_body, timeout=timeout,
+        max_bytes=MAX_RESPONSE_BYTES, allow_private=allow_private)
 
 
 class _Assessor:

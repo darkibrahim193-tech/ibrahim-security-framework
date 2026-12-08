@@ -410,11 +410,12 @@ def ip_api_lookup(ip: str, timeout: int = 10) -> Optional[dict]:
 # number of hops and the response body, and never silently weakens
 # security when validation fails (it raises ``SSRFBlockedError``).
 #
-# Residual risk (documented honestly in SECURITY.md): DNS is resolved
-# immediately before each request, but a hostile DNS server could in
-# theory change its answer between the check and the connect
-# (TOCTOU / DNS rebinding). The window is tiny, and the redirect
-# re-validation closes the main delivery path for SSRF payloads.
+# Connection pinning: the addresses returned by that one validated
+# resolution are the only addresses the TCP connection may use. The
+# transport is pinned to a validated IP while the Host header, TLS
+# SNI and certificate hostname check keep using the original
+# hostname, so a DNS answer that changes after validation cannot
+# move the connection to a different address.
 # ---------------------------------------------------------------------------
 
 #: Networks that must never be fetched by ISF tools: loopback, private
@@ -589,18 +590,32 @@ def resolve_hostname(host: str, timeout: float = 5.0) -> list[str]:
     return ips
 
 
-def _validate_fetch_url(url: str, allow_private: bool = False) -> str:
-    """Validate one URL before it is fetched. Returns the URL.
+def _idna_host(host: str) -> str:
+    """ASCII (IDNA) form of a hostname; SSRFBlockedError if unencodable."""
+    try:
+        return host.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError) as exc:
+        raise SSRFBlockedError("Host {!r} is not a valid hostname.".format(host)) from exc
 
-    Raises ``SSRFBlockedError`` for a non-HTTP(S) scheme, a missing or
-    blocked hostname, an unresolvable host, or any resolved address
-    that is not public (unless ``allow_private`` is set — an explicit
-    opt-in for testing your own local services).
+
+def _resolve_and_validate(url: str, allow_private: bool = False):
+    """Validate one URL and resolve its host exactly once.
+
+    Returns ``(url, scheme, host, port, ips)`` where ``host`` is the
+    ASCII hostname (or literal IP text) used for the Host header, TLS
+    SNI and certificate checks, and ``ips`` is the validated address
+    list the connection must be pinned to. Raises
+    ``SSRFBlockedError`` for a non-HTTP(S) scheme, a missing/blocked
+    hostname, an invalid port, or any resolved address that is not
+    public (unless ``allow_private``); ``DNSResolutionError`` when
+    the name does not resolve.
     """
     if not url or not isinstance(url, str):
         raise SSRFBlockedError("Empty URL.")
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https"):
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
         raise SSRFBlockedError(
             "Only http:// and https:// URLs are allowed (got {!r}).".format(
                 parsed.scheme or "no scheme"
@@ -609,34 +624,231 @@ def _validate_fetch_url(url: str, allow_private: bool = False) -> str:
     host = parsed.hostname
     if not host:
         raise SSRFBlockedError("URL has no host.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError(
+            "URL has an invalid port: {}".format(exc)) from exc
+    if port is None:
+        port = 443 if scheme == "https" else 80
     lowered = host.lower()
     if lowered in BLOCKED_HOSTNAMES or lowered.endswith(".localhost"):
         raise SSRFBlockedError("Host {!r} is blocked.".format(host))
     try:
-        ipaddress.ip_address(host)
-        is_literal_ip = True
+        literal = ipaddress.ip_address(host)
     except ValueError:
-        is_literal_ip = False
-    if is_literal_ip:
+        literal = None
+    if literal is not None:
         if not allow_private and not is_public_ip(host):
             raise SSRFBlockedError(
                 "IP address {} is not a public address.".format(host)
             )
-        return url
-    ips, dns_error = resolve_hostname_detailed(host, timeout=5.0)
+        # Connect to the unwrapped address for IPv4-mapped IPv6, the
+        # same address is_public_ip judged.
+        connect_ip = host
+        if literal.version == 6 and literal.ipv4_mapped is not None:
+            connect_ip = str(literal.ipv4_mapped)
+        return cleaned, scheme, host, port, [connect_ip]
+    ascii_host = _idna_host(host.rstrip("."))
+    if not ascii_host:
+        raise SSRFBlockedError("URL has no host.")
+    ips, dns_error = resolve_hostname_detailed(ascii_host, timeout=5.0)
     if not ips:
         raise DNSResolutionError(
             "Could not resolve host {!r} ({}).".format(
                 host, dns_error or "DNS resolution failed"))
+    # De-duplicate, keep resolver order, unwrap IPv4-mapped forms.
+    pinned: list[str] = []
+    for ip in ips:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            raise SSRFBlockedError(
+                "Host {!r} resolved to an invalid address ({!r}).".format(host, ip))
+        if addr.version == 6 and addr.ipv4_mapped is not None:
+            ip = str(addr.ipv4_mapped)
+        if ip not in pinned:
+            pinned.append(ip)
     if not allow_private:
-        bad = [ip for ip in ips if not is_public_ip(ip)]
+        bad = [ip for ip in pinned if not is_public_ip(ip)]
         if bad:
             raise SSRFBlockedError(
                 "Host {!r} resolves to a non-public address ({}).".format(
                     host, ", ".join(bad)
                 )
             )
-    return url
+    return cleaned, scheme, ascii_host, port, pinned
+
+
+def _validate_fetch_url(url: str, allow_private: bool = False) -> str:
+    """Validate one URL before it is fetched. Returns the URL.
+
+    Kept for callers that only need the check; ``safe_fetch`` and
+    ``safe_post`` use ``_resolve_and_validate`` so the validated
+    addresses are also the pinned connection addresses.
+    """
+    cleaned, _scheme, _host, _port, _ips = _resolve_and_validate(
+        url, allow_private=allow_private)
+    return cleaned
+
+
+class _PinnedHTTPAdapter(HTTPAdapter):
+    """HTTP adapter whose connection pool can only reach one IP.
+
+    The request URL keeps the original hostname, so requests builds
+    the Host header and path from it; the pool host is replaced with
+    the validated IP, and for HTTPS the TLS SNI
+    (``server_hostname``) and certificate hostname check
+    (``assert_hostname``) are pinned to the original hostname.
+    Certificate verification itself is untouched.
+    """
+
+    def __init__(self, pinned_ip: str, server_hostname: str, scheme: str,
+                 max_retries=None):
+        if max_retries is None:
+            super().__init__()
+        else:
+            super().__init__(max_retries=max_retries)
+        self._pinned_ip = pinned_ip
+        self._server_hostname = server_hostname
+        self._scheme = scheme
+
+    def _pool_kwargs(self, pool_kwargs: dict) -> dict:
+        if self._scheme == "https":
+            pool_kwargs = dict(pool_kwargs)
+            pool_kwargs["assert_hostname"] = self._server_hostname
+            pool_kwargs["server_hostname"] = self._server_hostname
+        return pool_kwargs
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        # requests >= 2.32 path.
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request, verify, cert)
+        host_params = dict(host_params)
+        host_params["host"] = self._pinned_ip
+        return host_params, self._pool_kwargs(pool_kwargs)
+
+    def get_connection(self, url, proxies=None):
+        # requests < 2.32 path (send() calls this instead).
+        parsed = urlparse(url)
+        port = parsed.port or (443 if self._scheme == "https" else 80)
+        return self.poolmanager.connection_from_host(
+            self._scheme, host=self._pinned_ip, port=port,
+            pool_kwargs=self._pool_kwargs({}))
+
+
+def _clone_session_for_pinned(session, scheme: str, pinned_ip: str,
+                              server_hostname: str):
+    """A per-request session clone carrying the pinned adapter.
+
+    Cloning (instead of mounting on the caller's session) keeps
+    threaded tools safe: two fetches for different hosts never share
+    an adapter. Headers, cookies, auth, verify/cert settings and the
+    original adapter's retry policy carry over; environment proxies
+    are disabled so a proxy can never resolve the name instead.
+    """
+    clone = requests.Session()
+    clone.headers.update(session.headers)
+    try:
+        clone.cookies.update(session.cookies)
+    except Exception:
+        pass
+    clone.auth = session.auth
+    clone.params = dict(getattr(session, "params", {}) or {})
+    clone.verify = session.verify
+    clone.cert = session.cert
+    clone.trust_env = False
+    max_retries = None
+    try:
+        original = session.get_adapter(scheme + "://")
+        max_retries = getattr(original, "max_retries", None)
+    except Exception:
+        max_retries = None
+    adapter = _PinnedHTTPAdapter(
+        pinned_ip, server_hostname, scheme, max_retries=max_retries)
+    clone.mount(scheme + "://", adapter)
+    return clone
+
+
+def _is_connect_failure(exc: BaseException) -> bool:
+    """True when the failure happened while connecting (nothing sent)."""
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    seen: Optional[BaseException] = exc
+    visited: set[int] = set()
+    while seen is not None and id(seen) not in visited:
+        visited.add(id(seen))
+        if type(seen).__name__ in ("NewConnectionError", "ConnectTimeoutError"):
+            return True
+        seen = getattr(seen, "__cause__", None) or getattr(seen, "__context__", None)
+    return "Failed to establish a new connection" in str(exc)
+
+
+def _pinned_request(session, method: str, url: str, scheme: str, host: str,
+                    port: int, ips: list[str], *, timeout: int,
+                    headers: Optional[dict], data=None, json_body=None,
+                    params=None):
+    """One HTTP request pinned to a validated IP.
+
+    Tries each validated address in resolver order when the connect
+    itself fails; any other failure (TLS, timeout, protocol) stops
+    at once. Non-``requests.Session`` objects (test doubles in the
+    test suite) keep their own transport — every session ISF itself
+    creates goes through the pinned clone.
+    """
+    request_headers = dict(headers or {})
+    if not any(k.lower() == "host" for k in request_headers):
+        host_header = "[{}]".format(host) if ":" in host else host
+        default_port = 443 if scheme == "https" else 80
+        if port != default_port:
+            host_header = "{}:{}".format(host_header, port)
+        request_headers["Host"] = host_header
+    kwargs: dict = {
+        "timeout": timeout,
+        "allow_redirects": False,
+        "stream": True,
+        "headers": request_headers,
+        # A proxy would resolve the hostname itself and defeat pinning.
+        "proxies": {"http": None, "https": None},
+    }
+    if data is not None:
+        kwargs["data"] = data
+    if json_body is not None:
+        kwargs["json"] = json_body
+    if params is not None:
+        kwargs["params"] = params
+    if not isinstance(session, requests.Session):
+        return session.request(method, url, **kwargs) \
+            if hasattr(session, "request") else session.get(url, **kwargs)
+    last_error: Optional[BaseException] = None
+    for pinned_ip in ips:
+        clone = _clone_session_for_pinned(session, scheme, pinned_ip, host)
+        try:
+            response = clone.request(method, url, **kwargs)
+        except requests.exceptions.SSLError:
+            clone.close()
+            raise
+        except requests.exceptions.ConnectionError as exc:
+            clone.close()
+            last_error = exc
+            if _is_connect_failure(exc):
+                continue
+            raise
+        except BaseException:
+            clone.close()
+            raise
+        # Carry any cookies the response set back to the caller's
+        # session, then keep the clone alive only through the
+        # streamed body read in _read_capped (response.close()).
+        try:
+            session.cookies.update(clone.cookies)
+        except Exception:
+            pass
+        response.isf_pinned_ip = pinned_ip
+        response.isf_pinned_clone = clone
+        return response
+    assert last_error is not None
+    raise last_error
 
 
 def _read_capped(response: requests.Response, max_bytes: int) -> None:
@@ -645,7 +857,7 @@ def _read_capped(response: requests.Response, max_bytes: int) -> None:
     After this call ``response.content`` / ``response.text`` return the
     capped body, and ``response.isf_body_truncated`` says whether the
     server sent more. Falls back to slicing ``response.content`` for
-    mocked responses that have no ``raw`` stream.
+    test-double responses that have no ``raw`` stream.
     """
     truncated = False
     raw = getattr(response, "raw", None)
@@ -676,6 +888,83 @@ def _read_capped(response: requests.Response, max_bytes: int) -> None:
         pass
 
 
+def _close_pinned_clone(response) -> None:
+    clone = getattr(response, "isf_pinned_clone", None)
+    if clone is not None:
+        try:
+            clone.close()
+        except Exception:
+            pass
+
+
+def _close_pinned_response(response) -> None:
+    try:
+        response.close()
+    except Exception:
+        pass
+    _close_pinned_clone(response)
+
+
+def _safe_request(session, method: str, url: str, *, timeout: int,
+                  max_redirects: int, max_bytes: int,
+                  headers: Optional[dict], allow_private: bool,
+                  follow_redirects: bool, data=None, json_body=None,
+                  params=None) -> requests.Response:
+    """Shared pinned transport behind ``safe_fetch`` / ``safe_post``."""
+    current, scheme, host, port, ips = _resolve_and_validate(
+        url, allow_private=allow_private)
+    deadline = time.monotonic() + max(1, timeout) * 2
+    hops = 0
+    chain: list[dict[str, object]] = []  # one {"url", "status"} per hop
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.exceptions.Timeout(
+                "Fetch deadline exceeded ({}s total).".format(timeout * 2)
+            )
+        hop_timeout = max(1, min(timeout, int(remaining) or 1))
+        response = _pinned_request(
+            session, method, current, scheme, host, port, ips,
+            timeout=hop_timeout, headers=headers,
+            data=data if hops == 0 else None,
+            json_body=json_body if hops == 0 else None,
+            params=params if hops == 0 else None,
+        )
+        chain.append({"url": current, "status": response.status_code})
+        location = response.headers.get("Location") if response.headers else None
+        if (
+            follow_redirects
+            and response.status_code in _REDIRECT_STATUSES
+            and location
+        ):
+            hops += 1
+            if hops > max_redirects:
+                _close_pinned_response(response)
+                raise RedirectBlockedError(
+                    "Too many redirects (more than {} hops).".format(max_redirects)
+                )
+            try:
+                # Re-resolve, re-validate AND re-pin for the next hop.
+                current, scheme, host, port, ips = _resolve_and_validate(
+                    urljoin(current, location), allow_private=allow_private
+                )
+            except DNSResolutionError:
+                _close_pinned_response(response)
+                raise
+            except SSRFBlockedError as exc:
+                _close_pinned_response(response)
+                raise RedirectBlockedError(
+                    "Redirect blocked: {}".format(exc)) from exc
+            if response.status_code == 303:
+                method = "GET"
+            _close_pinned_response(response)
+            continue
+        _read_capped(response, max_bytes)
+        _close_pinned_clone(response)
+        response.isf_redirect_chain = chain
+        return response
+
+
 def safe_fetch(
     session: requests.Session,
     url: str,
@@ -690,11 +979,15 @@ def safe_fetch(
     """Fetch a URL with SSRF protection. Returns the final response.
 
     * Only ``http://`` and ``https://`` are allowed.
-    * The hostname is resolved before every request; any non-public
-      resolved address blocks the fetch (unless ``allow_private``).
+    * The hostname is resolved once per hop; any non-public resolved
+      address blocks the fetch (unless ``allow_private``), and the
+      TCP connection is pinned to a validated address — the name is
+      never resolved a second time for the connection. The Host
+      header, TLS SNI and certificate hostname check use the
+      original hostname.
     * Redirects are followed manually, one hop at a time, and every
-      hop is re-validated the same way — a redirect to an internal
-      address is blocked instead of followed.
+      hop is re-validated and re-pinned the same way — a redirect to
+      an internal address is blocked instead of followed.
     * At most ``max_redirects`` hops; the total wall time is bounded
       by ``2 * timeout`` seconds (a per-hop deadline across the chain).
     * The response body is capped at ``max_bytes`` (default 1 MB).
@@ -704,57 +997,33 @@ def safe_fetch(
     * Raises ``SSRFBlockedError`` when a URL is refused, and lets
       ``requests`` exceptions propagate for connection/timeout errors.
     """
-    current = _validate_fetch_url(url, allow_private=allow_private)
-    deadline = time.monotonic() + max(1, timeout) * 2
-    hops = 0
-    chain: list[dict[str, object]] = []  # one {"url", "status"} per hop
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise requests.exceptions.Timeout(
-                "Fetch deadline exceeded ({}s total).".format(timeout * 2)
-            )
-        hop_timeout = max(1, min(timeout, int(remaining) or 1))
-        response = session.get(
-            current,
-            timeout=hop_timeout,
-            allow_redirects=False,
-            stream=True,
-            headers=headers,
-        )
-        chain.append({"url": current, "status": response.status_code})
-        location = response.headers.get("Location") if response.headers else None
-        if (
-            follow_redirects
-            and response.status_code in _REDIRECT_STATUSES
-            and location
-        ):
-            hops += 1
-            if hops > max_redirects:
-                try:
-                    response.close()
-                except Exception:
-                    pass
-                raise RedirectBlockedError(
-                    "Too many redirects (more than {} hops).".format(max_redirects)
-                )
-            try:
-                current = _validate_fetch_url(
-                    urljoin(current, location), allow_private=allow_private
-                )
-            except DNSResolutionError:
-                raise
-            except SSRFBlockedError as exc:
-                raise RedirectBlockedError(
-                    "Redirect blocked: {}".format(exc)) from exc
-            try:
-                response.close()
-            except Exception:
-                pass
-            continue
-        _read_capped(response, max_bytes)
-        response.isf_redirect_chain = chain
-        return response
+    return _safe_request(
+        session, "GET", url, timeout=timeout, max_redirects=max_redirects,
+        max_bytes=max_bytes, headers=headers, allow_private=allow_private,
+        follow_redirects=follow_redirects)
+
+
+def safe_post(
+    session: requests.Session,
+    url: str,
+    *,
+    data=None,
+    json_body=None,
+    timeout: int = 10,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    headers: Optional[dict] = None,
+    allow_private: bool = False,
+) -> requests.Response:
+    """POST with the same SSRF validation and connection pinning.
+
+    Redirects are never followed for POSTs. The response body is
+    capped at ``max_bytes`` and the redirect chain attribute holds
+    the single hop, matching ``safe_fetch``.
+    """
+    return _safe_request(
+        session, "POST", url, timeout=timeout, max_redirects=0,
+        max_bytes=max_bytes, headers=headers, allow_private=allow_private,
+        follow_redirects=False, data=data, json_body=json_body)
 
 
 def is_valid_ipv4(ip: str) -> bool:
