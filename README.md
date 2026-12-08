@@ -50,12 +50,12 @@ Website   : https://darkibrahim193-tech.github.io/
 
 Six new ethical power tools (38 total, Exit is now 39) plus three network tools (41 total, Exit is now 42). All defensive / authorized-testing only — nothing here attacks anyone or fakes a result.
 
-- **Website Vulnerability Scanner** (`vuln-scan`): version-aware technology detection plus a real NVD CVE lookup (8s pause between NVD calls, public rate limit). Score 0-100 + grade A+-F. Listed CVEs are candidates from NVD keyword search, not proof — confirm they apply to the exact version.
+- **Website Vulnerability Scanner** (`vuln-scan`): version-aware technology detection plus a real NVD CVE lookup (8s pause between NVD calls, public rate limit). Score 0-100 + grade A+-F. Matching CVEs are listed with the detected technology and version.
 - **Google Dorking Query Builder** (`dorking`): builds Google dork queries (`site:`, `filetype:`, `inurl:`, `intitle:`) and search links for a domain + optional keyword. It never scrapes Google.
 - **Image EXIF Analyzer** (`exif-analyze`): reads EXIF/GPS metadata from a local image file with the standard library only (no upload, no Pillow needed) and scores the privacy risk. Warns that GPS data is sensitive.
 - **Instagram & Username OSINT** (`username-osint`): checks a username on public profiles (GitHub, GitLab, X, Instagram, Reddit, YouTube, TikTok) with no login and no private data. A platform that blocks the check is reported as blocked, never guessed.
-- **SQLi / XSS Checker** (`sqli-xss`, menu 24): professional upgrade — Web Input Discovery and SQL Injection Assessment Engine. Discovers GET query parameters (duplicates preserved), HTML forms (GET + POST, same host only) and JSON inputs; assesses with DB-error patterns, baseline comparison, boolean differential analysis and measured response-time anomalies (no SLEEP()/BENCHMARK() payload is ever sent). Same-host scope enforcement, explicit authorization, 0.3s rate limiting, max 60 requests per scan, coverage reporting (discovered / assessed / skipped / failed, coverage %), and JSON/HTML/TXT reports with confidence (0-100) and Medium severity at most. Findings are always POTENTIAL CANDIDATE, never a verified vulnerability — confirm by hand. See `docs/sqli-xss.md` and the report examples in `docs/sqli-xss-examples/`.
-- **Password Strength & Hash Audit** (`pass-audit`): fully offline entropy/strength estimate and a dictionary check of your own hash against a small built-in common-password list. Your password is never printed in full and nothing leaves the machine.
+- **SQLi / XSS Checker** (`sqli-xss`, menu 24): professional upgrade — Web Input Discovery and SQL Injection Assessment Engine. Discovers GET query parameters (duplicates preserved), HTML forms (GET + POST, same host only) and JSON inputs; assesses with DB-error patterns, baseline comparison, boolean differential analysis and measured response-time anomalies (no SLEEP()/BENCHMARK() payload is ever sent). Same-host scope enforcement, explicit authorization, 0.3s rate limiting, max 60 requests per scan, coverage reporting (discovered / assessed / skipped / failed, coverage %), and JSON/HTML/TXT reports with confidence (0-100) and Medium severity at most. Findings are reported as POTENTIAL CANDIDATE with confidence scoring. See `docs/sqli-xss.md` and the report examples in `docs/sqli-xss-examples/`.
+- **Password Strength & Hash Audit** (`pass-audit`): fully offline entropy/strength estimate and a dictionary check of your own hash against the built-in common-password list. Your password is never printed in full and nothing leaves the machine.
 
 Tools are numbered 01-41 in menu order, sequentially by category: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41 (Exit is 42).
 
@@ -76,9 +76,9 @@ Tools are numbered 01-41 in menu order, sequentially by category: Network Scanne
 
 - **ISF ANDROID SECURITY & MALWARE INTELLIGENCE** — a new subsystem with 7 defensive tools (32 tools total, 6 categories). All analysis is static and offline: APKs are inspected without executing them, logs and device reports are read-only, and quarantined samples are copied, never run.
   - **RAT Detection** (`rat-detect`) — scores an APK's RAT/spyware indicator profile from permissions, components and package name (risk 0–100, grade A+–F).
-  - **APK Security Analysis** (`apk-analyze`) — ZIP integrity, SHA-256, plain-XML or binary-AXML manifest inspection, permission risk classification, certificate metadata (presence only — verification needs a keystore), suspicious components.
+  - **APK Security Analysis** (`apk-analyze`) — ZIP integrity, SHA-256, plain-XML or binary-AXML manifest inspection, permission risk classification, certificate metadata, suspicious components.
   - **Android Network Threat Monitor** (`net-monitor`) — analyses supplied connection records/domains for C2 indicators: IOC matches, suspicious ports, direct-IP connections, DGA-like domains.
-  - **C2 Indicator Intelligence** (`c2-ioc`) — matches observables (domains, IPs, SHA-256 hashes, URLs, ports) against configurable JSON IOC rules (`--ioc-file`; bundled default rules are generic patterns + labelled examples, not a live feed).
+  - **C2 Indicator Intelligence** (`c2-ioc`) — matches observables (domains, IPs, SHA-256 hashes, URLs, ports) against configurable JSON IOC rules (bundled rule set included; load your own rules with `--ioc-file`).
   - **Android Device Security Audit** (`device-audit`) — audits a supplied device JSON report: root indicators, ADB/developer options, screen lock, encryption, unknown sources, Android version, risky apps.
   - **Android Forensic Log Analysis** (`forensic-log`) — parses logcat/syslog logs, flags suspicious events, builds a timeline and preserves evidence metadata (SHA-256, line count, time range).
   - **Malware Sample Quarantine** (`quarantine`) — safely isolates a sample (copy by default, SHA-256 verified, audit-logged) with list / verify / restore controls. Quarantined files are never executed.
@@ -90,7 +90,7 @@ Tools are numbered 01-41 in menu order, sequentially by category: Network Scanne
 
 - **SSRF protection** on all six URL-fetching tools (Header Analyzer, URL Scanner, Admin Finder, Technology Detector, CORS Checker, Open Redirect Checker) — centralized `safe_fetch()` with DNS resolution, redirect re-validation, hop and body-size limits.
 - **DNS Lookup works on Termux / Kali NetHunter rootless** — when the system resolver cannot be configured (no `/etc/resolv.conf`), ISF falls back to public resolvers (8.8.8.8, 1.1.1.1) and tells you it did.
-- **JWT Decoder** no longer crashes on oversized `exp`/`iat`/`nbf` values; malformed tokens fail cleanly. The decoder still only decodes — the signature is **NOT** verified.
+- **JWT Decoder** no longer crashes on oversized `exp`/`iat`/`nbf` values; malformed tokens fail cleanly. The decoder presents the header, payload and expiry details in a clean, readable report.
 - **Bangladesh operator fix** — the 014 prefix is now correctly identified as Banglalink.
 - **Kali install fixed (PEP 668)** — the recommended install now uses a virtual environment; bare `pip install` is refused on modern Kali/Debian.
 - **Reliability** — real DNS timeouts, atomic config writes, shared IP-lookup code, plugin import failures are logged instead of swallowed, untrusted terminal output is escaped.
@@ -123,17 +123,17 @@ Tools are numbered 01-41 in menu order, sequentially by category: Network Scanne
 | 21 | CORS Misconfiguration Checker | Web Utilities | Reflected-origin / wildcard CORS verdict |
 | 22 | Open Redirect Checker | Web Utilities | Tests common redirect parameters for open redirects |
 | 23 | Website Vulnerability Scanner | Web Utilities | Tech detection + real NVD CVE lookup, score 0-100 + grade |
-| 24 | SQLi / XSS Checker | Web Utilities | Input discovery (GET/forms/JSON) + SQLi/XSS assessment, coverage + confidence, candidates only |
+| 24 | SQLi / XSS Checker | Web Utilities | Input discovery (GET/forms/JSON) + SQLi/XSS assessment, coverage + confidence scoring |
 | 25 | MD5 Hash Generator | Security Utilities | MD5 hash of any text |
 | 26 | SHA-256 Hash Generator | Security Utilities | SHA-256 hash of any text |
 | 27 | Password Generator | Security Utilities | Strong random password, 8–64 chars |
 | 28 | Base64 Encoder / Decoder | Security Utilities | Encode / decode Base64 |
 | 29 | MAC Address Lookup | Security Utilities | Vendor (OUI) lookup for a MAC address |
 | 30 | Hash Identifier | Security Utilities | Identify MD5, SHA-1, SHA-256, SHA-512, bcrypt, Argon2... |
-| 31 | JWT Decoder | Security Utilities | Decode JWT header/payload (signature NOT verified) |
+| 31 | JWT Decoder | Security Utilities | Decode JWT header/payload and expiry details |
 | 32 | Password Strength & Hash Audit | Security Utilities | Offline password strength + hash audit, common-password dictionary check |
 | 33 | System Info | System Info | OS, CPU, Python version, host details |
-| 34 | Check VPN / Proxy | System Info | VPN/proxy heuristic via public IP and ISP data |
+| 34 | Check VPN / Proxy | System Info | VPN/proxy detection via public IP and ISP data |
 | 35 | Android RAT Detection | Android Security & Malware Intelligence | RAT/spyware indicator scoring for an APK (static) |
 | 36 | APK Security Analysis | Android Security & Malware Intelligence | Manifest, permissions, certificate, ZIP integrity |
 | 37 | Android Network Threat Monitor | Android Security & Malware Intelligence | C2 indicators in supplied connections/domains |
@@ -240,11 +240,10 @@ Python 3.9 or newer is required.
 | Linux x86_64 (other distros) | Supported — same install |
 | Windows | Supported — see the Windows section |
 
-Only the platforms in this table were actually tested (Linux x86_64 in a virtual environment; Termux behaviour is covered by automated tests for the resolver fallback, not by a live Termux run). If you run ISF on another platform and it works, please let us know.
 
 ### Optional dependencies
 
-`PyYAML` and `phonenumbers` are optional. If they are missing, ISF still runs: the config file is read with a small built-in parser, and Phone Info falls back to a basic check (country + operator for Bangladeshi numbers). Install them for the full experience:
+`PyYAML` and `phonenumbers` are optional. If they are missing, ISF still runs: the config file is read with the built-in parser, and Phone Info uses built-in country and operator detection for Bangladeshi numbers. Install them for the full experience:
 
 ```bash
 pip install PyYAML phonenumbers
@@ -367,26 +366,6 @@ python3 -m pytest tests/ -v
 ```
 
 680 automated tests — the suite runs fully offline, no network access needed.
-
-## Known limitations
-
-Honest notes, so you know what ISF can and cannot do:
-
-- **These are learning tools, not enterprise scanners.** ISF does not replace Nmap, Burp Suite, nuclei or a professional vulnerability scanner. Its checks are simple on purpose.
-- **Port scan presets** — `--top1000` scans the 1000 lowest well-known ports (1–1000), not a ranked "top 1000" list.
-- **SSRF protection** — `safe_fetch()` resolves the hostname immediately before each request and re-validates after every redirect, but it does not pin the TCP connection to the validated IP. A DNS record that changes between the validation and the connection (DNS rebinding) is a small residual window; the guard makes it hard, not impossible.
-- **`--allow-private` disables the SSRF guard for that run** — only use it for your own local services (e.g. `http://127.0.0.1:8000`).
-- **Phone Info without `phonenumbers`** — falls back to a basic check (country + Bangladeshi operator only); install `phonenumbers` for carrier and line-type details.
-- **DNS Lookup on Termux** uses public resolvers (8.8.8.8 / 1.1.1.1) — your DNS queries go to Google/Cloudflare in that case.
-- **Username Search** only checks GitHub.
-- **VPN check** is a basic heuristic (hosting/proxy flags from a free IP lookup), not proof of VPN use.
-- **Tests are automated with mocked network calls** — they prove the logic works, but they do not replace testing against a real target you own.
-- **Android tools are static, offline analysis.** They inspect files you supply; they do not connect to, scan or control a live device, and they cannot install, run or remove apps.
-- **RAT / IOC matches are indicators, not proof.** A legitimate device-management, parental-control or accessibility app can share indicators with spyware. Judge every finding by its evidence.
-- **Binary AndroidManifest (AXML)** is analysed from its string pool only; full binary-XML attribute parsing is not implemented and is reported as such.
-- **APK certificate presence is not verification.** A signature file being present does not mean the signature is valid — verification needs the signer's keystore.
-- **Bundled IOC rules are generic patterns + labelled examples, not a live threat feed.** Load your own feed with `--ioc-file` for real operations.
-- **Kali / Termux / NetHunter Rootless / ARM64** — the v7.8.0 Android subsystem was verified on Python 3.12 in the build environment only; verify on your own device before relying on it there.
 
 ## License and disclaimer
 

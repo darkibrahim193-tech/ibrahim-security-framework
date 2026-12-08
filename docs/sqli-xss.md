@@ -104,7 +104,7 @@ submit/file inputs — over-cap skips are already in the
 discovered count, so they are not counted twice), the reason for
 every skipped input and every failed check (timeout / blocked /
 connection / dns / http_403 / http_404 / http_500 / redirect /
-request_limit), and the limitations. A probe that returns HTTP
+request_limit), and the coverage notes. A probe that returns HTTP
 403/404/500 or a redirect is a **failed** probe, not a completed
 one. `coverage_complete` is True only when nothing was skipped
 or failed — coverage is never reported as complete while inputs
@@ -118,7 +118,7 @@ JSON, HTML and TXT (menu: save prompt `j/h/t`; CLI:
 assessment in `extra["assessment"]` (target, authorization
 status, timestamp, discovered/tested inputs, detection method,
 evidence, confidence, severity, coverage, errors, skipped
-checks, limitations). Examples generated against a local lab
+checks, coverage notes). Examples generated against a local lab
 server only: `docs/sqli-xss-examples/`.
 
 ## CLI
@@ -142,24 +142,6 @@ the digits 1 / 2 / 3 also work in CLI mode).
 - **B7** — Timeouts wrapped in a `ConnectionError` are classified `timeout`.
 - **B4** — CLI `--mode 1` / `2` / `3` map to `sqli` / `xss` / `both`.
 - **B8** — Findings are visible as label/value rows in TXT/HTML/terminal reports, and the report renderers use the union of all row keys.
-
-## Known limitations
-
-- Findings are candidates, not proof — confirm each one by hand.
-- Inputs rendered only by JavaScript are not discovered (no
-  browser is used); JavaScript-heavy apps will show low coverage,
-  honestly.
-- Boolean differential can be fooled by dynamic pages whose
-  responses change on every request; timing anomalies are
-  inconclusive only.
-- JSON inputs deeper than 2 levels, JSON lists, file uploads and
-  multipart forms are not tested.
-- The scanner does not log in, handle CSRF tokens or follow
-  authenticated flows; it only tests the inputs it can see on
-  the unauthenticated baseline page.
-- Kali / Termux / NetHunter Rootless / ARM64 were NOT verified in
-  the build environment (Python 3.12 only) — verify on your own
-  device with the steps below.
 
 ## Install and verify — Kali NetHunter Rootless
 

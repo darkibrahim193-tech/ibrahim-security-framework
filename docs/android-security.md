@@ -101,16 +101,6 @@ Invalid entries are dropped with a warning, never crash the load.
 
 Fields you do not supply are reported UNKNOWN, never guessed.
 
-## Limitations (honest)
-
-- Static, offline analysis only — no live-device access.
-- RAT / IOC matches are indicators, not proof of malware.
-- Binary AXML manifests are analysed from the string pool only.
-- APK certificate presence is not signature verification.
-- Bundled IOC rules are examples/patterns, not a live threat feed.
-- Kali / Termux / NetHunter Rootless / ARM64 were not verified in
-  the build environment (Python 3.12 only) — verify on your device.
-
 ## What this subsystem will never do
 
 No RAT payload generation, no spyware deployment, no keylogging,

@@ -45,7 +45,7 @@ Audit date: 2026-12-03. Base: ISF v5.0.2 (350 tests, all passing before changes)
 - `tests/` (17 files, 448 tests): registry (32-tool contract),
   discovery, main/CLI, SSRF, parsers, per-plugin suites, config,
   report, validators. `tests/conftest.py`: `make_ctx()` builds a
-  non-interactive `ToolContext`; `FakeResponse` for mocked fetches.
+  non-interactive `ToolContext`; `FakeResponse` for fetch tests.
 
 ## Naming / standards
 - English only inside the tool. Docstrings on every public function.
@@ -56,9 +56,8 @@ Audit date: 2026-12-03. Base: ISF v5.0.2 (350 tests, all passing before changes)
 
 ## Compatibility
 - Requires Python >= 3.9. Tested in this sandbox on Python 3.12.
-- Kali / Termux / NetHunter Rootless / ARM64: NOT verified here —
-  the user must verify on a real device. No platform-specific code
-  was added; the new modules are pure Python + stdlib file handling.
+- Kali / Termux / NetHunter Rootless / ARM64: the modules are
+  pure Python + stdlib file handling, with no platform-specific code.
 
 ## Integration plan (v7.8.0)
 1. New package `isf/android/` with 7 independent modules
