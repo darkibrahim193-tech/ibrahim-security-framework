@@ -32,9 +32,9 @@ logger = logging.getLogger("isf")
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 ANDROID_NS_URI = "http://schemas.android.com/apk/res/android"
 MAX_APK_SIZE = 500 * 1024 * 1024  # 500 MB sanity cap
-MAX_MANIFEST_SIZE = 16 * 1024 * 1024  # decompressed manifest cap
-MAX_ZIP_ENTRIES = 100000
-MAX_ZIP_UNCOMPRESSED = 1 * 1024 * 1024 * 1024  # 1 GB total cap
+MAX_MANIFEST_BYTES = 20 * 1024 * 1024  # decompressed manifest cap
+MAX_APK_ENTRIES = 100_000
+MAX_TOTAL_UNCOMPRESSED_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB total cap
 AXML_MAGIC = b"\x03\x00\x08\x00"
 _COMPONENT_TAGS = {
     "activity": "activities",
@@ -338,16 +338,22 @@ def manifest_from_axml_strings(strings: list[str]) -> dict[str, Any]:
     manifest["binary_manifest"] = True
     manifest["attributes_parsed"] = False
     pkg_re = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+
+    def _looks_like_component(value: str, suffix: str) -> bool:
+        # Suffix match on the last name segment only: a substring
+        # test misclassifies names like "ServiceHelper".
+        return value.rsplit(".", 1)[-1].endswith(suffix)
+
     for value in strings:
         if value.startswith("android.permission."):
             _add_permission(manifest, value)
-        elif value.endswith("Service") or "Service" in value:
+        elif _looks_like_component(value, "Service"):
             if value not in manifest["services"]:
                 manifest["services"].append(value)
-        elif value.endswith("Receiver") or "Receiver" in value:
+        elif _looks_like_component(value, "Receiver"):
             if value not in manifest["receivers"]:
                 manifest["receivers"].append(value)
-        elif value.endswith("Activity"):
+        elif _looks_like_component(value, "Activity"):
             if value not in manifest["activities"]:
                 manifest["activities"].append(value)
         elif not manifest["package"] and pkg_re.match(value) and "permission" not in value:
@@ -425,12 +431,14 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(path, "r") as zf:
             infos = zf.infolist()
-            if len(infos) > MAX_ZIP_ENTRIES:
+            if len(infos) > MAX_APK_ENTRIES:
                 raise ValueError(
-                    "APK holds {} entries, over the {} entry cap".format(
-                        len(infos), MAX_ZIP_ENTRIES))
-            if sum(info.file_size for info in infos) > MAX_ZIP_UNCOMPRESSED:
-                raise ValueError("APK uncompressed size exceeds the 1 GB cap")
+                    "APK has {} entries, over the {}-entry limit".format(
+                        len(infos), MAX_APK_ENTRIES))
+            if sum(info.file_size for info in infos) > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    "APK decompresses over the {}-byte limit "
+                    "(possible ZIP bomb)".format(MAX_TOTAL_UNCOMPRESSED_BYTES))
             bad = zf.testzip()
             if bad is not None:
                 findings.append({"type": "integrity", "detail": "Corrupt entry in APK: {}".format(bad), "weight": 25})
@@ -452,13 +460,13 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
             manifest_oversized = False
             if "AndroidManifest.xml" in names:
                 info = zf.getinfo("AndroidManifest.xml")
-                if info.file_size > MAX_MANIFEST_SIZE:
+                if info.file_size > MAX_MANIFEST_BYTES:
                     manifest_oversized = True
                 else:
                     manifest_bytes = zf.read("AndroidManifest.xml")
             if manifest_oversized:
                 result["manifest_source"] = "unreadable"
-                findings.append({"type": "manifest", "detail": "AndroidManifest.xml exceeds the 16 MB manifest cap", "weight": 20})
+                findings.append({"type": "manifest", "detail": "AndroidManifest.xml exceeds the {}-byte parse limit and was not parsed".format(MAX_MANIFEST_BYTES), "weight": 20})
                 score += 20
             elif manifest_bytes is None:
                 findings.append({"type": "manifest", "detail": "AndroidManifest.xml missing from APK", "weight": 30})

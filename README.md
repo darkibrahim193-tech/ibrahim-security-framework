@@ -44,7 +44,7 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, the connection is pinned to the validated IP address (Host header, TLS SNI and certificate check keep the original hostname), redirects are re-validated and re-pinned hop by hop, and responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 717 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 749 automated tests (pytest) + GitHub Actions CI
 
 ## What's new in v7.9.0
 
@@ -338,7 +338,7 @@ ISF-v7.8.0/
 │       ├── system.py       # System info, VPN check
 │       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
 │       └── android.py      # 7 Android tools (menu numbers 35-41)
-├── tests/                  # pytest test suite (717 tests)
+├── tests/                  # pytest test suite (749 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -366,7 +366,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-717 automated tests — the suite runs fully offline, no network access needed.
+749 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 
