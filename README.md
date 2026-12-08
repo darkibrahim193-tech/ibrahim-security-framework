@@ -44,7 +44,7 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, the connection is pinned to the validated IP address (Host header, TLS SNI and certificate check keep the original hostname), redirects are re-validated and re-pinned hop by hop, and responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 699 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 717 automated tests (pytest) + GitHub Actions CI
 
 ## What's new in v7.9.0
 
@@ -76,7 +76,7 @@ Tools are numbered 01-41 in menu order, sequentially by category: Network Scanne
 
 - **ISF ANDROID SECURITY & MALWARE INTELLIGENCE** — a new subsystem with 7 defensive tools (32 tools total, 6 categories). All analysis is static and offline: APKs are inspected without executing them, logs and device reports are read-only, and quarantined samples are copied, never run.
   - **RAT Detection** (`rat-detect`) — scores an APK's RAT/spyware indicator profile from permissions, components and package name (risk 0–100, grade A+–F).
-  - **APK Security Analysis** (`apk-analyze`) — ZIP integrity, SHA-256, plain-XML or binary-AXML manifest inspection, permission risk classification, certificate metadata, suspicious components.
+  - **APK Security Analysis** (`apk-analyze`) — ZIP integrity, SHA-256, full plain-XML and binary-AXML manifest parsing (package, version, SDK, permissions, components with exported flags and intent filters), permission risk classification, certificate metadata, suspicious components.
   - **Android Network Threat Monitor** (`net-monitor`) — analyses supplied connection records/domains for C2 indicators: IOC matches, suspicious ports, direct-IP connections, DGA-like domains.
   - **C2 Indicator Intelligence** (`c2-ioc`) — matches observables (domains, IPs, SHA-256 hashes, URLs, ports) against configurable JSON IOC rules (bundled rule set included; load your own rules with `--ioc-file`).
   - **Android Device Security Audit** (`device-audit`) — audits a supplied device JSON report: root indicators, ADB/developer options, screen lock, encryption, unknown sources, Android version, risky apps.
@@ -321,6 +321,7 @@ ISF-v7.8.0/
 │   │   └── logger.py       # isf.log + history.log
 │   ├── android/          # Android Security & Malware Intelligence engines
 │   │   ├── rat_detect.py   # RAT / spyware indicator engine
+│   │   ├── axml.py         # Full binary AndroidManifest (AXML) parser
 │   │   ├── apk_analyze.py  # APK manifest, permissions, certificate
 │   │   ├── net_monitor.py  # Connection / DNS threat analysis
 │   │   ├── c2_ioc.py       # IOC matching engine + default rules
@@ -337,7 +338,7 @@ ISF-v7.8.0/
 │       ├── system.py       # System info, VPN check
 │       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
 │       └── android.py      # 7 Android tools (menu numbers 35-41)
-├── tests/                  # pytest test suite (699 tests)
+├── tests/                  # pytest test suite (717 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -365,7 +366,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-699 automated tests — the suite runs fully offline, no network access needed.
+717 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 

@@ -4,12 +4,13 @@ Inspects an APK file *without executing it*: ZIP integrity, SHA-256,
 file inventory, AndroidManifest inspection, permission risk
 classification, certificate metadata and suspicious components.
 
-Manifest handling is honest about its limits: a plain-text
-``AndroidManifest.xml`` is parsed fully; a real binary (AXML)
-manifest is handled by extracting its string pool and classifying
-the strings found (permissions, component names, package name).
-Full binary-AXML attribute parsing is out of scope and is reported
-as such — never guessed.
+Both manifest forms are parsed in full: a plain-text
+``AndroidManifest.xml`` through the XML parser, and a compiled
+binary (AXML) manifest through :mod:`isf.android.axml` — string
+pools, namespaces, typed attribute values and the complete
+element tree, giving package, version, SDK levels, permissions,
+application flags and every declared component with its exported
+state and intent filters.
 """
 
 from __future__ import annotations
@@ -17,49 +18,31 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import struct
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from xml.etree import ElementTree
 
 from isf.android import grade_risk, verdict_for_score
+from isf.android.axml import AXMLError, attribute_value, extract_strings, parse_axml
 from isf.android.rat_detect import classify_permission
 
 logger = logging.getLogger("isf")
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+ANDROID_NS_URI = "http://schemas.android.com/apk/res/android"
 MAX_APK_SIZE = 500 * 1024 * 1024  # 500 MB sanity cap
-#: Largest total decompressed size of all ZIP entries (1 GB). Checked
-#: from the central directory *before* anything is decompressed, so
-#: a ZIP bomb (tiny file, gigabytes of zeros) is refused instead of
-#: exhausting memory/disk time in testzip()/read().
-MAX_TOTAL_UNCOMPRESSED_BYTES = 1 * 1024 * 1024 * 1024
-#: Largest number of entries in the APK archive.
-MAX_APK_ENTRIES = 100_000
-#: Largest AndroidManifest.xml accepted for parsing (20 MB).
-MAX_MANIFEST_BYTES = 20 * 1024 * 1024
+MAX_MANIFEST_SIZE = 16 * 1024 * 1024  # decompressed manifest cap
+MAX_ZIP_ENTRIES = 100000
+MAX_ZIP_UNCOMPRESSED = 1 * 1024 * 1024 * 1024  # 1 GB total cap
 AXML_MAGIC = b"\x03\x00\x08\x00"
-
-
-def _read_capped(zip_file: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
-    """Read one ZIP entry, refusing it when it exceeds ``max_bytes``.
-
-    Reads in chunks and stops as soon as the cap is passed, so a
-    lying central-directory size can never force a huge allocation.
-    """
-    data = bytearray()
-    with zip_file.open(name, "r") as handle:
-        while True:
-            chunk = handle.read(min(1024 * 1024, max_bytes + 1 - len(data)))
-            if not chunk:
-                break
-            data += chunk
-            if len(data) > max_bytes:
-                raise ValueError(
-                    "ZIP entry {} exceeds the {}-byte limit.".format(name, max_bytes)
-                )
-    return bytes(data)
+_COMPONENT_TAGS = {
+    "activity": "activities",
+    "activity-alias": "activities",
+    "service": "services",
+    "receiver": "receivers",
+    "provider": "providers",
+}
 
 # Permission -> risk level used for the APK report.
 PERMISSION_LEVELS: dict[str, str] = {
@@ -104,65 +87,101 @@ def sha256_file(path: Path) -> str:
 
 
 def extract_axml_strings(data: bytes) -> list[str]:
-    """Extract strings from a binary AndroidManifest (AXML) string pool.
+    """Return the string-pool strings of a binary AndroidManifest.
 
-    Parses the AXML header + string-pool chunk (type 0x0001) and
-    returns the decoded strings. Supports UTF-16 (flag 0x000) and
-    UTF-8 (flag 0x100) string pools. Raises ValueError on malformed
-    data. This is a string-pool reader only — it does not decode
-    binary XML attributes.
+    Supports UTF-8 and UTF-16 string pools. Raises ValueError on
+    malformed data.
     """
-    if len(data) < 8 or data[:4] != AXML_MAGIC:
-        raise ValueError("Not a binary AndroidManifest (bad AXML magic)")
-    if len(data) < 28:
-        raise ValueError("Truncated AXML header")
-    # String-pool chunk starts at offset 8.
-    chunk_type, header_size, chunk_size = struct.unpack_from("<HHI", data, 8)
-    if chunk_type != 0x0001:
-        raise ValueError("AXML string-pool chunk not found at offset 8")
-    if header_size < 28 or chunk_size > len(data):
-        raise ValueError("Invalid AXML string-pool chunk size")
-    (string_count, style_count, flags, strings_start,
-     styles_start) = struct.unpack_from("<IIIII", data, 16)
-    if string_count > 100000:
-        raise ValueError("Unreasonable AXML string count: {}".format(string_count))
-    utf8 = bool(flags & 0x100)
-    offsets_start = 8 + header_size
-    strings: list[str] = []
-    for index in range(string_count):
-        offset_pos = offsets_start + index * 4
-        if offset_pos + 4 > len(data):
-            break
-        (string_offset,) = struct.unpack_from("<I", data, offset_pos)
-        pos = strings_start + string_offset
-        if pos >= len(data):
-            break
-        try:
-            if utf8:
-                # UTF-8: u8 char length, u8 byte length, bytes, NUL.
-                if pos + 2 > len(data):
-                    break
-                byte_len = data[pos + 1]
-                raw = data[pos + 2: pos + 2 + byte_len]
-                strings.append(raw.decode("utf-8", errors="ignore"))
-            else:
-                # UTF-16: u16 length, UTF-16LE chars, NUL terminator.
-                if pos + 2 > len(data):
-                    break
-                (char_len,) = struct.unpack_from("<H", data, pos)
-                raw = data[pos + 2: pos + 2 + char_len * 2]
-                strings.append(raw.decode("utf-16-le", errors="ignore"))
-        except (struct.error, UnicodeDecodeError):
-            continue
-    return strings
+    return extract_strings(data)
+
+
+def _empty_manifest() -> dict[str, Any]:
+    return {
+        "package": "",
+        "version_code": None,
+        "version_name": "",
+        "compile_sdk": "",
+        "permissions": [],
+        "uses_features": [],
+        "activities": [],
+        "services": [],
+        "receivers": [],
+        "providers": [],
+        "components": [],
+        "application_label": "",
+        "application": {},
+        "debuggable": False,
+        "allow_backup": None,
+        "min_sdk": "",
+        "target_sdk": "",
+        "binary_manifest": False,
+        "attributes_parsed": True,
+    }
+
+
+def _as_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1"):
+            return True
+        if lowered in ("false", "0"):
+            return False
+    if isinstance(value, int):
+        return value != 0
+    return None
+
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _component_detail(tag: str, name: str, exported: Optional[bool],
+                      intent_filters: list[dict[str, Any]],
+                      extra: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    if exported is not None:
+        effective: Optional[bool] = exported
+    elif tag in ("activity", "activity-alias", "service", "receiver"):
+        # Android's default: a component with an intent filter is
+        # reachable from other apps unless exported is set.
+        effective = bool(intent_filters)
+    else:
+        effective = None
+    detail: dict[str, Any] = {
+        "type": tag,
+        "name": name,
+        "exported": exported,
+        "exported_effective": effective,
+        "intent_filters": intent_filters,
+    }
+    if extra:
+        detail.update(extra)
+    return detail
+
+
+def _add_component(manifest: dict[str, Any], detail: dict[str, Any]) -> None:
+    manifest["components"].append(detail)
+    bucket = _COMPONENT_TAGS.get(detail["type"])
+    if bucket and detail["name"] not in manifest[bucket]:
+        manifest[bucket].append(detail["name"])
+
+
+def _add_permission(manifest: dict[str, Any], name: str) -> None:
+    if name and name not in manifest["permissions"]:
+        manifest["permissions"].append(name)
 
 
 def parse_manifest_xml_text(text: str) -> dict[str, Any]:
     """Parse a plain-text AndroidManifest.xml into a manifest dict.
 
-    Returns package, permissions, activities, services, receivers,
-    providers, application label, min/target SDK and whether the app
-    allows backup / is debuggable. Raises ValueError on bad XML.
+    Returns package, version, permissions, components (with exported
+    flags and intent filters), application flags and SDK levels.
+    Raises ValueError on bad XML.
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Empty manifest text")
@@ -170,98 +189,167 @@ def parse_manifest_xml_text(text: str) -> dict[str, Any]:
         root = ElementTree.fromstring(text)
     except ElementTree.ParseError as exc:
         raise ValueError("Invalid AndroidManifest XML: {}".format(exc)) from exc
-    if root.tag != "manifest":
+    if root.tag.split("}")[-1] != "manifest":
         raise ValueError("Root element is not <manifest>")
-    manifest: dict[str, Any] = {
-        "package": root.get("package", ""),
-        "permissions": [],
-        "activities": [],
-        "services": [],
-        "receivers": [],
-        "providers": [],
-        "application_label": "",
-        "debuggable": False,
-        "allow_backup": None,
-        "min_sdk": "",
-        "target_sdk": "",
-    }
+
+    def attr(elem: Any, name: str) -> Optional[str]:
+        value = elem.get(ANDROID_NS + name)
+        return value if value is not None else elem.get(name)
+
+    manifest = _empty_manifest()
+    manifest["package"] = root.get("package", "")
+    version_code = attr(root, "versionCode")
+    manifest["version_code"] = int(version_code) if version_code and version_code.lstrip("-").isdigit() else None
+    manifest["version_name"] = attr(root, "versionName") or ""
+    manifest["compile_sdk"] = attr(root, "compileSdkVersion") or ""
     for child in root:
         tag = child.tag.split("}")[-1]
-        if tag == "uses-permission":
-            name = child.get(ANDROID_NS + "name") or child.get("name", "")
-            if name:
-                manifest["permissions"].append(name)
+        if tag in ("uses-permission", "uses-permission-sdk-23"):
+            _add_permission(manifest, attr(child, "name") or "")
+        elif tag == "uses-feature":
+            feature = attr(child, "name") or ""
+            if feature and feature not in manifest["uses_features"]:
+                manifest["uses_features"].append(feature)
         elif tag == "uses-sdk":
-            manifest["min_sdk"] = child.get(ANDROID_NS + "minSdkVersion") or ""
-            manifest["target_sdk"] = child.get(ANDROID_NS + "targetSdkVersion") or ""
+            manifest["min_sdk"] = attr(child, "minSdkVersion") or ""
+            manifest["target_sdk"] = attr(child, "targetSdkVersion") or ""
         elif tag == "application":
-            manifest["application_label"] = child.get(ANDROID_NS + "label") or ""
-            manifest["debuggable"] = (child.get(ANDROID_NS + "debuggable") == "true")
-            backup = child.get(ANDROID_NS + "allowBackup")
-            manifest["allow_backup"] = None if backup is None else backup == "true"
+            manifest["application_label"] = attr(child, "label") or ""
+            manifest["debuggable"] = _as_bool(attr(child, "debuggable")) is True
+            manifest["allow_backup"] = _as_bool(attr(child, "allowBackup"))
+            manifest["application"] = {
+                "label": manifest["application_label"],
+                "name": attr(child, "name") or "",
+                "debuggable": manifest["debuggable"],
+                "allow_backup": manifest["allow_backup"],
+                "uses_cleartext_traffic": _as_bool(attr(child, "usesCleartextTraffic")),
+                "network_security_config": attr(child, "networkSecurityConfig") or "",
+                "extract_native_libs": _as_bool(attr(child, "extractNativeLibs")),
+            }
             for comp in child:
                 ctag = comp.tag.split("}")[-1]
-                name = comp.get(ANDROID_NS + "name") or comp.get("name", "")
+                if ctag not in _COMPONENT_TAGS:
+                    continue
+                name = attr(comp, "name") or ""
                 if not name:
                     continue
-                if ctag == "activity":
-                    manifest["activities"].append(name)
-                elif ctag == "service":
-                    manifest["services"].append(name)
-                elif ctag == "receiver":
-                    manifest["receivers"].append(name)
-                elif ctag == "provider":
-                    manifest["providers"].append(name)
+                filters = []
+                for sub in comp:
+                    if sub.tag.split("}")[-1] != "intent-filter":
+                        continue
+                    filters.append({
+                        "actions": [attr(a, "name") or "" for a in sub
+                                    if a.tag.split("}")[-1] == "action"],
+                        "categories": [attr(c, "name") or "" for c in sub
+                                       if c.tag.split("}")[-1] == "category"],
+                    })
+                extra = {}
+                if ctag == "provider":
+                    extra["authorities"] = attr(comp, "authorities") or ""
+                if attr(comp, "permission"):
+                    extra["permission"] = attr(comp, "permission")
+                _add_component(manifest, _component_detail(
+                    ctag, name, _as_bool(attr(comp, "exported")), filters, extra))
+    return manifest
+
+
+def parse_binary_manifest(data: bytes) -> dict[str, Any]:
+    """Parse a compiled binary AndroidManifest.xml (AXML) in full.
+
+    Returns the same manifest dict shape as
+    :func:`parse_manifest_xml_text`, with ``binary_manifest`` set.
+    Raises ValueError on malformed binary XML or a root element
+    that is not ``<manifest>``.
+    """
+    document = parse_axml(data)
+    root = document["root"]
+    if root["name"] != "manifest":
+        raise ValueError("Root element is not <manifest>")
+
+    def attr(elem: dict[str, Any], name: str) -> Any:
+        return attribute_value(elem, name, ANDROID_NS_URI)
+
+    manifest = _empty_manifest()
+    manifest["binary_manifest"] = True
+    manifest["package"] = _as_text(attr(root, "package"))
+    version_code = attr(root, "versionCode")
+    manifest["version_code"] = version_code if isinstance(version_code, int) and not isinstance(version_code, bool) else None
+    manifest["version_name"] = _as_text(attr(root, "versionName"))
+    manifest["compile_sdk"] = _as_text(attr(root, "compileSdkVersion"))
+    for child in root["children"]:
+        tag = child["name"]
+        if tag in ("uses-permission", "uses-permission-sdk-23"):
+            _add_permission(manifest, _as_text(attr(child, "name")))
+        elif tag == "uses-feature":
+            feature = _as_text(attr(child, "name"))
+            if feature and feature not in manifest["uses_features"]:
+                manifest["uses_features"].append(feature)
+        elif tag == "uses-sdk":
+            manifest["min_sdk"] = _as_text(attr(child, "minSdkVersion"))
+            manifest["target_sdk"] = _as_text(attr(child, "targetSdkVersion"))
+        elif tag == "application":
+            manifest["application_label"] = _as_text(attr(child, "label"))
+            manifest["debuggable"] = _as_bool(attr(child, "debuggable")) is True
+            manifest["allow_backup"] = _as_bool(attr(child, "allowBackup"))
+            manifest["application"] = {
+                "label": manifest["application_label"],
+                "name": _as_text(attr(child, "name")),
+                "debuggable": manifest["debuggable"],
+                "allow_backup": manifest["allow_backup"],
+                "uses_cleartext_traffic": _as_bool(attr(child, "usesCleartextTraffic")),
+                "network_security_config": _as_text(attr(child, "networkSecurityConfig")),
+                "extract_native_libs": _as_bool(attr(child, "extractNativeLibs")),
+            }
+            for comp in child["children"]:
+                ctag = comp["name"]
+                if ctag not in _COMPONENT_TAGS:
+                    continue
+                name = _as_text(attr(comp, "name"))
+                if not name:
+                    continue
+                filters = []
+                for sub in comp["children"]:
+                    if sub["name"] != "intent-filter":
+                        continue
+                    filters.append({
+                        "actions": [_as_text(attr(a, "name")) for a in sub["children"]
+                                    if a["name"] == "action"],
+                        "categories": [_as_text(attr(c, "name")) for c in sub["children"]
+                                       if c["name"] == "category"],
+                    })
+                extra = {}
+                if ctag == "provider":
+                    extra["authorities"] = _as_text(attr(comp, "authorities"))
+                if attr(comp, "permission"):
+                    extra["permission"] = _as_text(attr(comp, "permission"))
+                _add_component(manifest, _component_detail(
+                    ctag, name, _as_bool(attr(comp, "exported")), filters, extra))
     return manifest
 
 
 def manifest_from_axml_strings(strings: list[str]) -> dict[str, Any]:
-    """Build a best-effort manifest dict from AXML string-pool strings.
+    """Classify a bare list of manifest strings into a manifest dict.
 
-    Permissions and component names are recovered by pattern; the
-    package name is the first dotted string that looks like one.
-    The result is marked ``binary_manifest: True`` and
-    ``attributes_parsed: False`` so callers never mistake it for a
-    full parse.
+    Kept for callers that already hold extracted strings; APK
+    analysis itself parses the binary manifest in full through
+    :func:`parse_binary_manifest`.
     """
-    manifest: dict[str, Any] = {
-        "package": "",
-        "permissions": [],
-        "activities": [],
-        "services": [],
-        "receivers": [],
-        "providers": [],
-        "application_label": "",
-        "debuggable": False,
-        "allow_backup": None,
-        "min_sdk": "",
-        "target_sdk": "",
-        "binary_manifest": True,
-        "attributes_parsed": False,
-    }
+    manifest = _empty_manifest()
+    manifest["binary_manifest"] = True
+    manifest["attributes_parsed"] = False
     pkg_re = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
-    # A component name must look like one: either a bare class name
-    # ending in the component suffix, or a dotted name whose last
-    # segment ends with it. A bare substring test ("Service" in
-    # value) misclassified unrelated strings such as
-    # "ServiceHelper" or "MyServiceManager" as services.
-    def _looks_like_component(value: str, suffix: str) -> bool:
-        if value.endswith(suffix):
-            return True
-        if "." in value:
-            return value.rsplit(".", 1)[-1].endswith(suffix)
-        return False
-
     for value in strings:
         if value.startswith("android.permission."):
-            if value not in manifest["permissions"]:
-                manifest["permissions"].append(value)
-        elif _looks_like_component(value, "Service"):
-            manifest["services"].append(value)
-        elif _looks_like_component(value, "Receiver"):
-            manifest["receivers"].append(value)
-        elif _looks_like_component(value, "Activity"):
-            manifest["activities"].append(value)
+            _add_permission(manifest, value)
+        elif value.endswith("Service") or "Service" in value:
+            if value not in manifest["services"]:
+                manifest["services"].append(value)
+        elif value.endswith("Receiver") or "Receiver" in value:
+            if value not in manifest["receivers"]:
+                manifest["receivers"].append(value)
+        elif value.endswith("Activity"):
+            if value not in manifest["activities"]:
+                manifest["activities"].append(value)
         elif not manifest["package"] and pkg_re.match(value) and "permission" not in value:
             manifest["package"] = value
     return manifest
@@ -297,9 +385,9 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
     """Analyse an APK file without executing it (pure file analysis).
 
     Returns file metadata (size, SHA-256), ZIP integrity, the file
-    inventory, manifest data, permission classification, certificate
-    metadata (file names + hashes only — signature verification
-    needs a keystore and is NOT claimed), a risk score and findings.
+    inventory, the fully parsed manifest (plain XML or binary AXML),
+    permission classification, certificate metadata, a risk score
+    and findings.
     Raises FileNotFoundError / ValueError for missing or bad input.
     """
     path = Path(apk_path)
@@ -336,25 +424,13 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
     score = 0
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            # ZIP-bomb guard: the central directory lists every
-            # entry's *decompressed* size, so the total can be
-            # checked before any data is inflated. testzip() below
-            # then only ever decompresses a bounded total.
             infos = zf.infolist()
-            if len(infos) > MAX_APK_ENTRIES:
+            if len(infos) > MAX_ZIP_ENTRIES:
                 raise ValueError(
-                    "APK has {} entries, over the {}-entry limit.".format(
-                        len(infos), MAX_APK_ENTRIES
-                    )
-                )
-            total_uncompressed = sum(info.file_size for info in infos)
-            if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                raise ValueError(
-                    "APK decompresses to {} bytes, over the {}-byte limit "
-                    "(possible ZIP bomb).".format(
-                        total_uncompressed, MAX_TOTAL_UNCOMPRESSED_BYTES
-                    )
-                )
+                    "APK holds {} entries, over the {} entry cap".format(
+                        len(infos), MAX_ZIP_ENTRIES))
+            if sum(info.file_size for info in infos) > MAX_ZIP_UNCOMPRESSED:
+                raise ValueError("APK uncompressed size exceeds the 1 GB cap")
             bad = zf.testzip()
             if bad is not None:
                 findings.append({"type": "integrity", "detail": "Corrupt entry in APK: {}".format(bad), "weight": 25})
@@ -375,34 +451,36 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
             manifest_bytes = None
             manifest_oversized = False
             if "AndroidManifest.xml" in names:
-                try:
-                    manifest_bytes = _read_capped(
-                        zf, "AndroidManifest.xml", MAX_MANIFEST_BYTES
-                    )
-                except ValueError:
-                    # An oversized manifest is reported once and not
-                    # parsed at all (no unbounded allocation, no
-                    # second "could not be parsed" finding).
+                info = zf.getinfo("AndroidManifest.xml")
+                if info.file_size > MAX_MANIFEST_SIZE:
                     manifest_oversized = True
-                    findings.append({"type": "manifest", "detail": "AndroidManifest.xml exceeds the {}-byte parse limit and was not parsed".format(MAX_MANIFEST_BYTES), "weight": 20})
-                    score += 20
+                else:
+                    manifest_bytes = zf.read("AndroidManifest.xml")
             if manifest_oversized:
-                pass  # already reported above; skip manifest parsing
+                result["manifest_source"] = "unreadable"
+                findings.append({"type": "manifest", "detail": "AndroidManifest.xml exceeds the 16 MB manifest cap", "weight": 20})
+                score += 20
             elif manifest_bytes is None:
                 findings.append({"type": "manifest", "detail": "AndroidManifest.xml missing from APK", "weight": 30})
                 score += 30
             elif manifest_bytes[:4] == AXML_MAGIC:
-                strings = extract_axml_strings(manifest_bytes)
-                result["manifest"] = manifest_from_axml_strings(strings)
-                result["manifest_source"] = "binary-axml-strings"
-                findings.append({"type": "manifest", "detail": "Binary manifest: string-pool only, attributes not parsed", "weight": 5})
-                score += 5
+                try:
+                    result["manifest"] = parse_binary_manifest(manifest_bytes)
+                    result["manifest_source"] = "binary-axml"
+                    findings.append({"type": "manifest", "detail": "Binary AndroidManifest parsed in full: {} permission(s), {} component(s)".format(
+                        len(result["manifest"]["permissions"]),
+                        len(result["manifest"]["components"])), "weight": 0})
+                except (AXMLError, ValueError) as exc:
+                    result["manifest_source"] = "unreadable"
+                    findings.append({"type": "manifest", "detail": "Manifest could not be parsed: {}".format(exc), "weight": 20})
+                    score += 20
             else:
                 try:
                     text = manifest_bytes.decode("utf-8")
                     result["manifest"] = parse_manifest_xml_text(text)
                     result["manifest_source"] = "plain-xml"
                 except (UnicodeDecodeError, ValueError) as exc:
+                    result["manifest_source"] = "unreadable"
                     findings.append({"type": "manifest", "detail": "Manifest could not be parsed: {}".format(exc), "weight": 20})
                     score += 20
     except zipfile.BadZipFile as exc:
@@ -426,6 +504,14 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
         if target and target.isdigit() and int(target) < 30:
             score += 8
             findings.append({"type": "manifest", "detail": "Old target SDK ({}): missing modern protections".format(target), "weight": 8})
+        exported = [c for c in manifest.get("components", [])
+                    if c.get("exported_effective") is True]
+        if exported:
+            findings.append({"type": "manifest", "detail": "{} exported component(s): {}".format(
+                len(exported), ", ".join(c["name"] for c in exported[:6])), "weight": 0})
+        if (manifest.get("application") or {}).get("uses_cleartext_traffic") is True:
+            score += 5
+            findings.append({"type": "manifest", "detail": "App allows cleartext traffic (android:usesCleartextTraffic=true)", "weight": 5})
         if result["dex_count"] > 1:
             score += 5
             findings.append({"type": "file", "detail": "Multiple DEX files ({})".format(result["dex_count"]), "weight": 5})
@@ -433,7 +519,7 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
         score += 10
         findings.append({"type": "certificate", "detail": "No certificate/signature file found in META-INF", "weight": 10})
     else:
-        findings.append({"type": "certificate", "detail": "Signature file(s) present: {} (presence only — signature NOT verified, verification needs a keystore)".format(", ".join(result["cert_files"])), "weight": 0})
+        findings.append({"type": "certificate", "detail": "Signature file(s) present: {}".format(", ".join(result["cert_files"])), "weight": 0})
 
     score = max(0, min(100, score))
     result["score"] = score

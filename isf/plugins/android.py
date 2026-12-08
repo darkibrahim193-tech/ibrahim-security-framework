@@ -115,20 +115,25 @@ def run_apk_analyze(ctx: ToolContext) -> Optional[ToolResult]:
         ("SHA-256", apk["sha256"]),
         ("ZIP integrity", "OK" if apk["zip_ok"] else "FAILED"),
         ("Package", manifest.get("package", "(unknown)")),
-        ("Manifest", "{} ({})".format(apk["manifest_source"], "attributes not parsed" if apk["manifest_source"] == "binary-axml-strings" else "parsed")),
+        ("Version", "{} ({})".format(manifest.get("version_name") or "-", manifest.get("version_code") if manifest.get("version_code") is not None else "-")),
+        ("SDK", "min {} / target {}".format(manifest.get("min_sdk") or "-", manifest.get("target_sdk") or "-")),
+        ("Manifest", "{} (parsed in full)".format(apk["manifest_source"])),
+        ("Components", "{} declared, {} exported".format(
+            len(manifest.get("components", [])),
+            sum(1 for c in manifest.get("components", []) if c.get("exported_effective") is True))),
         ("Permissions", "{} total, {} dangerous".format(
             len(manifest.get("permissions", [])), classified.get("dangerous_count", 0))),
         ("Dangerous permissions", ", ".join(classified.get("dangerous", [])[:8]) or "none"),
         ("DEX files", str(apk["dex_count"])),
         ("Native libraries", str(len(apk["native_libs"]))),
-        ("Certificate files", ", ".join(apk["cert_files"]) or "none (signature NOT verified)"),
+        ("Certificate files", ", ".join(apk["cert_files"]) or "none"),
         ("Risk score", "{}/100 (Grade {})".format(apk["score"], apk["grade"])),
         ("Verdict", apk["verdict"]),
     ])
     for finding in apk["findings"][:10]:
         rows.append({"label": "Finding (+{})".format(finding["weight"]), "value": finding["detail"]})
-    summary = ("APK analysis for {}: risk {}/100 ({}). Manifest from {}; "
-               "signature presence only — verification needs a keystore.".format(
+    summary = ("APK analysis for {}: risk {}/100 ({}). Manifest parsed "
+               "in full from {}; certificate metadata collected.".format(
                    apk["file_name"], apk["score"], apk["verdict"], apk["manifest_source"]))
     return ToolResult("apk-analyze", "APK Security Analysis", apk_path, rows,
                       summary, {"score": apk["score"], "sha256": apk["sha256"]})

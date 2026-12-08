@@ -55,7 +55,7 @@ isf --tool quarantine -t <stored-name> --mode restore --file ./restored --quaran
 | Module | Purpose |
 |--------|---------|
 | `isf/android/rat_detect.py` | Permission/component/package RAT indicator scoring |
-| `isf/android/apk_analyze.py` | APK ZIP integrity, SHA-256, manifest (plain XML / AXML string pool), permission classification, certificate metadata |
+| `isf/android/apk_analyze.py` | APK ZIP integrity, SHA-256, full manifest parsing (plain XML / binary AXML: typed attributes, components, exported flags, intent filters), permission classification, certificate metadata |
 | `isf/android/net_monitor.py` | Connection parsing, domain checks, DGA entropy, suspicious ports |
 | `isf/android/c2_ioc.py` | IOC rule loading/validation and observable matching |
 | `isf/android/device_audit.py` | Device posture checks from a JSON report |

@@ -83,7 +83,7 @@ def build_axml(strings):
         raw = value.encode("utf-16-le")
         encoded.append(struct.pack("<H", len(value)) + raw + b"\x00\x00")
     header_size = 28
-    strings_start = 8 + header_size + 4 * len(strings)
+    strings_start = header_size + 4 * len(strings)  # relative to chunk start
     offsets = []
     pos = 0
     for blob in encoded:
@@ -288,15 +288,18 @@ def test_analyze_apk_rejects_bad_input(tmp_path):
 
 
 def test_analyze_apk_binary_manifest(tmp_path):
-    blob = build_axml(["com.example.app", "android.permission.CAMERA"])
+    from tests.test_axml import build_manifest_axml
+
     with zipfile.ZipFile(tmp_path / "bin.apk", "w") as zf:
-        zf.writestr("AndroidManifest.xml", blob)
+        zf.writestr("AndroidManifest.xml", build_manifest_axml())
         zf.writestr("classes.dex", b"\x64\x65\x78\x0a")
         zf.writestr("META-INF/CERT.RSA", b"cert")
     result = apk_analyze.analyze_apk(tmp_path / "bin.apk")
-    assert result["manifest_source"] == "binary-axml-strings"
-    assert result["manifest"]["package"] == "com.example.app"
+    assert result["manifest_source"] == "binary-axml"
+    assert result["manifest"]["package"] == "com.example.axmlapp"
+    assert result["manifest"]["version_code"] == 42
     assert "android.permission.CAMERA" in result["manifest"]["permissions"]
+    assert result["manifest"]["activities"] == [".MainActivity"]
 
 
 def test_sha256_file(tmp_path):
