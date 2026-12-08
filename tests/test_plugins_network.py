@@ -575,8 +575,8 @@ def test_header_analyzer_http_target_hsts_not_applicable(monkeypatch):
     assert rows["HSTS"].startswith("NOT APPLICABLE")
 
 
-def test_header_analyzer_shows_scoring_model_and_limitations(monkeypatch):
-    """Output shows the scoring model and the 'not a vulnerability' note."""
+def test_header_analyzer_shows_scoring_model_and_coverage_notes(monkeypatch):
+    """Output shows the scoring model and coverage notes."""
 
     def fake_fetch(session, url, **kwargs):
         return FakeResponse(status_code=200, headers={}, url=url, reason="OK")
@@ -588,8 +588,8 @@ def test_header_analyzer_shows_scoring_model_and_limitations(monkeypatch):
     assert "HSTS 25" in rows["Scoring model"]
     assert "CSP 30" in rows["Scoring model"]
     assert "cannot produce Grade F" in rows["Scoring model"]
-    assert "does not prove" in rows["Limitations"]
-    assert "not a proof of security" in rows["Limitations"]
+    assert "Configuration findings" in rows["Coverage notes"]
+    assert "documented model" in rows["Coverage notes"]
     # Every non-good finding carries its deduction and a fix row.
     assert rows["Fix: HSTS"].startswith("Add: Strict-Transport-Security:")
     assert "0/25 points" in rows["HSTS"]

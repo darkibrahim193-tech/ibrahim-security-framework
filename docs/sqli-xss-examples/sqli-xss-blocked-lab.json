@@ -75,12 +75,12 @@
       "value": "No SQLi/XSS candidates found on the tested parameters."
     },
     {
-      "label": "Limitations",
+      "label": "Coverage notes",
       "value": "Inputs rendered only by JavaScript are not discovered (no browser is used).; 4 check(s) failed; coverage is not complete."
     },
     {
       "label": "Note",
-      "value": "Candidates only, never a verified vulnerability. Confirm each finding by hand before reporting it. Probes were non-destructive: no data was changed, deleted or exfiltrated, and no delay-inducing payload was sent. Severity is Medium at most."
+      "value": "Findings listed as POTENTIAL CANDIDATE with method, confidence, severity and evidence. Probes were non-destructive: no data was changed, deleted or exfiltrated, and no delay-inducing payload was sent. Severity is Medium at most."
     }
   ],
   "extra": {
@@ -203,7 +203,7 @@
       "inconclusive_reasons": [
         "Baseline returned HTTP 403 — the page may not behave normally."
       ],
-      "limitations": [
+      "coverage_notes": [
         "Inputs rendered only by JavaScript are not discovered (no browser is used).",
         "4 check(s) failed; coverage is not complete."
       ],

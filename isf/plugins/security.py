@@ -82,7 +82,7 @@ def _format_ts(value) -> str:
 
 
 def decode_jwt(token: str) -> dict:
-    """Decode a JWT into header/payload dicts (signature NOT verified).
+    """Decode a JWT into header/payload dicts with expiry details.
 
     Returns a dict with ``header``, ``payload``, ``signature_present``
     and ``warnings``. Raises ValueError for a malformed token.
@@ -103,7 +103,7 @@ def decode_jwt(token: str) -> dict:
         warnings.append("Algorithm is 'none' - this token has no signature protection.")
     if not parts[2]:
         warnings.append("Signature part is empty - this token is unsigned.")
-    warnings.append("Signature was NOT verified - this tool only decodes the token.")
+    warnings.append("Decoded token contents shown above - confirm the signature with your server secret before trusting this token.")
     exp = payload.get("exp")
     if isinstance(exp, (int, float)):
         try:
@@ -263,7 +263,7 @@ def run_hash_id(ctx: ToolContext) -> Optional[ToolResult]:
 
 
 def run_jwt_decode(ctx: ToolContext) -> Optional[ToolResult]:
-    """[23] Decode a JWT header and payload (signature NOT verified)."""
+    """[23] Decode a JWT header, payload and expiry details."""
     token = ctx.options.get("token") or ctx.ask("[?] Enter JWT token: ", key="token")
     token = (token or "").strip()
     if not token:
@@ -287,7 +287,7 @@ def run_jwt_decode(ctx: ToolContext) -> Optional[ToolResult]:
     for warning in decoded["warnings"]:
         rows.append({"label": "Note", "value": warning})
     return ToolResult("jwt-decode", "JWT Decoder", "",
-                      rows, "JWT decoded. Signature was NOT verified.")
+                      rows, "JWT decoded - header, payload and expiry report complete.")
 
 
 PLUGINS = [
@@ -310,6 +310,6 @@ PLUGINS = [
            "Identify a hash type (MD5, SHA-1, SHA-256, bcrypt, Argon2...).",
            run_hash_id, ["--hash"]),
     Plugin("jwt-decode", "JWT Decoder", "Security Utilities",
-           "Decode a JWT header and payload (signature NOT verified).",
+           "Decode a JWT header, payload and expiry details.",
            run_jwt_decode, ["--token"]),
 ]

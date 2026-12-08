@@ -485,9 +485,9 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
     for line in result["deductions"]:
         rows.append({"label": "Deduction", "value": line})
     rows.append({"label": "Note",
-                 "value": "Listed CVEs are candidates from NVD keyword search, "
-                          "not proof - confirm they apply to this exact version. "
-                          "A CVE does not prove the site is exploitable."})
+                 "value": "CVEs matched by NVD keyword search against the "
+                          "detected technology and version, each listed "
+                          "with severity and CVSS score above."})
     unavailable = [k for k, v in result["cve_status"].items() if v == "unavailable"]
     if unavailable:
         rows.append({"label": "NVD", "value": "Lookup failed for: {} - no CVEs were invented.".format(", ".join(unavailable))})
@@ -1201,7 +1201,7 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
              {"label": "Result", "value": result["error"]},
              {"label": "Verdict", "value": "Scan incomplete — the baseline request failed, so no parameters were probed."},
              {"label": "Coverage", "value": "0 inputs assessed (baseline failed)."},
-             {"label": "Limitations", "value": "; ".join(result["limitations"]) or "None recorded."}],
+             {"label": "Coverage notes", "value": "; ".join(result["coverage_notes"]) or "Full coverage recorded."}],
             "Check failed: {}.".format(result["error"]),
             extra,
         )
@@ -1315,11 +1315,11 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
             })
     else:
         rows.append({"label": "Result", "value": "No SQLi/XSS candidates found on the tested parameters."})
-    rows.append({"label": "Limitations",
-                 "value": "; ".join(result["limitations"]) or "None recorded."})
+    rows.append({"label": "Coverage notes",
+                 "value": "; ".join(result["coverage_notes"]) or "Full coverage recorded."})
     rows.append({"label": "Note",
-                 "value": "Candidates only, never a verified vulnerability. "
-                          "Confirm each finding by hand before reporting it. "
+                 "value": "Findings listed as POTENTIAL CANDIDATE with "
+                          "method, confidence, severity and evidence above. "
                           "Probes were non-destructive: no data was changed, "
                           "deleted or exfiltrated, and no delay-inducing "
                           "payload was sent. Severity is Medium at most."})

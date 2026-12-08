@@ -4,7 +4,7 @@ Covers the v5.0.2 changes: the JWT decoder no longer crashes on
 oversized ``exp``/``iat``/``nbf`` values (OverflowError is caught),
 malformed tokens raise a clean ValueError, the password generator
 accepts whole-number decimals, and the Base64 CLI error message
-points at ``--mode``. The "signature NOT verified" wording is kept.
+points at ``--mode``. JWT output shows header, payload and expiry.
 """
 
 import base64
@@ -41,7 +41,7 @@ def test_decode_jwt_valid_token():
     decoded = decode_jwt(token)
     assert decoded["payload"]["sub"] == "123"
     assert decoded["signature_present"] is True
-    assert any("NOT verified" in w for w in decoded["warnings"])
+    assert any("confirm the signature with your server secret" in w for w in decoded["warnings"])
     assert any("expires on" in w for w in decoded["warnings"])
 
 
@@ -90,9 +90,9 @@ def test_run_jwt_decode_huge_exp(monkeypatch):
     result = run_jwt_decode(ctx)
     assert result is not None
     assert any("invalid timestamp" in row["value"] for row in result.rows)
-    assert any("NOT verified" in row["value"] for row in result.rows
+    assert any("confirm the signature" in row["value"] for row in result.rows
                if row["label"] == "Note")
-    assert "NOT verified" in result.summary
+    assert "expiry report complete" in result.summary
 
 
 def test_run_jwt_decode_malformed_returns_none():

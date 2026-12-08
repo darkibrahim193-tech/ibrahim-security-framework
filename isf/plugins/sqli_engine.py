@@ -281,25 +281,25 @@ class _FormParser(HTMLParser):
 
 
 def discover_forms(html: str, base_url: str):
-    # Returns (inputs, skipped, limitations).
+    # Returns (inputs, skipped, coverage_notes).
     """Discover HTML forms in ``html``.
 
-    Returns ``(inputs, skipped, limitations)``. ``inputs`` are
+    Returns ``(inputs, skipped, coverage_notes)``. ``inputs`` are
     discovered-input dicts; ``skipped`` records inputs/forms that
-    were found but not tested, with a reason; ``limitations`` are
+    were found but not tested, with a reason; ``coverage_notes`` record
     human-readable discovery limits.
     """
     inputs: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    limitations: list[str] = []
+    coverage_notes: list[str] = []
     if not html or "<form" not in html.lower():
-        return inputs, skipped, limitations
+        return inputs, skipped, coverage_notes
     parser = _FormParser()
     try:
         parser.feed(html)
     except Exception:
-        limitations.append("Form discovery failed: the page HTML could not be parsed.")
-        return inputs, skipped, limitations
+        coverage_notes.append("Form discovery failed: the page HTML could not be parsed.")
+        return inputs, skipped, coverage_notes
     target_host = (urlparse(base_url).hostname or "").lower()
     for index, form in enumerate(parser.forms):
         action = urljoin(base_url, form["action"] or base_url)
@@ -310,7 +310,7 @@ def discover_forms(html: str, base_url: str):
                 "name": "(form {})".format(index + 1), "source": "form",
                 "reason": "unsupported form method {!r}".format(form["method"]),
             })
-            limitations.append(
+            coverage_notes.append(
                 "Form {} uses method {!r}, which is not tested.".format(index + 1, form["method"]))
             continue
         if action_host != target_host:
@@ -319,7 +319,7 @@ def discover_forms(html: str, base_url: str):
                 "reason": "out of scope: form action host {!r} "
                             "is not the target host".format(action_host),
             })
-            limitations.append(
+            coverage_notes.append(
                 "Form {} posts to another host ({}), "
                 "so it was not tested.".format(index + 1, action_host))
             continue
@@ -329,7 +329,7 @@ def discover_forms(html: str, base_url: str):
                 "name": "(form {})".format(index + 1), "source": "form",
                 "reason": "unsupported form encoding {!r}".format(form["enctype"]),
             })
-            limitations.append(
+            coverage_notes.append(
                 "Form {} uses encoding {!r}, "
                 "which is not tested.".format(index + 1, form["enctype"]))
             continue
@@ -358,31 +358,31 @@ def discover_forms(html: str, base_url: str):
                 "fields": [{"name": f["name"], "value": f["value"]}
                            for f in form["fields"]],
             })
-    return inputs, skipped, limitations
+    return inputs, skipped, coverage_notes
 
 
 def discover_json_inputs(data: Any, prefix: str = "", depth: int = 0):
-    # Returns (inputs, limitations).
+    # Returns (inputs, coverage_notes).
     """Discover probeable keys in a decoded JSON value.
 
     Only scalar top-level / depth-2 keys become inputs. Deeper keys
     are reported as a limitation, not silently probed.
     """
     inputs: list[dict[str, Any]] = []
-    limitations: list[str] = []
+    coverage_notes: list[str] = []
     if isinstance(data, dict):
         for key, value in data.items():
             path = "{}.{}".format(prefix, key) if prefix else str(key)
             if isinstance(value, dict):
                 if depth + 1 > MAX_JSON_DEPTH:
-                    limitations.append(
+                    coverage_notes.append(
                         "JSON key {!r} is nested deeper than {} levels and was not tested.".format(path, MAX_JSON_DEPTH))
                     continue
                 nested, nested_limits = discover_json_inputs(value, path, depth + 1)
                 inputs.extend(nested)
-                limitations.extend(nested_limits)
+                coverage_notes.extend(nested_limits)
             elif isinstance(value, list):
-                limitations.append(
+                coverage_notes.append(
                     "JSON key {!r} is a list and was not tested.".format(path))
             elif isinstance(value, (str, int, float, bool)) or value is None:
                 inputs.append({
@@ -392,8 +392,8 @@ def discover_json_inputs(data: Any, prefix: str = "", depth: int = 0):
                     "occurrences": 1, "form_index": None,
                 })
     elif isinstance(data, list):
-        limitations.append("A top-level JSON list has no named keys and was not tested.")
-    return inputs, limitations
+        coverage_notes.append("A top-level JSON list has no named keys and was not tested.")
+    return inputs, coverage_notes
 
 
 def discover_inputs(
@@ -402,7 +402,7 @@ def discover_inputs(
     """Discover all inputs for ``url`` from its query string and,
     when ``html`` is given, from the HTML forms on the page.
 
-    Returns ``{"inputs", "skipped", "limitations", "forms_found",
+    Returns ``{"inputs", "skipped", "coverage_notes", "forms_found",
     "json_keys", "duplicate_params"}``. Inputs are ordered: URL
     query parameters first, then form fields, then JSON keys. A URL
     with no inputs at all gets one synthetic ``q`` input with
@@ -411,7 +411,7 @@ def discover_inputs(
     """
     inputs: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    limitations: list[str] = []
+    coverage_notes: list[str] = []
     query_pairs = parse_query_params(url)
     counts: dict[str, int] = {}
     duplicate_params: list[str] = []
@@ -430,7 +430,7 @@ def discover_inputs(
                 if item["name"] == name and item["source"] == "url-query":
                     item["occurrences"] = counts[name]
     if duplicate_params:
-        limitations.append(
+        coverage_notes.append(
             "Duplicate query parameters found ({}); each name was "
             "tested once with all occurrences replaced by the probe "
             "value.".format(", ".join(duplicate_params)))
@@ -440,13 +440,13 @@ def discover_inputs(
         forms_found = _count_forms(html)
         inputs.extend(form_inputs)
         skipped.extend(form_skipped)
-        limitations.extend(form_limits)
+        coverage_notes.extend(form_limits)
     json_keys: list[str] = []
     if "application/json" in (content_type or "").lower() and html:
         try:
             decoded = json.loads(html)
         except ValueError:
-            limitations.append("The response said application/json but the body was not valid JSON.")
+            coverage_notes.append("The response said application/json but the body was not valid JSON.")
             decoded = None
         if decoded is not None:
             json_inputs, json_limits = discover_json_inputs(decoded)
@@ -454,24 +454,24 @@ def discover_inputs(
                 item["action"] = url
                 json_keys.append(item["name"])
             inputs.extend(json_inputs)
-            limitations.extend(json_limits)
+            coverage_notes.extend(json_limits)
     if not inputs:
         inputs.append({
             "name": "q", "source": "default", "method": "GET",
             "action": url, "content_type": None, "value": "test",
             "occurrences": 1, "form_index": None,
         })
-        limitations.append(
+        coverage_notes.append(
             "The URL had no query parameters, forms or JSON inputs, "
             "so only the synthetic default parameter \"q\" was tested. "
             "It is not a real parameter of the target.")
-    limitations.append(
+    coverage_notes.append(
         "Inputs rendered only by JavaScript are not discovered "
         "(no browser is used).")
     return {
         "inputs": inputs,
         "skipped": skipped,
-        "limitations": limitations,
+        "coverage_notes": coverage_notes,
         "forms_found": forms_found,
         "json_keys": json_keys,
         "duplicate_params": duplicate_params,
@@ -764,7 +764,7 @@ def assess_url(
                      "verified": 0, "total": 0,
                      "verified_coverage_percent": 0,
                      "complete": False, "coverage_complete": False},
-        "inconclusive_reasons": [], "limitations": [],
+        "inconclusive_reasons": [], "coverage_notes": [],
         "scope": {"host": "", "verified": False, "final_url": "",
                   "redirect_chain": [], "out_of_scope_skipped": 0},
         "timing": {"baseline_ms": None, "anomalies": []},
@@ -776,13 +776,13 @@ def assess_url(
     target = normalize_url(url)
     if not target:
         result["error"] = "No URL given."
-        result["limitations"] = ["No URL was given, so nothing was tested."]
+        result["coverage_notes"] = ["No URL was given, so nothing was tested."]
         return result
     parsed = urlparse(target)
     host = (parsed.hostname or "").lower()
     if not host:
         result["error"] = "Scope could not be verified: the URL has no host."
-        result["limitations"] = ["Testing stopped: the target host could not be verified."]
+        result["coverage_notes"] = ["Testing stopped: the target host could not be verified."]
         return result
     result["scope"]["host"] = host
     result["scope"]["verified"] = True
@@ -814,7 +814,7 @@ def _assess_with_session(
     baseline = assessor.request("GET", target)
     if baseline["limited"]:
         result["error"] = "Request limit reached before the baseline request."
-        result["limitations"] = ["Request limit reached before any request was sent."]
+        result["coverage_notes"] = ["Request limit reached before any request was sent."]
         return result
     if baseline["error_reason"]:
         result["error"] = "Could not fetch the target ({}).".format(baseline["error_detail"])
@@ -822,7 +822,7 @@ def _assess_with_session(
             "parameter": "", "test": "baseline", "probe": "",
             "reason": baseline["error_reason"], "detail": baseline["error_detail"],
         })
-        result["limitations"] = [
+        result["coverage_notes"] = [
             "The baseline request failed ({}), so no parameters were probed.".format(baseline["error_reason"])]
         return result
     result["baseline_status"] = baseline["status"]
@@ -850,7 +850,7 @@ def _assess_with_session(
         result["error"] = (
             "Target redirected outside the authorized scope "
             "(host {!r}); testing stopped.".format(final_host))
-        result["limitations"] = [
+        result["coverage_notes"] = [
             "The target redirected to another host ({}), which is "
             "outside the authorized scope, so no probes were sent.".format(final_host)]
         result["failed_checks"].append({
@@ -868,7 +868,7 @@ def _assess_with_session(
     # The chain records one entry per hop including the final
     # response, so the number of redirects is len(chain) - 1.
     if len(redirect_chain) > 1:
-        result["limitations"].append(
+        result["coverage_notes"].append(
             "The target redirected {} time(s) before the final response.".format(len(redirect_chain) - 1))
 
     # Baseline bodies for POST / JSON inputs (one per action).
@@ -893,7 +893,7 @@ def _assess_with_session(
     result["forms_found"] = discovery["forms_found"]
     result["json_keys"] = discovery["json_keys"]
     result["duplicate_params"] = discovery["duplicate_params"]
-    result["limitations"].extend(discovery["limitations"])
+    result["coverage_notes"].extend(discovery["coverage_notes"])
     skipped_inputs: list[dict[str, Any]] = list(discovery["skipped"])
     # Parameter source follows what was actually discovered (on the
     # final page after any redirect), not just the original URL.
@@ -1185,13 +1185,13 @@ def _assess_with_session(
         "coverage_complete": coverage_complete,
     }
     if assessor.request_limit_hit:
-        result["limitations"].append(
+        result["coverage_notes"].append(
             "Request limit ({}) reached; some inputs were not tested.".format(assessor.max_requests))
     if skipped_inputs:
-        result["limitations"].append(
+        result["coverage_notes"].append(
             "{} input(s) were skipped; coverage is not complete.".format(len(skipped_inputs)))
     if failed_checks:
-        result["limitations"].append(
+        result["coverage_notes"].append(
             "{} check(s) failed; coverage is not complete.".format(len(failed_checks)))
     baseline_bad = (result["baseline_status"] is not None
                     and result["baseline_status"] >= 400)

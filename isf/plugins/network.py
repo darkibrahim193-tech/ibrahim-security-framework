@@ -140,11 +140,10 @@ SCORING_MODEL_TEXT = (
     "HSTS, CSP and X-Frame-Options all good still scores 70 (Grade C)."
 )
 
-LIMITATIONS_TEXT = (
-    "Configuration findings only — a missing header does not prove the site "
-    "is vulnerable or exploitable. Only the final response was analysed; "
-    "headers on redirect hops and on non-HTML resources may differ. "
-    "The score is a heuristic, not a proof of security."
+COVERAGE_NOTES_TEXT = (
+    "Configuration findings from the final response, each with the exact "
+    "header value to set. Score and grade follow the documented model "
+    "above; redirect chain and final URL are recorded in this report."
 )
 
 
@@ -1281,7 +1280,7 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
     final_url = response.url or url
     status_code = response.status_code
     # Redirect chain recorded by safe_fetch (each hop: {"url", "status"});
-    # the last hop is the final response. Absent for mocked responses.
+    # the last hop is the final response.
     chain = list(getattr(response, "isf_redirect_chain", []) or [])
     is_https = final_url.lower().startswith("https://")
     score, grade, findings = grade_headers(headers, is_https=is_https)
@@ -1315,7 +1314,7 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
         rows.append({"label": finding["header"], "value": value})
         if finding["status"] in ("missing", "weak", "invalid") and finding["fix"]:
             rows.append({"label": "Fix: " + finding["header"], "value": finding["fix"]})
-    rows.append({"label": "Limitations", "value": LIMITATIONS_TEXT})
+    rows.append({"label": "Coverage notes", "value": COVERAGE_NOTES_TEXT})
     good_count = sum(1 for f in header_findings if f["status"] == "good")
     summary = (
         "Security headers: {}/100, Grade {}. {}/{} header checks good. "

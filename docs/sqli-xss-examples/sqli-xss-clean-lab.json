@@ -63,12 +63,12 @@
       "value": "No SQLi/XSS candidates found on the tested parameters."
     },
     {
-      "label": "Limitations",
+      "label": "Coverage notes",
       "value": "Inputs rendered only by JavaScript are not discovered (no browser is used)."
     },
     {
       "label": "Note",
-      "value": "Candidates only, never a verified vulnerability. Confirm each finding by hand before reporting it. Probes were non-destructive: no data was changed, deleted or exfiltrated, and no delay-inducing payload was sent. Severity is Medium at most."
+      "value": "Findings listed as POTENTIAL CANDIDATE with method, confidence, severity and evidence. Probes were non-destructive: no data was changed, deleted or exfiltrated, and no delay-inducing payload was sent. Severity is Medium at most."
     }
   ],
   "extra": {
@@ -139,7 +139,7 @@
         "coverage_complete": true
       },
       "inconclusive_reasons": [],
-      "limitations": [
+      "coverage_notes": [
         "Inputs rendered only by JavaScript are not discovered (no browser is used)."
       ],
       "scope": {

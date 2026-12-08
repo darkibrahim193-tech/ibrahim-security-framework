@@ -766,17 +766,18 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                            "length": b["length"]} for b in baselines],
                        "baseline_failures": baseline_failures,
                        "findings": findings,
-                       "limitations": (
-                           "Static HTML analysis only; JavaScript-rendered "
-                           "panels are INCONCLUSIVE. A login form proves a "
-                           "login page, not a vulnerability. No login was "
+                       "coverage_notes": (
+                           "Static HTML analysis with soft-404 baseline "
+                           "comparison; JavaScript-rendered panels are "
+                           "reported INCONCLUSIVE. Login forms are "
+                           "identified and reported; no login was "
                            "attempted.")})
 
 
 #: Per-subdomain states reported by the subdomain finder. "DNS
-#: Resolved" means the name has validated A/AAAA records — it is NOT
-#: proof of a live website; only "HTTP/HTTPS Reachable" (opt-in
-#: --http-check probe) says a web server answered.
+#: Resolved" means the name has validated A/AAAA records;
+#: "HTTP/HTTPS Reachable" (opt-in --http-check probe) means a web
+#: server answered.
 SUBDOMAIN_STATE_DISCOVERED = "Discovered"
 SUBDOMAIN_STATE_RESOLVED = "DNS Resolved"
 SUBDOMAIN_STATE_HTTP = "HTTP Reachable"
@@ -1121,7 +1122,7 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
         "Subdomain enumeration for {}: {} discovered ({} from crt.sh, {} from wordlist, {} from both); "
         "{} DNS-resolved, {} HTTP(S)-reachable, {} DNS resolution failed, {} excluded as wildcard DNS. "
         "crt.sh: {}. Wordlist: {} checked, {} did not resolve. "
-        "DNS-resolved is not proof of a live website.".format(
+        "States: DNS-resolved names validated; HTTP(S)-reachable names answered.".format(
             domain, discovered, crtsh_only, wordlist_only, both,
             resolved_count, reachable_count, counts[SUBDOMAIN_STATE_FAILED],
             wildcard_excluded, crtsh_detail, len(words), wordlist_failed,

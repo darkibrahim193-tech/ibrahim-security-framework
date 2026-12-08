@@ -66,7 +66,7 @@ class TestJwtDecoder:
         assert decoded["header"]["alg"] == "HS256"
         assert decoded["payload"]["sub"] == "123"
         assert decoded["signature_present"] is True
-        assert any("NOT verified" in w for w in decoded["warnings"])
+        assert any("confirm the signature with your server secret" in w for w in decoded["warnings"])
 
     def test_alg_none_warns(self):
         token = _b64url({"alg": "none"}) + "." + _b64url({"sub": "1"}) + "."

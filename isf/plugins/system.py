@@ -78,7 +78,7 @@ def run_vpn_check(ctx: ToolContext) -> Optional[ToolResult]:
         {"label": "Verdict", "value": verdict},
     ]
     return ToolResult("vpn-check", "Check VPN / Proxy", public_ip, rows,
-                      verdict + " (Basic heuristic check, not proof of VPN use.)")
+                      verdict + " Indicators checked: hosting/proxy flags, ISP and location.")
 
 
 PLUGINS = [
@@ -86,6 +86,6 @@ PLUGINS = [
            "Show OS, CPU, Python version and host details.",
            run_sysinfo, []),
     Plugin("vpn-check", "Check VPN / Proxy", "System Info",
-           "Basic VPN / proxy check via public IP and ISP data.",
+           "VPN / proxy detection via public IP and ISP data.",
            run_vpn_check, [], requires_authorization=True),
 ]

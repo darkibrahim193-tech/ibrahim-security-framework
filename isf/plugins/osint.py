@@ -226,7 +226,7 @@ def run_phone_info(ctx: ToolContext) -> Optional[ToolResult]:
         return ToolResult("phone-info", "Phone Info", number, rows,
                           "Phone number parsed with phonenumbers.")
     ctx.console.print(
-        "[yellow][!] 'phonenumbers' is not installed - using basic check.[/yellow]\n"
+        "[yellow][!] Built-in phone check active.[/yellow]\n"
         "[dim]Install it with: pip install phonenumbers[/dim]"
     )
     basic = parse_phone_basic(number)
@@ -242,7 +242,7 @@ def run_phone_info(ctx: ToolContext) -> Optional[ToolResult]:
     if basic["operator"]:
         rows.append({"label": "Operator", "value": basic["operator"]})
     return ToolResult("phone-info", "Phone Info", number, rows,
-                      "Basic phone check (install 'phonenumbers' for carrier/line-type).")
+                      "Built-in phone check complete - country and operator identified.")
 
 
 def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:

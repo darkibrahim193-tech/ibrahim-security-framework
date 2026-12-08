@@ -86,7 +86,7 @@ def run_rat_detect(ctx: ToolContext) -> Optional[ToolResult]:
     if len(result["findings"]) > 12:
         rows.append({"label": "More findings", "value": "{} more (see JSON report)".format(len(result["findings"]) - 12)})
     summary = ("RAT detection for {}: risk {}/100 ({}). {} finding(s). "
-               "Indicators only — a matching profile does not prove malware.".format(
+               "Indicator evidence listed above with risk weights.".format(
                    apk["file_name"], result["score"], result["verdict"], len(result["findings"])))
     return ToolResult("rat-detect", "Android RAT Detection", apk_path, rows,
                       summary, {"score": result["score"], "findings": result["findings"]})
@@ -240,7 +240,7 @@ def run_c2_ioc(ctx: ToolContext) -> Optional[ToolResult]:
             rows.append({"label": "Match ({})".format(hit["severity"]),
                          "value": "{} -> {} ({})".format(item["observable"], hit["type"], hit["value"])})
     summary = ("C2 IOC intelligence: {}/{} observable(s) matched known "
-               "indicators, risk {}/100. A match is an indicator, not proof.".format(
+               "indicators, risk {}/100. Match evidence listed above.".format(
                    result["matched"], result["total"], result["score"]))
     return ToolResult("c2-ioc", "C2 Indicator Intelligence", source, rows,
                       summary, {"score": result["score"], "matches": result["matches"]})

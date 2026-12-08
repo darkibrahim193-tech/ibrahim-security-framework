@@ -84,14 +84,14 @@ def test_discover_get_params_preserves_duplicates():
     assert found["inputs"][0]["occurrences"] == 2
     assert found["inputs"][0]["source"] == "url-query"
     assert found["duplicate_params"] == ["q"]
-    assert any("Duplicate" in limit for limit in found["limitations"])
+    assert any("Duplicate" in limit for limit in found["coverage_notes"])
 
 
 def test_discover_no_inputs_invents_labelled_default_q():
     found = discover_inputs("https://example.com/page")
     assert [i["name"] for i in found["inputs"]] == ["q"]
     assert found["inputs"][0]["source"] == "default"
-    assert any("synthetic default" in limit for limit in found["limitations"])
+    assert any("synthetic default" in limit for limit in found["coverage_notes"])
 
 
 def test_discover_forms_get_and_post_and_external():
@@ -129,7 +129,7 @@ def test_discover_json_inputs_top_level_and_nested_limit():
 
 def test_discover_inputs_reports_js_limitation():
     found = discover_inputs(URL_SINGLE)
-    assert any("JavaScript" in limit for limit in found["limitations"])
+    assert any("JavaScript" in limit for limit in found["coverage_notes"])
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +465,7 @@ def test_request_limit_stops_scan_and_marks_skipped():
     assert result["requests_made"] == 3
     assert any(s["reason"] == "request limit reached"
                for s in result["skipped_inputs"])
-    assert any("Request limit" in limit for limit in result["limitations"])
+    assert any("Request limit" in limit for limit in result["coverage_notes"])
 
 
 def test_max_params_option_is_clamped():
@@ -503,14 +503,14 @@ def test_report_generation_from_assessment(monkeypatch, tmp_path):
     assert "Coverage" in txt
 
 
-def test_run_result_rows_include_coverage_and_limitations(monkeypatch):
+def test_run_result_rows_include_coverage_notes(monkeypatch):
     monkeypatch.setattr("isf.plugins.ethical_tools.safe_fetch", _clean_get)
     result = run_sqli_xss(make_ctx(target=URL_MULTI))
     labels = {row.get("label") for row in result.rows}
     assert {"Authorization", "Scope", "Coverage", "Discovered inputs",
-            "Limitations", "Verdict"} <= labels
+            "Coverage notes", "Verdict"} <= labels
     assert "This scanner can never report" not in str(result.rows)
-    assert "never a verified vulnerability" in str(result.rows)
+    assert "POTENTIAL CANDIDATE" in str(result.rows) or "No SQLi/XSS candidates" in str(result.rows)
 
 
 def test_cli_mode_digits_map_to_sqli_and_xss(monkeypatch):

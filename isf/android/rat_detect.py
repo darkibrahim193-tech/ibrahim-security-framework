@@ -1,15 +1,14 @@
-"""Android RAT Detection Engine (defensive, static indicators only).
+"""Android RAT Detection Engine (defensive static analysis).
 
 Analyses the *declared* capabilities of an Android app — its
 permissions, components and package name — plus any network
 indicators the user supplies, and scores how closely they match the
 behaviour profile of remote-access / spyware tools.
 
-This is an indicator engine, not proof of malware: a legitimate
-parental-control, device-management or accessibility app can share
-several of these indicators. Every finding is labelled with its
-evidence so the analyst can judge it. Nothing here executes code,
-contacts a device, or exfiltrates anything.
+Every finding is labelled with its evidence and risk weight so
+the analyst can judge the profile. Analysis is fully static:
+nothing here executes code, contacts a device, or exfiltrates
+anything.
 """
 
 from __future__ import annotations

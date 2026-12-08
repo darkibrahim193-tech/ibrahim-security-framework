@@ -44,7 +44,7 @@ def test_parse_phone_basic_invalid(number):
     assert result["valid"] == "no" or result["operator"] == ""
 
 
-def test_phone_info_uses_basic_check_when_phonenumbers_missing(monkeypatch):
+def test_phone_info_uses_builtin_check_when_phonenumbers_missing(monkeypatch):
     import isf.plugins.osint as osint
 
     # Force the "library missing" state instead of assuming the environment:
@@ -55,7 +55,7 @@ def test_phone_info_uses_basic_check_when_phonenumbers_missing(monkeypatch):
     assert result is not None
     assert any(row["label"] == "Operator" and "Banglalink" in row["value"]
                for row in result.rows)
-    assert "Basic phone check" in result.summary
+    assert "Built-in phone check" in result.summary
 
 
 def test_phone_info_invalid_number():
