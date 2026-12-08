@@ -2,7 +2,8 @@
 
 Inspects an APK file *without executing it*: ZIP integrity, SHA-256,
 file inventory, AndroidManifest inspection, permission risk
-classification, certificate metadata and suspicious components.
+classification, cryptographic signature verification (v1 JAR and
+v2/v3/v3.1 APK Signing Block) and suspicious components.
 
 Both manifest forms are parsed in full: a plain-text
 ``AndroidManifest.xml`` through the XML parser, and a compiled
@@ -25,6 +26,7 @@ from xml.etree import ElementTree
 
 from isf.android import grade_risk, verdict_for_score
 from isf.android.axml import AXMLError, attribute_value, extract_strings, parse_axml
+from isf.android.apk_signature import verify_apk_signature
 from isf.android.rat_detect import classify_permission
 
 logger = logging.getLogger("isf")
@@ -392,7 +394,8 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
 
     Returns file metadata (size, SHA-256), ZIP integrity, the file
     inventory, the fully parsed manifest (plain XML or binary AXML),
-    permission classification, certificate metadata, a risk score
+    permission classification, signature verification results with
+    signer certificates, a risk score
     and findings.
     Raises FileNotFoundError / ValueError for missing or bad input.
     """
@@ -523,11 +526,34 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
         if result["dex_count"] > 1:
             score += 5
             findings.append({"type": "file", "detail": "Multiple DEX files ({})".format(result["dex_count"]), "weight": 5})
-    if not result["cert_files"]:
-        score += 10
-        findings.append({"type": "certificate", "detail": "No certificate/signature file found in META-INF", "weight": 10})
+    signature = verify_apk_signature(path)
+    result["signature"] = signature
+    scheme_text = ", ".join(
+        "{} {}".format(name.upper().replace("_", "."),
+                       scheme["status"])
+        for name, scheme in signature["schemes"].items()
+        if scheme["present"]) or "no signature scheme"
+    if signature["status"] == "VERIFIED":
+        findings.append({"type": "certificate", "detail": "APK signature VERIFIED ({}); signer SHA-256: {}".format(
+            scheme_text,
+            ", ".join(c["fingerprint_sha256"] for c in signature["signers"])), "weight": 0})
+    elif signature["status"] == "FAILED":
+        score += 25
+        reasons = "; ".join(
+            "{}: {}".format(name.upper().replace("_", "."), scheme["reason"])
+            for name, scheme in signature["schemes"].items()
+            if scheme["present"] and scheme["status"] == "FAILED")
+        findings.append({"type": "certificate", "detail": "APK signature verification FAILED ({})".format(reasons), "weight": 25})
     else:
-        findings.append({"type": "certificate", "detail": "Signature file(s) present: {}".format(", ".join(result["cert_files"])), "weight": 0})
+        score += 10
+        findings.append({"type": "certificate", "detail": "APK is unsigned (no v1/v2/v3 signature scheme)", "weight": 10})
+    for cert in signature["signers"]:
+        if cert["expired"]:
+            score += 5
+            findings.append({"type": "certificate", "detail": "Signer certificate expired on {}: {}".format(cert["not_after"][:10], cert["subject"]), "weight": 5})
+        elif cert["not_yet_valid"]:
+            score += 5
+            findings.append({"type": "certificate", "detail": "Signer certificate is not valid before {}: {}".format(cert["not_before"][:10], cert["subject"]), "weight": 5})
 
     score = max(0, min(100, score))
     result["score"] = score

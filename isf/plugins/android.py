@@ -96,6 +96,29 @@ def run_rat_detect(ctx: ToolContext) -> Optional[ToolResult]:
 # 2. APK Security Analysis Engine
 # ---------------------------------------------------------------------------
 
+def _signature_text(apk: dict) -> str:
+    signature = apk.get("signature") or {}
+    schemes = ", ".join(
+        "{} {}".format(name.upper().replace("_", "."), scheme["status"])
+        for name, scheme in (signature.get("schemes") or {}).items()
+        if scheme.get("present"))
+    return "{} ({})".format(signature.get("status", "UNSIGNED"),
+                            schemes or "no signature scheme")
+
+
+def _signer_text(apk: dict) -> str:
+    signers = (apk.get("signature") or {}).get("signers") or []
+    if not signers:
+        return "none"
+    cert = signers[0]
+    validity = "expired" if cert.get("expired") else (
+        "not yet valid" if cert.get("not_yet_valid") else "valid")
+    return "{} | SHA-256 {} | {} to {} ({})".format(
+        cert.get("subject", ""), cert.get("fingerprint_sha256", ""),
+        cert.get("not_before", "")[:10], cert.get("not_after", "")[:10],
+        validity)
+
+
 def run_apk_analyze(ctx: ToolContext) -> Optional[ToolResult]:
     """[27] Analyse an APK: manifest, permissions, certificate, integrity."""
     apk_path = _input_file(ctx, "\n[?] Enter APK path (e.g. sample.apk): ")
@@ -127,16 +150,20 @@ def run_apk_analyze(ctx: ToolContext) -> Optional[ToolResult]:
         ("DEX files", str(apk["dex_count"])),
         ("Native libraries", str(len(apk["native_libs"]))),
         ("Certificate files", ", ".join(apk["cert_files"]) or "none"),
+        ("Signature", _signature_text(apk)),
+        ("Signer", _signer_text(apk)),
         ("Risk score", "{}/100 (Grade {})".format(apk["score"], apk["grade"])),
         ("Verdict", apk["verdict"]),
     ])
     for finding in apk["findings"][:10]:
         rows.append({"label": "Finding (+{})".format(finding["weight"]), "value": finding["detail"]})
     summary = ("APK analysis for {}: risk {}/100 ({}). Manifest parsed "
-               "in full from {}; certificate metadata collected.".format(
-                   apk["file_name"], apk["score"], apk["verdict"], apk["manifest_source"]))
+               "in full from {}; signature {}.".format(
+                   apk["file_name"], apk["score"], apk["verdict"], apk["manifest_source"],
+                   (apk.get("signature") or {}).get("status", "UNSIGNED")))
     return ToolResult("apk-analyze", "APK Security Analysis", apk_path, rows,
-                      summary, {"score": apk["score"], "sha256": apk["sha256"]})
+                      summary, {"score": apk["score"], "sha256": apk["sha256"],
+                      "signature": apk.get("signature")})
 
 
 # ---------------------------------------------------------------------------
