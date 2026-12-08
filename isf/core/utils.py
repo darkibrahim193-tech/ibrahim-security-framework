@@ -457,6 +457,27 @@ MAX_REDIRECTS = 5
 #: Maximum response body kept in memory (1 MB). Larger bodies are cut.
 MAX_RESPONSE_BYTES = 1_000_000
 
+#: Longest URL the guard will fetch. Anything longer is malformed input,
+#: not a real target (scanner payloads stay far below this).
+MAX_URL_LENGTH = 8192
+
+#: Headers that must never travel to a different origin on a redirect.
+SENSITIVE_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "cookie", "x-api-key",
+    "x-auth-token", "api-key",
+})
+
+#: Non-canonical numeric host forms (decimal / hex / octal / short IPv4)
+#: that some resolvers still read as an IP address: 2130706433,
+#: 0x7f000001, 0177.0.0.1, 127.1. Only a canonical dotted quad or a
+#: real hostname may pass.
+_NUMERIC_HOST_RE = re.compile(
+    r"^(0[xX][0-9a-fA-F]+|\d+)(\.(0[xX][0-9a-fA-F]+|\d+))*$")
+
+#: One DNS label in ASCII (after IDNA encoding): letters/digits, inner
+#: hyphens only, never starting or ending with a hyphen.
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
 #: Redirect status codes that carry a Location header.
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
@@ -495,6 +516,17 @@ class RedirectBlockedError(SSRFBlockedError):
     code = "REDIRECT_BLOCKED"
 
 
+class MalformedURLError(SSRFBlockedError):
+    """The URL itself is malformed and was refused before any fetch.
+
+    Embedded credentials, spaces or control characters, backslashes,
+    a bad port, a non-canonical numeric host, or an invalid hostname
+    all land here — the request never reaches DNS or the network.
+    """
+
+    code = "MALFORMED_URL"
+
+
 def describe_fetch_error(exc: BaseException) -> str:
     """Human label for a fetch-guard error, with the correct category.
 
@@ -505,6 +537,8 @@ def describe_fetch_error(exc: BaseException) -> str:
         return "DNS resolution failed: {}".format(exc)
     if isinstance(exc, RedirectBlockedError):
         return "Redirect blocked: {}".format(exc)
+    if isinstance(exc, MalformedURLError):
+        return "Invalid URL: {}".format(exc)
     return "Blocked by SSRF protection: {}".format(exc)
 
 
@@ -591,11 +625,11 @@ def resolve_hostname(host: str, timeout: float = 5.0) -> list[str]:
 
 
 def _idna_host(host: str) -> str:
-    """ASCII (IDNA) form of a hostname; SSRFBlockedError if unencodable."""
+    """ASCII (IDNA) form of a hostname; MalformedURLError if unencodable."""
     try:
         return host.encode("idna").decode("ascii")
     except (UnicodeError, ValueError) as exc:
-        raise SSRFBlockedError("Host {!r} is not a valid hostname.".format(host)) from exc
+        raise MalformedURLError("Host {!r} is not a valid hostname.".format(host)) from exc
 
 
 def _resolve_and_validate(url: str, allow_private: bool = False):
@@ -610,10 +644,29 @@ def _resolve_and_validate(url: str, allow_private: bool = False):
     public (unless ``allow_private``); ``DNSResolutionError`` when
     the name does not resolve.
     """
-    if not url or not isinstance(url, str):
-        raise SSRFBlockedError("Empty URL.")
+    if not url or not isinstance(url, str) or not url.strip():
+        raise MalformedURLError("Empty URL.")
     cleaned = url.strip()
-    parsed = urlparse(cleaned)
+    if len(cleaned) > MAX_URL_LENGTH:
+        raise MalformedURLError(
+            "URL is longer than {} characters.".format(MAX_URL_LENGTH))
+    # Spaces, control characters and backslashes are parser-confusion
+    # material: different parsers read the same text as different
+    # hosts. A real URL percent-encodes them.
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise MalformedURLError(
+            "URL contains spaces or control characters.")
+    if "\\" in cleaned:
+        raise MalformedURLError("URL contains a backslash.")
+    # A fragment is never sent to a server; drop it so it cannot
+    # disguise the real target or fake a redirect loop.
+    cleaned = cleaned.split("#", 1)[0]
+    try:
+        parsed = urlparse(cleaned)
+        host = parsed.hostname
+    except ValueError as exc:
+        raise MalformedURLError(
+            "URL could not be parsed: {}".format(exc)) from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise SSRFBlockedError(
@@ -621,24 +674,40 @@ def _resolve_and_validate(url: str, allow_private: bool = False):
                 parsed.scheme or "no scheme"
             )
         )
-    host = parsed.hostname
-    if not host:
-        raise SSRFBlockedError("URL has no host.")
+    if not parsed.netloc or not host:
+        raise MalformedURLError("URL has no host.")
+    if parsed.username is not None or parsed.password is not None:
+        raise MalformedURLError(
+            "URLs with embedded credentials (user:pass@host) are not "
+            "allowed.")
     try:
         port = parsed.port
     except ValueError as exc:
-        raise SSRFBlockedError(
+        raise MalformedURLError(
             "URL has an invalid port: {}".format(exc)) from exc
+    if parsed.netloc.endswith(":"):
+        raise MalformedURLError("URL has an empty port.")
+    if port is not None and not 1 <= port <= 65535:
+        raise MalformedURLError(
+            "URL port {} is out of range.".format(port))
     if port is None:
         port = 443 if scheme == "https" else 80
-    lowered = host.lower()
+    lowered = host.lower().rstrip(".")
     if lowered in BLOCKED_HOSTNAMES or lowered.endswith(".localhost"):
         raise SSRFBlockedError("Host {!r} is blocked.".format(host))
+    if "%" in host:
+        # Percent-encoded hosts and IPv6 zone ids (%25eth0) are read
+        # differently by different resolvers.
+        raise MalformedURLError(
+            "Host {!r} contains a percent sign.".format(host))
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
     if literal is not None:
+        if literal.version == 4 and str(literal) != host:
+            raise MalformedURLError(
+                "IP address {!r} is not in canonical form.".format(host))
         if not allow_private and not is_public_ip(host):
             raise SSRFBlockedError(
                 "IP address {} is not a public address.".format(host)
@@ -649,9 +718,19 @@ def _resolve_and_validate(url: str, allow_private: bool = False):
         if literal.version == 6 and literal.ipv4_mapped is not None:
             connect_ip = str(literal.ipv4_mapped)
         return cleaned, scheme, host, port, [connect_ip]
-    ascii_host = _idna_host(host.rstrip("."))
-    if not ascii_host:
-        raise SSRFBlockedError("URL has no host.")
+    if ":" in host:
+        raise MalformedURLError(
+            "Host {!r} is not a valid IP address.".format(host))
+    if _NUMERIC_HOST_RE.match(host.rstrip(".")):
+        raise MalformedURLError(
+            "Host {!r} is a non-canonical numeric address form.".format(
+                host))
+    ascii_host = _idna_host(host.rstrip(".")).lower()
+    if not ascii_host or len(ascii_host) > 253 or any(
+            not _HOST_LABEL_RE.match(label)
+            for label in ascii_host.split(".")):
+        raise MalformedURLError(
+            "Host {!r} is not a valid hostname.".format(host))
     ips, dns_error = resolve_hostname_detailed(ascii_host, timeout=5.0)
     if not ips:
         raise DNSResolutionError(
@@ -738,7 +817,8 @@ class _PinnedHTTPAdapter(HTTPAdapter):
 
 
 def _clone_session_for_pinned(session, scheme: str, pinned_ip: str,
-                              server_hostname: str):
+                              server_hostname: str,
+                              strip_sensitive: bool = False):
     """A per-request session clone carrying the pinned adapter.
 
     Cloning (instead of mounting on the caller's session) keeps
@@ -749,11 +829,15 @@ def _clone_session_for_pinned(session, scheme: str, pinned_ip: str,
     """
     clone = requests.Session()
     clone.headers.update(session.headers)
+    if strip_sensitive:
+        for name in list(clone.headers):
+            if name.lower() in SENSITIVE_HEADERS:
+                del clone.headers[name]
     try:
         clone.cookies.update(session.cookies)
     except Exception:
         pass
-    clone.auth = session.auth
+    clone.auth = None if strip_sensitive else session.auth
     clone.params = dict(getattr(session, "params", {}) or {})
     clone.verify = session.verify
     clone.cert = session.cert
@@ -787,7 +871,7 @@ def _is_connect_failure(exc: BaseException) -> bool:
 def _pinned_request(session, method: str, url: str, scheme: str, host: str,
                     port: int, ips: list[str], *, timeout: int,
                     headers: Optional[dict], data=None, json_body=None,
-                    params=None):
+                    params=None, strip_sensitive: bool = False):
     """One HTTP request pinned to a validated IP.
 
     Tries each validated address in resolver order when the connect
@@ -797,6 +881,11 @@ def _pinned_request(session, method: str, url: str, scheme: str, host: str,
     creates goes through the pinned clone.
     """
     request_headers = dict(headers or {})
+    if strip_sensitive:
+        request_headers = {
+            k: v for k, v in request_headers.items()
+            if k.lower() not in SENSITIVE_HEADERS
+        }
     if not any(k.lower() == "host" for k in request_headers):
         host_header = "[{}]".format(host) if ":" in host else host
         default_port = 443 if scheme == "https" else 80
@@ -822,7 +911,9 @@ def _pinned_request(session, method: str, url: str, scheme: str, host: str,
             if hasattr(session, "request") else session.get(url, **kwargs)
     last_error: Optional[BaseException] = None
     for pinned_ip in ips:
-        clone = _clone_session_for_pinned(session, scheme, pinned_ip, host)
+        clone = _clone_session_for_pinned(
+            session, scheme, pinned_ip, host,
+            strip_sensitive=strip_sensitive)
         try:
             response = clone.request(method, url, **kwargs)
         except requests.exceptions.SSLError:
@@ -914,8 +1005,11 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
     current, scheme, host, port, ips = _resolve_and_validate(
         url, allow_private=allow_private)
     deadline = time.monotonic() + max(1, timeout) * 2
+    max_redirects = max(0, max_redirects)
     hops = 0
     chain: list[dict[str, object]] = []  # one {"url", "status"} per hop
+    visited = {current}
+    strip_sensitive = False
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -929,9 +1023,12 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
             data=data if hops == 0 else None,
             json_body=json_body if hops == 0 else None,
             params=params if hops == 0 else None,
+            strip_sensitive=strip_sensitive,
         )
         chain.append({"url": current, "status": response.status_code})
         location = response.headers.get("Location") if response.headers else None
+        if isinstance(location, str):
+            location = location.strip()
         if (
             follow_redirects
             and response.status_code in _REDIRECT_STATUSES
@@ -943,11 +1040,16 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
                 raise RedirectBlockedError(
                     "Too many redirects (more than {} hops).".format(max_redirects)
                 )
+            previous_origin = (scheme, host.lower(), port)
             try:
                 # Re-resolve, re-validate AND re-pin for the next hop.
-                current, scheme, host, port, ips = _resolve_and_validate(
-                    urljoin(current, location), allow_private=allow_private
-                )
+                # A malformed Location (credentials, backslash, bad
+                # port, numeric host form) is refused here, exactly
+                # like a malformed starting URL.
+                next_url, next_scheme, next_host, next_port, next_ips = (
+                    _resolve_and_validate(
+                        urljoin(current, location),
+                        allow_private=allow_private))
             except DNSResolutionError:
                 _close_pinned_response(response)
                 raise
@@ -955,6 +1057,22 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
                 _close_pinned_response(response)
                 raise RedirectBlockedError(
                     "Redirect blocked: {}".format(exc)) from exc
+            if scheme == "https" and next_scheme == "http":
+                _close_pinned_response(response)
+                raise RedirectBlockedError(
+                    "Redirect blocked: https to http downgrade to "
+                    "{!r}.".format(next_host))
+            if next_url in visited:
+                _close_pinned_response(response)
+                raise RedirectBlockedError(
+                    "Redirect loop detected at {!r}.".format(next_url))
+            visited.add(next_url)
+            if (next_scheme, next_host.lower(), next_port) != previous_origin:
+                # A different origin never receives the caller's
+                # Authorization / Cookie / API-key headers.
+                strip_sensitive = True
+            current, scheme, host, port, ips = (
+                next_url, next_scheme, next_host, next_port, next_ips)
             if response.status_code == 303:
                 method = "GET"
             _close_pinned_response(response)
@@ -978,7 +1096,10 @@ def safe_fetch(
 ) -> requests.Response:
     """Fetch a URL with SSRF protection. Returns the final response.
 
-    * Only ``http://`` and ``https://`` are allowed.
+    * Only ``http://`` and ``https://`` are allowed. Malformed URLs —
+      embedded credentials, spaces or control characters, backslashes,
+      bad ports, non-canonical numeric hosts, invalid hostnames — are
+      refused as ``MalformedURLError`` before any DNS or network use.
     * The hostname is resolved once per hop; any non-public resolved
       address blocks the fetch (unless ``allow_private``), and the
       TCP connection is pinned to a validated address — the name is
@@ -987,7 +1108,10 @@ def safe_fetch(
       original hostname.
     * Redirects are followed manually, one hop at a time, and every
       hop is re-validated and re-pinned the same way — a redirect to
-      an internal address is blocked instead of followed.
+      an internal address, a malformed Location, an https-to-http
+      downgrade, or a redirect loop is blocked instead of followed.
+      Crossing to a different origin strips Authorization, Cookie and
+      API-key headers so they never leak to the next host.
     * At most ``max_redirects`` hops; the total wall time is bounded
       by ``2 * timeout`` seconds (a per-hop deadline across the chain).
     * The response body is capped at ``max_bytes`` (default 1 MB).
@@ -1082,15 +1206,23 @@ def validate_host(host: str) -> str:
 
 
 def normalize_url(url: str) -> Optional[str]:
-    """Add ``https://`` when no scheme is present; None for empty input."""
+    """Add ``https://`` when no scheme is present; None for empty input.
+
+    An existing scheme is kept exactly as typed (any case), so
+    ``HTTPS://`` never becomes a double scheme and a non-HTTP scheme
+    such as ``ftp://`` reaches the URL guard, which refuses it with a
+    clear message instead of hiding it behind ``https://``.
+    """
     if not url or not isinstance(url, str):
         return None
     url = url.strip()
     if not url:
         return None
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
-    return url
+    if url.startswith("//"):
+        return "https:" + url
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url):
+        return url
+    return "https://" + url
 
 
 def normalize_domain(domain: str) -> str:
