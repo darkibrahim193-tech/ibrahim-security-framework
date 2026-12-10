@@ -20,6 +20,17 @@ import requests
 from isf.core.utils import ip_api_lookup, ip_api_lookup_detailed
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    """Fixed-host API calls now go through safe_fetch, which resolves
+    and validates DNS before the (mocked) transport runs. Resolve
+    every name to a public address so no live DNS is needed."""
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
+    )
+
+
 class _FakeIPResponse:
     """Minimal stand-in for a requests.Response for IP lookups."""
 
@@ -46,7 +57,7 @@ class _FakeIPSession:
         self._ipapi_http = ipapi_http
         self.calls = []
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, **kwargs):
         self.calls.append(url)
         if url.startswith("https://ipwho.is/"):
             outcome = self._ipwhois

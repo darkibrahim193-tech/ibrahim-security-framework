@@ -12,21 +12,22 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import time
 from typing import Optional
 from urllib.parse import parse_qsl, urlparse, urlencode
 
 import requests
 
-from isf.core.report import ToolResult
+from isf.core.report import ToolResult, make_finding
 from isf.core.utils import (
+    escape_markup,
     SSRFBlockedError,
     describe_fetch_error,
     get_session,
-    is_public_ip,
-    normalize_domain,
     normalize_url,
-    resolve_hostname,
+    resolve_and_validate_host,
     safe_fetch,
+    validate_domain,
 )
 from isf.plugins import Plugin, ToolContext
 
@@ -89,10 +90,11 @@ def _valid_whois_server(server: str) -> bool:
         return False  # referrals must be hostnames, not literal IPs
     except ValueError:
         pass
-    ips = resolve_hostname(server, timeout=5.0)
-    if not ips:
+    try:
+        _host, ips = resolve_and_validate_host(server, timeout=5.0)
+    except Exception:
         return False
-    return all(is_public_ip(ip) for ip in ips)
+    return bool(ips)
 
 
 # ---------------------------------------------------------------------------
@@ -124,33 +126,68 @@ def parse_whois(text: str) -> dict[str, str]:
     return result
 
 
+#: WHOIS replies are small text records; anything larger is cut.
+WHOIS_MAX_BYTES = 262_144
+
+
 def _whois_query(server: str, query: str, timeout: int = 10) -> str:
-    """Send one raw WHOIS query over TCP port 43 and return the reply."""
-    with socket.create_connection((server, 43), timeout=timeout) as sock:
-        sock.sendall((query + "\r\n").encode("utf-8", errors="ignore"))
+    """Send one raw WHOIS query over TCP port 43 and return the reply.
+
+    The server name is validated and resolved exactly once and the
+    connection is pinned to a validated public address, so a
+    referral (or a changed DNS answer) can never redirect the query
+    to a private address. The query must already be a validated
+    domain — a CR/LF in it would inject a second query line, so it
+    is refused here as well. The reply is capped and the whole
+    exchange has a wall-clock deadline, so a slow or endless reply
+    cannot hang or exhaust the tool.
+    """
+    if not query or any(ch in query for ch in "\r\n \t"):
+        raise ValueError("Invalid WHOIS query.")
+    _host, ips = resolve_and_validate_host(server, timeout=5.0)
+    deadline = time.monotonic() + max(1, timeout) * 2
+    last_error = None
+    sock = None
+    for ip in ips:
+        try:
+            sock = socket.create_connection((ip, 43), timeout=timeout)
+            break
+        except OSError as exc:
+            last_error = exc
+    if sock is None:
+        raise last_error
+    with sock:
+        sock.sendall((query + "\r\n").encode("ascii", errors="ignore"))
         chunks: list[bytes] = []
-        while True:
-            data = sock.recv(4096)
+        total = 0
+        while total < WHOIS_MAX_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(max(0.1, min(float(timeout), remaining)))
+            data = sock.recv(min(4096, WHOIS_MAX_BYTES - total))
             if not data:
                 break
             chunks.append(data)
+            total += len(data)
     return b"".join(chunks).decode("utf-8", errors="ignore")
 
 
 def run_whois(ctx: ToolContext) -> Optional[ToolResult]:
     """[09] WHOIS lookup: registrar, creation/expiry dates, name servers."""
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
-    domain = normalize_domain(raw)
-    if not domain:
-        ctx.console.print("[red][!] No domain entered.[/red]")
+    try:
+        domain = validate_domain(raw)
+    except ValueError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(domain):
+    if not ctx.require_authorization(domain):
         return None
-    ctx.console.print("[cyan][*] Querying WHOIS for {} ...[/cyan]".format(domain))
+    ctx.console.print("[cyan][*] Querying WHOIS for {} ...[/cyan]".format(escape_markup(domain)))
     try:
         iana_reply = _whois_query("whois.iana.org", domain, timeout=ctx.timeout)
-    except (socket.timeout, OSError) as exc:
-        ctx.console.print("[red][!] WHOIS query failed: {}[/red]".format(exc))
+    except (socket.timeout, OSError, ValueError) as exc:
+        ctx.console.print("[red][!] WHOIS query failed: {}[/red]".format(escape_markup(exc)))
         return None
     referral = re.search(r"^whois:\s*(\S+)", iana_reply, re.IGNORECASE | re.MULTILINE)
     candidate = referral.group(1).strip().lower() if referral else ""
@@ -166,8 +203,8 @@ def run_whois(ctx: ToolContext) -> Optional[ToolResult]:
             )
     try:
         reply = _whois_query(server, domain, timeout=ctx.timeout)
-    except (socket.timeout, OSError) as exc:
-        ctx.console.print("[red][!] WHOIS query to {} failed: {}[/red]".format(server, exc))
+    except (socket.timeout, OSError, ValueError) as exc:
+        ctx.console.print("[red][!] WHOIS query to {} failed: {}[/red]".format(escape_markup(server), escape_markup(exc)))
         return None
     parsed = parse_whois(reply)
     rows = [{"label": "Domain", "value": domain}, {"label": "WHOIS server", "value": server}]
@@ -217,17 +254,24 @@ TECH_PATTERNS: list[tuple[str, str, str]] = [
 def detect_tech(headers: dict[str, str], html_text: str) -> list[dict[str, str]]:
     """Detect web technologies from headers + HTML (pure function).
 
-    Returns a list of ``{"technology": ..., "evidence": ...}`` dicts,
-    de-duplicated by technology name.
+    Returns a list of ``{"technology", "evidence", "confidence"}``
+    dicts, de-duplicated by technology name. Confidence reflects how
+    specific the fingerprint is: a header signature is strong
+    evidence, a bare technology word in page text is weak.
     """
     header_blob = " ".join("{}: {}".format(k, v) for k, v in headers.items())
-    found: dict[str, str] = {}
+    found: dict[str, tuple[str, int]] = {}
     for name, where, pattern in TECH_PATTERNS:
         blob = header_blob if where == "header" else html_text
         match = re.search(pattern, blob or "", re.IGNORECASE)
         if match:
-            found.setdefault(name, match.group(0)[:80])
-    return [{"technology": name, "evidence": ev} for name, ev in sorted(found.items())]
+            confidence = 85 if where == "header" else 65
+            if match.group(0).lower() in ("laravel", "django", "joomla"):
+                confidence = 45  # a bare word in text is weak evidence
+            if name not in found or confidence > found[name][1]:
+                found[name] = (match.group(0)[:80], confidence)
+    return [{"technology": name, "evidence": ev, "confidence": conf}
+            for name, (ev, conf) in sorted(found.items())]
 
 
 def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
@@ -237,9 +281,9 @@ def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(url):
+    if not ctx.require_authorization(url):
         return None
-    ctx.console.print("[cyan][*] Fetching {} ...[/cyan]".format(url))
+    ctx.console.print("[cyan][*] Fetching {} ...[/cyan]".format(escape_markup(url)))
     session = get_session(timeout=ctx.timeout)
     try:
         response = safe_fetch(
@@ -247,7 +291,7 @@ def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
             allow_private=bool(ctx.options.get("allow_private", False)),
         )
     except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(describe_fetch_error(exc))))
         return ToolResult(
             "tech-detect", "Technology Detector", url,
             [{"label": "URL", "value": url},
@@ -261,7 +305,7 @@ def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] Request timed out.[/red]")
         return None
     except requests.RequestException as exc:
-        ctx.console.print("[red][!] Request failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Request failed: {}[/red]".format(escape_markup(exc)))
         return None
     headers = dict(response.headers)
     detected = detect_tech(headers, response.text or "")
@@ -271,7 +315,9 @@ def run_tech_detect(ctx: ToolContext) -> Optional[ToolResult]:
     if headers.get("X-Powered-By"):
         rows.append({"label": "X-Powered-By", "value": headers["X-Powered-By"]})
     for item in detected:
-        rows.append({"label": item["technology"], "value": "evidence: " + item["evidence"]})
+        rows.append({"label": item["technology"],
+                     "value": "evidence: {} (confidence {}/100)".format(
+                         item["evidence"], item.get("confidence", 65))})
     summary = "Detected {} technologie(s) on {}.".format(len(detected), response.url)
     return ToolResult("tech-detect", "Technology Detector", url, rows, summary)
 
@@ -292,10 +338,15 @@ def check_cors(allow_origin: Optional[str], allow_credentials: Optional[str], or
         return "SAFE", "No Access-Control-Allow-Origin header - browser blocks cross-origin reads."
     acao_lower = acao.lower()
     origin_lower = origin.lower()
+    if acao_lower == "null" and acac == "true":
+        return "VULNERABLE", "Allow-Origin is 'null' AND credentials are allowed - a sandboxed page can read responses with the victim's cookies."
     if acao_lower == "null":
         return "RISKY", "Allow-Origin is 'null' - sandboxed/redirected pages can read responses."
     if acao_lower == "*" and acac == "true":
-        return "VULNERABLE", "Wildcard origin (*) WITH credentials allowed - any site can read responses with the victim's cookies."
+        # Browsers refuse credentialed reads with a wildcard origin,
+        # so this is a misconfiguration to fix, not a confirmed
+        # credential leak.
+        return "RISKY", "Wildcard origin (*) with credentials allowed - browsers block credentialed reads with '*', but the configuration is unsafe and public data is readable cross-origin."
     if acao_lower == origin_lower and acac == "true":
         return "VULNERABLE", "Origin is reflected AND credentials are allowed - any site can read responses with the victim's cookies."
     if acao_lower == origin_lower:
@@ -312,7 +363,7 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(url):
+    if not ctx.require_authorization(url):
         return None
     ctx.console.print(
         "[yellow][!] Only test targets you own or are authorized to test.[/yellow]"
@@ -324,7 +375,7 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
             allow_private=bool(ctx.options.get("allow_private", False)),
         )
     except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(describe_fetch_error(exc))))
         return ToolResult(
             "cors-check", "CORS Misconfiguration Checker", url,
             [{"label": "URL", "value": url},
@@ -338,7 +389,7 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] Request timed out.[/red]")
         return None
     except requests.RequestException as exc:
-        ctx.console.print("[red][!] Request failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Request failed: {}[/red]".format(escape_markup(exc)))
         return None
     acao = response.headers.get("Access-Control-Allow-Origin")
     acac = response.headers.get("Access-Control-Allow-Credentials")
@@ -351,8 +402,25 @@ def run_cors_check(ctx: ToolContext) -> Optional[ToolResult]:
         {"label": "Verdict", "value": verdict},
         {"label": "Explanation", "value": explanation},
     ]
+    findings = []
+    if verdict in ("VULNERABLE", "RISKY"):
+        findings.append(make_finding(
+            "CORS misconfiguration ({})".format(verdict),
+            severity="high" if verdict == "VULNERABLE" else "medium",
+            confidence=90 if verdict == "VULNERABLE" else 70,
+            evidence="Origin {} -> Allow-Origin: {}, "
+                     "Allow-Credentials: {}. {}".format(
+                         EVIL_ORIGIN, acao or "(not present)",
+                         acac or "(not present)", explanation),
+            remediation="Reflect only trusted origins and never combine "
+                        "a wildcard or 'null' origin with credentials.",
+            cwe="CWE-942",
+            status="potential_candidate" if verdict == "VULNERABLE"
+                   else "configuration",
+        ))
     return ToolResult("cors-check", "CORS Misconfiguration Checker", url, rows,
-                      "CORS verdict: {}. {}".format(verdict, explanation))
+                      "CORS verdict: {}. {}".format(verdict, explanation),
+                      findings=findings)
 
 
 # ---------------------------------------------------------------------------
@@ -395,15 +463,33 @@ def run_open_redirect(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(url):
+    if not ctx.require_authorization(url):
         return None
     ctx.console.print(
         "[yellow][!] Only test targets you own or are authorized to test.[/yellow]"
     )
     parsed = urlparse(url)
+    if not parsed.hostname:
+        ctx.console.print("[red][!] No valid URL entered.[/red]")
+        return None
     target_host = parsed.netloc
-    session = get_session(timeout=ctx.timeout)
+    session = get_session(timeout=ctx.timeout, retries=1)
     allow_private = bool(ctx.options.get("allow_private", False))
+    # Baseline first: an unreachable/invalid target must fail fast
+    # with a clean error, not pay retry cost on all 35 payloads and
+    # then report a false-clean "no open redirect".
+    try:
+        safe_fetch(session, url, timeout=ctx.timeout,
+                   allow_private=allow_private, follow_redirects=False)
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(
+            escape_markup(describe_fetch_error(exc))))
+        return None
+    except requests.RequestException:
+        ctx.console.print(
+            "[red][!] Could not reach the target site. "
+            "Scan incomplete - this is not a clean result.[/red]")
+        return None
     rows: list[dict[str, str]] = []
     vulnerable = 0
     tested = 0
@@ -431,15 +517,26 @@ def run_open_redirect(ctx: ToolContext) -> Optional[ToolResult]:
                     "result": "VULNERABLE -> {}".format(location),
                 })
                 ctx.console.print(
-                    "[red][!] VULNERABLE[/red] ?{}={} -> {}".format(param, payload, location)
+                    "[red][!] VULNERABLE[/red] ?{}={} -> {}".format(escape_markup(param), escape_markup(payload), escape_markup(location))
                 )
+    findings = [make_finding(
+        "Open redirect via ?{}=".format(row["parameter"]),
+        severity="medium", confidence=85,
+        evidence="Payload {!r} answered with an external redirect: {}".format(
+            row["payload"], row["result"]),
+        remediation="Allow only relative paths or an allow-list of "
+                    "trusted redirect destinations.",
+        cwe="CWE-601", status="potential_candidate",
+        parameter=row["parameter"], payload=row["payload"],
+    ) for row in rows]
     summary = "Open redirect: {}/{} payloads redirected to an external host.".format(vulnerable, tested)
     if vulnerable:
         summary += " This site may allow attackers to redirect users to malicious pages."
     else:
         summary += " No open redirect found on the tested parameters."
     return ToolResult("open-redirect", "Open Redirect Checker", url, rows, summary,
-                      {"tested": tested, "vulnerable": vulnerable})
+                      {"tested": tested, "vulnerable": vulnerable},
+                      findings=findings)
 
 
 PLUGINS = [

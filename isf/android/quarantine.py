@@ -76,6 +76,20 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+MAX_META_BYTES = 1024 * 1024
+
+
+def _read_meta(meta_path: Path) -> dict[str, Any]:
+    """Read one quarantine metadata record, size-capped."""
+    if meta_path.stat().st_size > MAX_META_BYTES:
+        raise ValueError(
+            "Quarantine metadata exceeds the 1 MB limit: {}".format(meta_path))
+    data = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Quarantine metadata is not a JSON object")
+    return data
+
+
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -160,8 +174,8 @@ def list_quarantine(quarantine_dir: str | Path) -> list[dict[str, Any]]:
         if meta.is_symlink():
             continue
         try:
-            data = json.loads(meta.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+            data = _read_meta(meta)
+        except (json.JSONDecodeError, OSError, ValueError):
             continue
         if isinstance(data, dict) and "sha256" in data and "stored_name" in data:
             # A metadata file is analyst-controlled data: a crafted
@@ -187,7 +201,7 @@ def verify_quarantine(quarantine_dir: str | Path, stored_name: str) -> dict[str,
     meta_path = _meta_path(qdir, stored_name)
     if meta_path.is_symlink() or not meta_path.exists():
         raise FileNotFoundError("No quarantine record for: {}".format(stored_name))
-    record = json.loads(meta_path.read_text(encoding="utf-8"))
+    record = _read_meta(meta_path)
     stored = _stored_path(qdir, stored_name)
     if stored.is_symlink() or not stored.exists():
         return {"stored_name": stored_name, "expected_sha256": record.get("sha256", ""),
@@ -222,7 +236,7 @@ def restore_file(
     dest_dir = Path(destination)
     if dest_dir.is_symlink() or not dest_dir.is_dir():
         raise ValueError("Restore destination must be an existing directory: {}".format(destination))
-    record = json.loads(_meta_path(qdir, stored_name).read_text(encoding="utf-8"))
+    record = _read_meta(_meta_path(qdir, stored_name))
     dest = dest_dir / _safe_name(str(record.get("original_name", stored_name)))
     if dest.exists():
         raise ValueError("Restore refused: destination file already exists: {}".format(dest))

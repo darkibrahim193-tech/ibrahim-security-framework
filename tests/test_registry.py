@@ -1,7 +1,7 @@
 """Tests for the plugin registry and auto-discovery.
 
 No network calls. The registry is the source of truth for the menu
-and the CLI, so these tests guard the 41-tool contract.
+and the CLI, so these tests guard the 60-tool contract.
 """
 
 from isf.plugins import MENU_ORDER, Plugin, get_plugin, get_plugins
@@ -20,18 +20,26 @@ EXPECTED_SLUGS = {
     "rat-detect", "apk-analyze", "net-monitor",
     "c2-ioc", "device-audit", "forensic-log",
     "quarantine",
+    "adv-sqli", "adv-xss", "adv-csrf", "adv-idor", "adv-ssrf",
+    "adv-ssti", "adv-traversal", "adv-smuggling", "adv-misconfig",
+    "adv-api",
+    "spiderfoot", "subdomain-discovery", "dns-enum", "whois-intel",
+    "ip-intel", "email-intel", "ssl-discovery", "osint-report",
+    "osint-export",
 }
 
 EXPECTED_CATEGORIES = {
     "Network Scanner", "OSINT", "Web Utilities",
     "Security Utilities", "System Info",
     "Android Security & Malware Intelligence",
+    "Advanced Web Security",
+    "Advanced Information Gathering",
 }
 
 
-def test_exactly_41_tools_registered():
+def test_exactly_60_tools_registered():
     plugins = get_plugins()
-    assert len(plugins) == 41
+    assert len(plugins) == 60
 
 
 def test_all_expected_slugs_present():
@@ -54,7 +62,7 @@ def test_every_plugin_has_run_function_and_metadata():
 
 
 def test_menu_order_covers_every_slug_once():
-    assert len(MENU_ORDER) == 41
+    assert len(MENU_ORDER) == 60
     assert set(MENU_ORDER) == EXPECTED_SLUGS
 
 
@@ -85,6 +93,8 @@ def test_categories_appear_in_v4_order():
         "Network Scanner", "OSINT", "Web Utilities",
         "Security Utilities", "System Info",
         "Android Security & Malware Intelligence",
+        "Advanced Web Security",
+        "Advanced Information Gathering",
     ]
 
 

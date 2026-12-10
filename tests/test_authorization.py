@@ -89,6 +89,14 @@ AUTHORIZED_SLUGS = {
     "mac-lookup",
     # System Info: only the VPN check (it calls ip-api.com)
     "vpn-check",
+    # Advanced Web Security 42-51 (all contact the target)
+    "adv-sqli", "adv-xss", "adv-csrf", "adv-idor", "adv-ssrf",
+    "adv-ssti", "adv-traversal", "adv-smuggling", "adv-misconfig",
+    "adv-api",
+    # Advanced Information Gathering 53-59 (network tools; SpiderFoot
+    # run mode is gated inside the tool, import is a local file read)
+    "subdomain-discovery", "dns-enum", "whois-intel", "ip-intel",
+    "email-intel", "ssl-discovery", "osint-report",
 }
 
 LOCAL_SLUGS = {
@@ -96,6 +104,9 @@ LOCAL_SLUGS = {
     "sysinfo", "pass-audit", "dorking", "exif-analyze",
     "rat-detect", "apk-analyze", "net-monitor", "c2-ioc",
     "device-audit", "forensic-log", "quarantine",
+    # Local file tools (SpiderFoot import / export; run mode gated
+    # inside the SpiderFoot tool itself)
+    "spiderfoot", "osint-export",
 }
 
 

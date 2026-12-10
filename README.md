@@ -2,13 +2,13 @@
 
 <img src="logo.jpg" alt="DARK IBRAHIM Logo" width="400">
 
-# IBRAHIM SECURITY FRAMEWORK (ISF) v7.9.0 PREMIUM EDITION
+# IBRAHIM SECURITY FRAMEWORK (ISF) v8.0.0 PREMIUM EDITION
 
-**Terminal Cybersecurity Toolkit — 41 Tools, CLI + Menu, Reports**
+**Terminal Cybersecurity Toolkit — 60 Tools, CLI + Menu, Reports**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-7.9.0-red)
+![Version](https://img.shields.io/badge/version-8.0.0-red)
 ![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
 [![CI](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml)
 ![Role](https://img.shields.io/badge/role-Cyber%20Security%20Expert-orange)
@@ -27,16 +27,16 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What is ISF?
 
-**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 7.9.0 PREMIUM EDITION packs **41 fully working tools** across 6 categories into one clean menu — network scanning, OSINT, web utilities, security utilities, system info and Android Security & Malware Intelligence — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT report export, themes, menu search and a plugin system that discovers new tools automatically.
+**IBRAHIM SECURITY FRAMEWORK (ISF)** is a modular, terminal-based cybersecurity toolkit. Version 8.0.0 PREMIUM EDITION packs **60 fully working tools** across 8 categories into one clean menu — network scanning, OSINT, web utilities, security utilities, system info, Android Security & Malware Intelligence, Advanced Web Security and Advanced Information Gathering — with a red ASCII banner, the signature `DARK IBRAHIM@ISF` prompt, a full CLI mode (`isf --tool ...`), JSON/HTML/TXT/PDF/SARIF report export with CVSS/CWE findings and an evidence bundle, themes, menu search and a plugin system that discovers new tools automatically.
 
 > **Authorized testing only.** Use ISF only on systems you own or are authorized to test. DARK IBRAHIM is not responsible for any misuse.
 
 ## Features
 
-- **41 tools** in 6 categories (see the table below)
+- **60 tools** in 8 categories (see the table below)
 - **Interactive menu** with search/filter (`/text` or `search text`), `help` command and 3 themes (`dark`, `hacker`, `minimal`)
 - **CLI mode** — run any tool without the menu: `isf --tool port-scan -t example.com --ports 1-1000 --json`
-- **Report export** — save any result as JSON, HTML (dark theme) or TXT in `~/.isf/reports/` with a timestamped filename
+- **Report export** — save any result as JSON, HTML (dark theme), TXT, PDF, SARIF 2.1.0 or an evidence bundle in `~/.isf/reports/` with a timestamped filename; findings carry curated CVSS v3.1 scores and CWE mappings, evidence is redacted and SHA-256 indexed (see `docs/professional-reporting.md`)
 - **Plugin auto-discovery** — drop a module into `isf/plugins/` and it appears in the menu automatically
 - **Upgraded tools** — security header grading (A–F), full DNS + SPF/DMARC, crt.sh subdomains with wildcard detection, port scan with banner grabbing and progress bar, soft-404 filtering for the admin finder, `phonenumbers`-based phone info
 - **New tools** — Hash Identifier, JWT Decoder, WHOIS, Technology Detector, CORS Checker, Open Redirect Checker
@@ -44,7 +44,24 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, the connection is pinned to the validated IP address (Host header, TLS SNI and certificate check keep the original hostname), redirects are re-validated and re-pinned hop by hop, and responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 801 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 1185 automated tests (pytest) + GitHub Actions CI
+- **Quality Assurance (Phase 6)** — offline device self-check (`isf --self-check`: Python, dependencies, terminal, core modules, 60 tools, report rendering, SSRF/scope guards; one command on NetHunter/ARM64, no network), DNS-layer scope enforcement (subdomain/DNS names outside the declared scope are refused before the resolver is touched), full framework security audit fixes, CI matrix Python 3.9-3.13 with lint and tag ZIP packaging. See `docs/quality-assurance.md`.
+- **Framework Engine (Phase 5)** — scan profiles (`--profile quick|standard|deep`, custom `--profile-file` JSON), scope manager enforced at the fetch layer (`--scope-host`/`--scope-path`/`--scope-exclude-path`/`--scope-file`, request budget + rate limit; out-of-scope and redirect-leaving-scope refused before any network contact), local automation API (`--api`, 127.0.0.1 by default, token required on every endpoint), and local plugin management (`--plugin-list/info/enable/disable/run`, manifest + SHA-256, disabled plugins never imported, example plugin included disabled). See `docs/framework-engine.md`.
+- **Professional Reporting (Phase 4)** — one scan exports JSON/HTML/TXT/PDF/SARIF + evidence bundle from the same finding list; curated CVSS v3.1 + CWE per finding type, SARIF rules/results for CI, stdlib-only PDF with executive summary, redacted SHA-256 evidence index. See `docs/professional-reporting.md`.
+- **Advanced Web Security (Phase 2)** — API security + passive CSRF analysis and two-account IDOR/BOLA inside `vuln-scan` (`--advanced-web`, `--idor-url`/`--account-a`/`--account-b`), SSTI detection and advanced XSS analysis inside `sqli-xss` (`--advanced-web`). Authorization-gated, GET-only, candidate findings with evidence. See `docs/advanced-web.md`.
+- **Advanced Web Security pack v2.0.2 (tools 42-51)** — ten professional analyzers in their own menu category: SQLi, XSS, CSRF, IDOR/BOLA, SSRF, SSTI, Path Traversal, Smuggling Config, Misconfig and API Security. Detection only, authorization-gated, standard library only, with a local lab and self-test (`python3 web_security_self_test.py`). CLI: `isf --tool adv-sqli -t URL --authorize` (cookies via `--cookie`/`--second-cookie`). See `docs/advanced-web-security-pack.md`.
+- **Advanced Information Gathering (tools 52-60)** — nine deeper information-gathering tools in their own menu category: SpiderFoot Integration (import a JSON/CSV export or run an installed SpiderFoot), Subdomain Discovery (crt.sh + extended wordlist, wildcard detection, takeover candidate signals), DNS Enumeration (full record set, SPF/DMARC/DKIM/CAA, AXFR check on the zone's own nameservers), WHOIS Intelligence (age/expiry signals), IP Intelligence (reverse DNS, ASN/geo/hosting), Email Intelligence (MX/SPF/DMARC, disposable and role signals, Gravatar), SSL Certificate Discovery (SANs, TLS version/cipher, legacy-TLS and CT-log discovery), OSINT Report Generator (tools 53-58 aggregated) and JSON/HTML Export. CLI: `isf --tool dns-enum -t example.com --authorize`. See `docs/advanced-information-gathering.md`.
+
+## What's new in v8.0.0
+
+**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1185 automated tests. ISF stays completely free (MIT) through v8.0.8.
+
+- **Advanced Information Gathering (tools 52-60)** — SpiderFoot Integration, Subdomain Discovery, DNS Enumeration, WHOIS / IP / Email Intelligence, SSL Certificate Discovery, OSINT Report Generator and JSON/HTML Export.
+- **Advanced Web Security pack v2.0.2 (tools 42-51)** — SQLi, XSS, CSRF, IDOR/BOLA, SSRF, SSTI, Path Traversal, Smuggling Config, Misconfig and API Security analyzers. Detection only, authorization-gated.
+- **Core hardening** — every HTTP path through the SSRF guard with pinned connections, strict target validation, unified finding schema with evidence and confidence, one authorization gate on all active tools.
+- **Professional reporting** — CVSS v3.1 + CWE per finding, JSON / HTML / TXT / PDF / SARIF 2.1.0 / evidence bundle from one finding list, with redacted evidence.
+- **Framework engine** — scan profiles, scope manager enforced before any network contact, loopback token API mode, and local plugin management with manifest + SHA-256.
+- **Quality assurance** — offline `isf --self-check` device verification, DNS-layer scope enforcement, CI on Python 3.9-3.13.
 
 ## What's new in v7.9.0
 
@@ -57,7 +74,7 @@ Six new ethical power tools (38 total, Exit is now 39) plus three network tools 
 - **SQLi / XSS Checker** (`sqli-xss`, menu 24): professional upgrade — Web Input Discovery and SQL Injection Assessment Engine. Discovers GET query parameters (duplicates preserved), HTML forms (GET + POST, same host only) and JSON inputs; assesses with DB-error patterns, baseline comparison, boolean differential analysis and measured response-time anomalies (no SLEEP()/BENCHMARK() payload is ever sent). Same-host scope enforcement, explicit authorization, 0.3s rate limiting, max 60 requests per scan, coverage reporting (discovered / assessed / skipped / failed, coverage %), and JSON/HTML/TXT reports with confidence (0-100) and Medium severity at most. Findings are reported as POTENTIAL CANDIDATE with confidence scoring. See `docs/sqli-xss.md` and the report examples in `docs/sqli-xss-examples/`.
 - **Password Strength & Hash Audit** (`pass-audit`): fully offline entropy/strength estimate and a dictionary check of your own hash against the built-in common-password list. Your password is never printed in full and nothing leaves the machine.
 
-Tools are numbered 01-41 in menu order, sequentially by category: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41 (Exit is 42).
+Tools are numbered 01-60 in menu order, sequentially by category: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41, Advanced Web Security 42-51, Advanced Information Gathering 52-60 (Exit is 61).
 
 - **Port Scanner: protocol-aware banner grabbing**: open ports now report a real banner per protocol — HTTP sends a minimal HEAD (limited GET only when HEAD gives nothing, reads capped at 4 KB), HTTPS does a TLS handshake with certificate verification ON (TLS version + certificate subject/issuer/expiry extracted; a bad cert is rejected, a local CA can be trusted with `--cafile`), SSH reads the server identification line, FTP/SMTP/POP3/IMAP read the server greeting, other ports keep the passive read. Every port shows a banner status (Banner Retrieved / No Banner Returned / Timeout / Protocol Mismatch / Connection Closed) plus Protocol and Response Status columns, and the summary counts are unchanged. An empty banner is never treated as proof of insecurity. Timeouts are configurable (`--connect-timeout`, `--read-timeout`).
 
@@ -141,8 +158,27 @@ Tools are numbered 01-41 in menu order, sequentially by category: Network Scanne
 | 39 | Android Device Security Audit | Android Security & Malware Intelligence | Device posture from a supplied JSON report |
 | 40 | Android Forensic Log Analysis | Android Security & Malware Intelligence | Suspicious events, timeline, evidence metadata |
 | 41 | Malware Sample Quarantine | Android Security & Malware Intelligence | Safe sample isolation (copy, SHA-256 verified) |
+| 42 | SQLi Analyzer | Advanced Web Security | Error, boolean and time-based SQL injection analysis (time confirmed twice with control) |
+| 43 | XSS Analyzer | Advanced Web Security | Reflected context-aware, stored re-fetch and DOM source-to-sink analysis |
+| 44 | CSRF Checker | Advanced Web Security | Missing form tokens, SameSite flags, state change over GET |
+| 45 | IDOR/BOLA Checker | Advanced Web Security | Two-account comparison + unauthenticated access test |
+| 46 | SSRF Detector | Advanced Web Security | Error-leak/behaviour analysis, optional out-of-band callback |
+| 47 | SSTI Detector | Advanced Web Security | Arithmetic canaries + template engine fingerprinting |
+| 48 | Path Traversal | Advanced Web Security | Encoded/double-encoded/null-byte variants, harmless markers |
+| 49 | Smuggling Config | Advanced Web Security | Proxy chain, CL/TE leniency signals, HTTP/2 downgrade exposure |
+| 50 | Misconfig Scanner | Advanced Web Security | Headers, cookies, CORS, methods, banners, exposed files, debug pages |
+| 51 | API Security | Advanced Web Security | OpenAPI, auth gaps, data exposure, GraphQL introspection, rate limiting |
+| 52 | SpiderFoot Integration | Advanced Information Gathering | Import a SpiderFoot JSON/CSV export, or run an installed SpiderFoot on an authorized target |
+| 53 | Subdomain Discovery | Advanced Information Gathering | crt.sh + extended wordlist, A/AAAA/CNAME validation, wildcard detection, takeover candidates |
+| 54 | DNS Enumeration | Advanced Information Gathering | A/AAAA/MX/NS/TXT/SOA/CAA/SRV, SPF/DMARC/DKIM, AXFR check on the zone's own NS |
+| 55 | WHOIS Intelligence | Advanced Information Gathering | Registrar, status, nameservers, domain age, expiry countdown, recent-registration signal |
+| 56 | IP Intelligence | Advanced Information Gathering | Resolution, reverse DNS, ASN/geo/hosting per address |
+| 57 | Email Intelligence | Advanced Information Gathering | MX/SPF/DMARC posture, disposable and role signals, Gravatar existence |
+| 58 | SSL Certificate Discovery | Advanced Information Gathering | Certificate, SANs, issuer, expiry, TLS version/cipher, legacy-TLS + CT-log discovery |
+| 59 | OSINT Report Generator | Advanced Information Gathering | Tools 53-58 (or a --modules subset) aggregated into one report |
+| 60 | JSON / HTML Export | Advanced Information Gathering | Export a saved report JSON to JSON/HTML, escaped and redacted |
 
-**System command:** `42` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
+**System command:** `61` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
 
 ## Installation
 
@@ -185,7 +221,47 @@ isf
 
 > Do **not** use `pip install --break-system-packages` — it can break your system Python. The virtual environment above is the supported method. If your system Python refuses `python3 -m venv`, install the venv package for your distro first (`sudo apt install python3-venv` on Kali/Debian, `sudo pacman -S python-virtualenv` on Arch).
 
-### Termux / Kali NetHunter rootless (Android, ARM64)
+### Kali NetHunter rootless (Android, ARM64)
+
+NetHunter is a Kali environment, so it uses `apt` — there is no
+`pkg` command in NetHunter.
+
+```bash
+apt update
+```
+
+```bash
+apt install -y python3 python3-venv git
+```
+
+Then clone and install ISF in a virtual environment, exactly as
+in the recommended install above:
+
+```bash
+git clone https://github.com/darkibrahim193-tech/ibrahim-security-framework.git
+```
+
+```bash
+cd ibrahim-security-framework
+```
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+source .venv/bin/activate
+```
+
+```bash
+pip install -r requirements.txt
+```
+
+```bash
+python3 main.py
+```
+
+### Termux (Android, ARM64)
 
 ```bash
 pkg install python git
@@ -236,7 +312,7 @@ Python 3.9 or newer is required.
 | Debian-based Linux (x86_64) | Supported — same install |
 | Arch Linux (x86_64) | Supported — same install |
 | Termux on Android (ARM64/aarch64) | Supported — see the Termux section |
-| Kali NetHunter rootless (Android) | Supported — DNS Lookup uses the public-resolver fallback |
+| Kali NetHunter rootless (Android) | Supported — apt install above; DNS Lookup uses the public-resolver fallback |
 | Linux x86_64 (other distros) | Supported — same install |
 | Windows | Supported — see the Windows section |
 
@@ -257,7 +333,7 @@ pip install PyYAML phonenumbers
 python3 main.py
 ```
 
-Pick a tool number (01–41, 42 to exit), enter the target when asked, and press Enter to return to the menu. After a scan you are asked `Save report? (j/h/t/n)` — `j` = JSON, `h` = HTML, `t` = TXT, `n` = no. Reports are saved in `~/.isf/reports/`.
+Pick a tool number (01–60, 61 to exit), enter the target when asked, and press Enter to return to the menu. After a scan you are asked `Save report? (j/h/t/p/s/e/n)` — `j` = JSON, `h` = HTML, `t` = TXT, `p` = PDF, `s` = SARIF, `e` = evidence bundle, `n` = no. Reports are saved in `~/.isf/reports/`.
 
 Menu shortcuts: `/text` or `search text` filters the menu, `help` shows help, `theme hacker` changes the theme, `q` quits.
 
@@ -284,6 +360,12 @@ isf --tool c2-ioc -t evil.example.com --ioc-file my-iocs.json
 isf --tool device-audit --file device.json
 isf --tool forensic-log --file logcat.txt
 isf --tool quarantine --file sample.apk --mode quarantine --quarantine-dir ./quarantine
+isf --tool adv-sqli -t "https://example.com/search?q=1" --authorize
+isf --tool subdomain-discovery -t example.com --authorize
+isf --tool dns-enum -t example.com --authorize
+isf --tool osint-report -t example.com --modules dns,whois,ssl --authorize
+isf --tool spiderfoot --file export.json
+isf --tool osint-export --file report.json --mode both
 ```
 
 ## Configuration
@@ -304,14 +386,16 @@ Run history is kept in `~/.isf/history.log` and the session log in `~/.isf/isf.l
 ## Project Structure
 
 ```
-ISF-v7.8.0/
+ISF-v8.0.0/
 ├── main.py                 # Shim: `python3 main.py` still works
+├── web_security_self_test.py # Advanced Web Security pack lab self-test
+├── docs/                   # Guides (advanced web, Android, engine, QA, ...)
 ├── pyproject.toml          # pip install . -> global `isf` command
 ├── requirements.txt
 ├── requirements-dev.txt    # pytest + coverage (development only)
 ├── logo.jpg
 ├── isf/
-│   ├── __init__.py         # VERSION = "7.9.0"
+│   ├── __init__.py         # VERSION = "8.0.0"
 │   ├── __main__.py
 │   ├── main.py             # Menu + CLI entry point
 │   ├── core/
@@ -329,16 +413,22 @@ ISF-v7.8.0/
 │   │   ├── forensic_log.py # Log analysis + evidence metadata
 │   │   ├── quarantine.py   # Safe sample isolation
 │   │   └── data/default_iocs.json
-│   └── plugins/
-│       ├── __init__.py     # Registry + auto-discovery
-│       ├── network.py      # Ping, port scan, DNS, header analyzer
-│       ├── osint.py        # IP tracker, my IP, phone, username
-│       ├── web.py          # URL scan, admin finder, subdomains, SSL
-│       ├── security.py     # Hashes, password, Base64, MAC, hash-id, JWT
-│       ├── system.py       # System info, VPN check
-│       ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
-│       └── android.py      # 7 Android tools (menu numbers 35-41)
-├── tests/                  # pytest test suite (801 tests)
+│   ├── plugins/
+│   │   ├── __init__.py     # Registry + auto-discovery
+│   │   ├── network.py      # Ping, port scan, DNS, header analyzer
+│   │   ├── osint.py        # IP tracker, my IP, phone, username
+│   │   ├── web.py          # URL scan, admin finder, subdomains, SSL
+│   │   ├── security.py     # Hashes, password, Base64, MAC, hash-id, JWT
+│   │   ├── system.py       # System info, VPN check
+│   │   ├── new_tools.py    # WHOIS, tech detector, CORS, open redirect
+│   │   ├── ethical_tools.py # Vuln scanner, dorking, EXIF, SQLi/XSS, pass audit
+│   │   ├── sqli_engine.py  # SQLi/XSS assessment engine (menu 24)
+│   │   ├── advanced_web.py # Phase 2 API/IDOR/SSTI/CSRF/XSS engine
+│   │   ├── android.py      # 7 Android tools (menu numbers 35-41)
+│   │   ├── web_security_tools.py # Advanced Web Security tools 42-51
+│   │   └── info_gathering.py # Advanced Information Gathering tools 52-60
+│   └── web_security/       # Advanced Web Security pack engine + lab
+├── tests/                  # pytest test suite (1185 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -366,7 +456,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-801 automated tests — the suite runs fully offline, no network access needed.
+1185 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 

@@ -1,4 +1,4 @@
-DARK IBRAHIM - IBRAHIM SECURITY FRAMEWORK (ISF) v7.9.0
+DARK IBRAHIM - IBRAHIM SECURITY FRAMEWORK (ISF) v8.0.0
 ============================================================
 Tool    : SQLi / XSS Checker
 Target  : http://127.0.0.1:45767/clean?q=1

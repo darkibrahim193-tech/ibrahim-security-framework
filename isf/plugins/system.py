@@ -10,7 +10,7 @@ import sys
 from typing import Optional
 
 from isf.core.report import ToolResult
-from isf.core.utils import get_public_ip, ip_api_lookup_detailed
+from isf.core.utils import escape_markup, get_public_ip, ip_api_lookup_detailed
 from isf.plugins import Plugin, ToolContext
 
 
@@ -39,7 +39,7 @@ def run_sysinfo(ctx: ToolContext) -> Optional[ToolResult]:
 
 def run_vpn_check(ctx: ToolContext) -> Optional[ToolResult]:
     """[25] Basic VPN / proxy check via public IP and ISP data."""
-    if not ctx.confirm_authorization("your own public IP (lookup via ipwho.is / ip-api.com)"):
+    if not ctx.require_authorization("your own public IP (lookup via ipwho.is / ip-api.com)"):
         return None
     ctx.console.print("[cyan][*] Fetching public IP ...[/cyan]")
     public_ip = get_public_ip()
@@ -53,7 +53,7 @@ def run_vpn_check(ctx: ToolContext) -> Optional[ToolResult]:
         error = result["error"] or {}
         ctx.console.print(
             "[red][!] Lookup failed: {}[/red]".format(
-                error.get("detail", "unknown error"))
+                escape_markup(error.get("detail", "unknown error")))
         )
         return None
     has_flags = ("hosting" in data) or ("proxy" in data)

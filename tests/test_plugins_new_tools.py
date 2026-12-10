@@ -57,16 +57,16 @@ def test_valid_whois_server_rejects_literal_ips(monkeypatch):
 
 def test_valid_whois_server_accepts_public_hostname(monkeypatch):
     monkeypatch.setattr(
-        "isf.plugins.new_tools.resolve_hostname",
-        lambda host, timeout=5.0: ["93.184.216.34"],
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
     )
     assert _valid_whois_server("whois.verisign-grs.com") is True
 
 
 def test_valid_whois_server_rejects_private_resolution(monkeypatch):
     monkeypatch.setattr(
-        "isf.plugins.new_tools.resolve_hostname",
-        lambda host, timeout=5.0: ["10.0.0.5"],
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["10.0.0.5"], ""),
     )
     assert _valid_whois_server("whois.internal.example") is False
 
@@ -89,8 +89,8 @@ def test_whois_follows_valid_referral(monkeypatch):
         lambda server, query, timeout=10: _whois_reply(server, query),
     )
     monkeypatch.setattr(
-        "isf.plugins.new_tools.resolve_hostname",
-        lambda host, timeout=5.0: ["93.184.216.34"],
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
     )
     ctx = make_ctx(target="example.com")
     result = run_whois(ctx)
@@ -176,7 +176,7 @@ def test_tech_detect_blocked_by_ssrf(monkeypatch):
 
 
 @pytest.mark.parametrize("acao,acac,expected", [
-    ("*", "true", "VULNERABLE"),            # wildcard + credentials
+    ("*", "true", "RISKY"),                 # wildcard + credentials (browsers block credentialed reads)
     ("https://evil.example.com", "true", "VULNERABLE"),  # reflected + creds
     ("HTTPS://EVIL.EXAMPLE.COM", "True", "VULNERABLE"),  # case-insensitive
     ("https://evil.example.com", None, "RISKY"),         # reflected, no creds

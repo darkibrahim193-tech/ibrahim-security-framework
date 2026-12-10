@@ -1,17 +1,18 @@
-"""ISF Android Security & Malware Intelligence (v7.9.0).
+"""ISF Android Security & Malware Intelligence (v8.0.0).
 
 Seven defensive tools, built on the independent engines in
-``isf/android/``. Everything here is static, offline analysis of
-files the user supplies — an APK, a log file, a connection list, a
-device report, or a suspicious sample. Nothing executes code,
-contacts a device, or opens a network connection.
+``isf/android/``. Analysis is static and offline over files the
+user supplies — an APK, a log file, a connection list, a device
+report, or a suspicious sample. Nothing executes code. The one
+device-touching path is device-audit --adb: fixed read-only queries
+on the user's own device after explicit ownership confirmation.
 
 Tools:
   rat-detect    RAT / spyware behaviour indicators in an APK
   apk-analyze           APK manifest, permissions, certificate, integrity
   net-monitor   Suspicious connections and DNS indicators
   c2-ioc                Command-and-control IOC matching
-  device-audit  Device security posture from a supplied report
+  device-audit  Device posture from a report, or own-device ADB audit
   forensic-log  Forensic log analysis with evidence metadata
   quarantine    Safe sample isolation (copy, never execute)
 
@@ -25,14 +26,42 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from isf.android import apk_analyze, c2_ioc, device_audit, forensic_log, net_monitor, quarantine, rat_detect
+from isf.android import adb_audit, apk_analyze, c2_ioc, device_audit, forensic_log, net_monitor, quarantine, rat_detect
 from isf.core.report import ToolResult
+from isf.core.utils import escape_markup
 from isf.plugins import Plugin, ToolContext
 
 logger = logging.getLogger("isf")
 
 CATEGORY = "Android Security & Malware Intelligence"
-DEFAULT_QUARANTINE_DIR = str(Path.home() / ".isf" / "quarantine")
+
+
+def _default_quarantine_dir() -> str:
+    """``~/.isf/quarantine``, falling back to ``./.isf/quarantine``.
+
+    ``Path.home()`` can raise ``RuntimeError`` when no home directory
+    can be determined; that must not kill ISF at import time.
+    """
+    try:
+        return str(Path.home() / ".isf" / "quarantine")
+    except (RuntimeError, OSError):
+        return str(Path.cwd() / ".isf" / "quarantine")
+
+
+DEFAULT_QUARANTINE_DIR = _default_quarantine_dir()
+
+
+def _prompt(prompt: str) -> Optional[str]:
+    """Ask a menu question; None on EOF / Ctrl-C (clean cancel).
+
+    Raw ``input()`` raised ``EOFError``/``KeyboardInterrupt`` out of
+    the tool when stdin closed mid-question. Callers treat None as
+    "cancelled" and return a clean result instead of a traceback.
+    """
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
 
 
 def _input_file(ctx: ToolContext, prompt: str) -> Optional[str]:
@@ -60,7 +89,7 @@ def run_rat_detect(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         apk = apk_analyze.analyze_apk(apk_path)
     except (FileNotFoundError, ValueError) as exc:
-        ctx.console.print("[red][!] APK analysis failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] APK analysis failed: {}[/red]".format(escape_markup(exc)))
         return None
     manifest = apk.get("manifest") or {}
     components = (
@@ -128,7 +157,7 @@ def run_apk_analyze(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         apk = apk_analyze.analyze_apk(apk_path)
     except (FileNotFoundError, ValueError) as exc:
-        ctx.console.print("[red][!] APK analysis failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] APK analysis failed: {}[/red]".format(escape_markup(exc)))
         return None
     manifest = apk.get("manifest") or {}
     classified = apk.get("permission_classification", {})
@@ -152,6 +181,20 @@ def run_apk_analyze(ctx: ToolContext) -> Optional[ToolResult]:
         ("Certificate files", ", ".join(apk["cert_files"]) or "none"),
         ("Signature", _signature_text(apk)),
         ("Signer", _signer_text(apk)),
+        ("Signers", str((apk.get("signature") or {}).get("signer_count", 0))),
+        ("Signer history", "; ".join(
+            c.get("subject", "") for c in
+            (apk.get("signature") or {}).get("signer_history", [])) or "none"),
+        ("Exported unprotected", str(
+            (apk.get("manifest_deep") or {}).get(
+                "unprotected_exported_count", 0))),
+        ("Browsable deep links", str(
+            (apk.get("manifest_deep") or {}).get(
+                "browsable_deep_link_count", 0))),
+        ("Permission combinations", "; ".join(
+            c["title"] for c in
+            (apk.get("manifest_deep") or {}).get(
+                "permission_combinations", [])) or "none"),
         ("Risk score", "{}/100 (Grade {})".format(apk["score"], apk["grade"])),
         ("Verdict", apk["verdict"]),
     ])
@@ -163,7 +206,8 @@ def run_apk_analyze(ctx: ToolContext) -> Optional[ToolResult]:
                    (apk.get("signature") or {}).get("status", "UNSIGNED")))
     return ToolResult("apk-analyze", "APK Security Analysis", apk_path, rows,
                       summary, {"score": apk["score"], "sha256": apk["sha256"],
-                      "signature": apk.get("signature")})
+                      "signature": apk.get("signature")},
+                      findings=list(apk.get("findings_unified") or []))
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +223,12 @@ def run_net_monitor(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] No input entered.[/red]")
         return None
     source = str(source)
+    # An explicit --file that does not exist is a typo, not a
+    # connection string to analyse as CLEAN.
+    if ctx.options.get("file") and not Path(source).exists():
+        ctx.console.print(
+            "[red][!] File not found: {}[/red]".format(escape_markup(source)))
+        return None
     try:
         if Path(source).exists():
             connections = net_monitor.load_connections_file(source)
@@ -188,7 +238,7 @@ def run_net_monitor(ctx: ToolContext) -> Optional[ToolResult]:
             result = net_monitor.analyze_connections([source])
             target = source
     except (FileNotFoundError, ValueError, TypeError) as exc:
-        ctx.console.print("[red][!] Network analysis failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Network analysis failed: {}[/red]".format(escape_markup(exc)))
         return None
     rows = _label_rows([
         ("Input", target),
@@ -217,10 +267,10 @@ def run_c2_ioc(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         rules, warnings = c2_ioc.load_rules(rules_path)
     except (FileNotFoundError, ValueError) as exc:
-        ctx.console.print("[red][!] IOC rules failed to load: {}[/red]".format(exc))
+        ctx.console.print("[red][!] IOC rules failed to load: {}[/red]".format(escape_markup(exc)))
         return None
     for warning in warnings:
-        ctx.console.print("[yellow][!] {}[/yellow]".format(warning))
+        ctx.console.print("[yellow][!] {}[/yellow]".format(escape_markup(warning)))
     source = ctx.options.get("file") or ctx.target
     if not source:
         source = ctx.ask("\n[?] Enter an observable (domain, IP, hash or URL): ", key="file")
@@ -248,7 +298,7 @@ def run_c2_ioc(ctx: ToolContext) -> Optional[ToolResult]:
         else:
             observables = [source]
     except (ValueError, OSError) as exc:
-        ctx.console.print("[red][!] Could not read observables: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Could not read observables: {}[/red]".format(escape_markup(exc)))
         return None
     if not observables:
         ctx.console.print("[red][!] No observables to check.[/red]")
@@ -277,8 +327,101 @@ def run_c2_ioc(ctx: ToolContext) -> Optional[ToolResult]:
 # 5. Android Device Security Auditor
 # ---------------------------------------------------------------------------
 
+def _run_adb_audit(ctx: ToolContext) -> Optional[ToolResult]:
+    """Read-only ADB audit of the user's OWN device (Phase 3).
+
+    Ownership is confirmed before any adb command runs: in the menu
+    the user types an explicit confirmation and picks the serial;
+    in CLI mode --authorize is the confirmation.  Declining runs
+    zero adb commands.
+    """
+    serial = ctx.options.get("adb_serial") or None
+    tcp_target = ctx.options.get("adb_tcp") or None
+    if ctx.interactive:
+        ctx.console.print(
+            "[yellow]ADB audit runs read-only checks on your OWN "
+            "device only.[/yellow]")
+        answer = _prompt(
+            "Confirm this is your own device and you authorize the "
+            "read-only audit? (yes/no): ")
+        answer = (answer or "").lower()
+        if answer not in ("yes", "y"):
+            ctx.console.print("[red][!] Ownership not confirmed; "
+                              "no ADB command ran.[/red]")
+            return None
+        if not serial and not tcp_target:
+            listing = adb_audit.list_devices()
+            devices = listing.get("devices", [])
+            if listing.get("status") == "ok" and len(devices) > 1:
+                for index, device in enumerate(devices, 1):
+                    ctx.console.print("  {}. {} [{}] {}".format(
+                        index, escape_markup(device["serial"]),
+                        escape_markup(device["state"]),
+                        escape_markup(device["model"])))
+                pick = _prompt("Pick your device number: ") or ""
+                if not pick.isdigit() or not 1 <= int(pick) <= len(devices):
+                    ctx.console.print("[red][!] No device picked; "
+                                      "audit cancelled.[/red]")
+                    return None
+                serial = devices[int(pick) - 1]["serial"]
+        confirmed = True
+    else:
+        confirmed = bool(ctx.options.get("authorize"))
+        if not confirmed:
+            ctx.console.print(
+                "[red][!] ADB audit needs --authorize to confirm the "
+                "device is your own. No ADB command ran.[/red]")
+            return None
+    result = adb_audit.audit_own_device(
+        confirmed, serial=serial, tcp_target=tcp_target)
+    device = result.get("device", {})
+    rows = _label_rows([
+        ("ADB audit status", result["status"]),
+        ("Device (masked)", device.get("serial_masked", "-")),
+        ("Model", "{} {}".format(device.get("manufacturer", ""),
+                                 device.get("model", "")).strip() or "-"),
+        ("Android", "{} (SDK {}, patch {})".format(
+            device.get("android_version") or "-",
+            device.get("sdk_level") or "-",
+            device.get("security_patch") or "-")),
+        ("Installed packages", str(result.get("package_count")
+                                   if result.get("package_count") is not None
+                                   else "-")),
+        ("Risk score", "{}/100 (Grade {})".format(result["score"],
+                                                  result["grade"])),
+        ("Verdict", result["verdict"]),
+    ])
+    if result.get("reason"):
+        rows.append({"label": "Note", "value": result["reason"]})
+    for check in result.get("checks", []):
+        rows.append({"label": "{} [{}]".format(check["check"],
+                                               check["status"]),
+                     "value": check["detail"]})
+    summary = ("ADB audit of your own device ({}): status {}, risk "
+               "{}/100 ({}). Read-only checks only; serial masked in "
+               "reports.".format(device.get("serial_masked", "-"),
+                                 result["status"], result["score"],
+                                 result["verdict"]))
+    target = device.get("serial_masked") or "adb-device"
+    return ToolResult("device-audit", "Android Device Security Audit",
+                      target, rows, summary,
+                      {"score": result["score"], "adb_audit": result},
+                      findings=list(result.get("findings") or []))
+
+
 def run_device_audit(ctx: ToolContext) -> Optional[ToolResult]:
-    """[30] Audit device security posture from a supplied JSON report."""
+    """[30] Audit device posture: supplied JSON report, or --adb own device."""
+    if ctx.options.get("adb"):
+        return _run_adb_audit(ctx)
+    if ctx.interactive and not (ctx.options.get("file") or ctx.target):
+        mode = _prompt(
+            "\n[?] Audit source — 1) device report JSON  "
+            "2) my own device via ADB (read-only): ")
+        if mode is None:
+            ctx.console.print("[yellow][!] Cancelled.[/yellow]")
+            return None
+        if mode == "2":
+            return _run_adb_audit(ctx)
     report_path = _input_file(ctx, "\n[?] Enter device report JSON path: ")
     if not report_path:
         ctx.console.print("[red][!] No report path entered.[/red]")
@@ -287,7 +430,7 @@ def run_device_audit(ctx: ToolContext) -> Optional[ToolResult]:
         data = device_audit.load_device_report(report_path)
         result = device_audit.audit_device(data)
     except (FileNotFoundError, ValueError, TypeError) as exc:
-        ctx.console.print("[red][!] Device audit failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Device audit failed: {}[/red]".format(escape_markup(exc)))
         return None
     rows = _label_rows([
         ("Report", report_path),
@@ -320,7 +463,7 @@ def run_forensic_log(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         result = forensic_log.analyze_log_file(log_path)
     except (FileNotFoundError, ValueError, TypeError) as exc:
-        ctx.console.print("[red][!] Log analysis failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Log analysis failed: {}[/red]".format(escape_markup(exc)))
         return None
     evidence = result["evidence"]
     rows = _label_rows([
@@ -355,7 +498,7 @@ def run_quarantine(ctx: ToolContext) -> Optional[ToolResult]:
     mode = str(ctx.options.get("mode") or "quarantine").strip().lower()
     qdir = str(ctx.options.get("quarantine_dir") or DEFAULT_QUARANTINE_DIR)
     if mode not in ("quarantine", "list", "verify", "restore"):
-        ctx.console.print("[red][!] Unknown quarantine mode {!r}. Use: quarantine, list, verify, restore.[/red]".format(mode))
+        ctx.console.print("[red][!] Unknown quarantine mode {!r}. Use: quarantine, list, verify, restore.[/red]".format(escape_markup(mode)))
         return None
     try:
         if mode == "list":
@@ -408,8 +551,14 @@ def run_quarantine(ctx: ToolContext) -> Optional[ToolResult]:
             return None
         move = False
         if ctx.interactive:
-            answer = input("Move the original into quarantine instead of copying? (y/n): ").strip().lower()
-            move = answer in ("y", "yes")
+            answer = _prompt(
+                "Move the original into quarantine instead of "
+                "copying? (y/n): ")
+            if answer is None:
+                ctx.console.print("[yellow][!] Cancelled; nothing "
+                                  "was quarantined.[/yellow]")
+                return None
+            move = answer.lower() in ("y", "yes")
         record = quarantine.quarantine_file(sample, qdir, move=move)
         rows = _label_rows([
             ("Original", record["original_path"]),
@@ -423,7 +572,7 @@ def run_quarantine(ctx: ToolContext) -> Optional[ToolResult]:
                           "Sample quarantined as {} (SHA-256 verified, never executed).".format(record["stored_name"]),
                           {"record": record})
     except (FileNotFoundError, ValueError, OSError) as exc:
-        ctx.console.print("[red][!] Quarantine failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Quarantine failed: {}[/red]".format(escape_markup(exc)))
         return None
 
 
@@ -441,8 +590,10 @@ PLUGINS = [
            "Match observables against configurable C2 IOC rules.",
            run_c2_ioc, ["-t/--target", "--file", "--ioc-file"]),
     Plugin("device-audit", "Android Device Security Audit", CATEGORY,
-           "Audit device posture from a supplied JSON report.",
-           run_device_audit, ["-t/--target", "--file"]),
+           "Audit device posture from a JSON report, or read-only ADB "
+           "audit of your own device (--adb).",
+           run_device_audit, ["-t/--target", "--file", "--adb",
+                              "--adb-serial", "--adb-tcp"]),
     Plugin("forensic-log", "Android Forensic Log Analysis", CATEGORY,
            "Analyse logs: suspicious events, timeline, evidence metadata.",
            run_forensic_log, ["-t/--target", "--file"]),

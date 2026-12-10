@@ -170,9 +170,11 @@ class TestCorsVerdicts:
         verdict, _ = check_cors(self.ORIGIN, "true", self.ORIGIN)
         assert verdict == "VULNERABLE"
 
-    def test_wildcard_with_credentials_is_vulnerable(self):
+    def test_wildcard_with_credentials_is_risky_not_vulnerable(self):
+        # Browsers refuse credentialed reads with a wildcard origin,
+        # so this is a misconfiguration, not a confirmed leak.
         verdict, _ = check_cors("*", "true", self.ORIGIN)
-        assert verdict == "VULNERABLE"
+        assert verdict == "RISKY"
 
     def test_reflected_origin_without_credentials_is_risky(self):
         verdict, _ = check_cors(self.ORIGIN, None, self.ORIGIN)

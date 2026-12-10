@@ -44,3 +44,4 @@ reports/
 *.swo
 .DS_Store
 Thumbs.db
+.ruff_cache/

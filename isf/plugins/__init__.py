@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 from rich.console import Console
 
 from isf.core.report import ToolResult
+from isf.core.utils import escape_markup
 
 # Plain named logger (no handler attached here): isf.main attaches the
 # file handler via setup_logger(); until then warnings go to stderr.
@@ -34,11 +35,14 @@ CATEGORY_ORDER = (
     "Security Utilities",
     "System Info",
     "Android Security & Malware Intelligence",
+    "Advanced Web Security",
+    "Advanced Information Gathering",
 )
 
-# Menu order, sequential 01-41 by category: each tool sits in its own
-# category box in number order, so the menu reads 01-42 top to bottom
-# (Exit is 42). Slugs are stable - only the numbers changed.
+# Menu order, sequential 01-60 by category: each tool sits in its own
+# category box in number order, so the menu reads 01-60 top to bottom
+# (Exit is 61). Tools 01-51 keep their numbers; the Advanced
+# Information Gathering category adds tools 52-60. Slugs are stable.
 MENU_ORDER = (
     # Network Scanner 01-07
     "ip-ping", "port-scan", "dns-lookup", "header-analyzer",
@@ -59,6 +63,14 @@ MENU_ORDER = (
     "rat-detect", "apk-analyze", "net-monitor",
     "c2-ioc", "device-audit", "forensic-log",
     "quarantine",
+    # Advanced Web Security 42-51
+    "adv-sqli", "adv-xss", "adv-csrf", "adv-idor", "adv-ssrf",
+    "adv-ssti", "adv-traversal", "adv-smuggling", "adv-misconfig",
+    "adv-api",
+    # Advanced Information Gathering 52-60
+    "spiderfoot", "subdomain-discovery", "dns-enum", "whois-intel",
+    "ip-intel", "email-intel", "ssl-discovery", "osint-report",
+    "osint-export",
 )
 
 
@@ -142,11 +154,14 @@ class ToolContext:
         ``confirm_authorization``). Callers must return None
         immediately when this is False, before any network request.
         """
+        if self.options.get("_authorization_confirmed"):
+            return True
         if not self.confirm_authorization(target):
             return False
         label = (target or "").strip() or "this target"
         self.console.print(
-            "[green][+] Authorization confirmed for {}.[/green]".format(label)
+            "[green][+] Authorization confirmed for {}.[/green]".format(
+                escape_markup(label))
         )
         return True
 
@@ -161,7 +176,7 @@ class ToolContext:
             return value
         hint = " (example: {})".format(cli_hint) if cli_hint else ""
         self.console.print(
-            "[red][!] A value is required{}.[/red]".format(hint)
+            "[red][!] A value is required{}.[/red]".format(escape_markup(hint))
         )
         return None
 
@@ -192,6 +207,15 @@ class Plugin:
 
 REGISTRY: dict[str, Plugin] = {}
 
+# Modules already folded into REGISTRY, keyed by (module name,
+# module object). discover() runs on every get_plugins() /
+# get_plugin() call; without this, each call re-walked every
+# module and logged 41 "Duplicate plugin slug" warnings.
+_DISCOVERED: set = set()
+# Import failures already warned about, so a broken module warns
+# once per process instead of on every discovery call.
+_WARNED_FAILURES: set = set()
+
 
 def register(plugin: Plugin) -> Plugin:
     """Add a plugin to the registry (slugs must be unique)."""
@@ -216,11 +240,18 @@ def discover() -> dict[str, Plugin]:
         try:
             module = importlib.import_module(module_name)
         except Exception as exc:
-            logger.warning(
-                "Plugin module %s failed to load and was skipped: %s: %s",
-                module_name, type(exc).__name__, exc,
-            )
+            failure_key = (module_name, type(exc).__name__)
+            if failure_key not in _WARNED_FAILURES:
+                _WARNED_FAILURES.add(failure_key)
+                logger.warning(
+                    "Plugin module %s failed to load and was skipped: %s: %s",
+                    module_name, type(exc).__name__, exc,
+                )
             continue
+        module_key = (module_name, module)
+        if module_key in _DISCOVERED:
+            continue
+        _DISCOVERED.add(module_key)
         for plugin in getattr(module, "PLUGINS", []):
             if plugin.slug in REGISTRY:
                 logger.warning(
@@ -236,8 +267,8 @@ def get_plugins() -> list[Plugin]:
     """Return all registered plugins, in menu order (MENU_ORDER).
 
     MENU_ORDER is the single source of order: it lists the tools in
-    display order, numbered 01-41 sequentially by category (Exit is
-    42). Category order is only a tiebreaker for a slug missing
+    display order, numbered 01-60 sequentially by category (Exit is
+    61). Category order is only a tiebreaker for a slug missing
     from MENU_ORDER. The menu groups tools by category itself, so
     tools of one category need not be adjacent in this list.
     """

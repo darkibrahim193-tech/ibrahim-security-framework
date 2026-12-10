@@ -13,21 +13,34 @@ from typing import Optional
 
 import requests
 
-try:
-    import phonenumbers
-    from phonenumbers import carrier as pn_carrier
-    from phonenumbers import geocoder as pn_geocoder
-    from phonenumbers import timezone as pn_timezone
-except ImportError:  # phonenumbers is optional at runtime
-    phonenumbers = None
-    pn_carrier = None
-    pn_geocoder = None
-    pn_timezone = None
+# phonenumbers is loaded lazily, only when the Phone Info tool
+# actually runs: importing it eagerly costs hundreds of ms and
+# ~100 MiB RSS on a phone, for one tool out of 41. It stays
+# optional at runtime (built-in fallback below).
+_phonenumbers_cache: Optional[tuple] = None
+
+
+def _load_phonenumbers():
+    """Import phonenumbers on first use; None when unavailable."""
+    global _phonenumbers_cache
+    if _phonenumbers_cache is None:
+        try:
+            import phonenumbers
+            from phonenumbers import carrier as pn_carrier
+            from phonenumbers import geocoder as pn_geocoder
+            from phonenumbers import timezone as pn_timezone
+            _phonenumbers_cache = (phonenumbers, pn_carrier,
+                                   pn_geocoder, pn_timezone)
+        except ImportError:
+            _phonenumbers_cache = (None, None, None, None)
+    return _phonenumbers_cache
 
 from isf.core.report import ToolResult
 from isf.core.utils import (
+    SSRFBlockedError,
+    escape_markup,
     get_public_ip, get_session, ip_api_lookup_detailed,
-    is_valid_host, is_valid_ipv4,
+    is_valid_ipv4, safe_fetch,
 )
 from isf.plugins import Plugin, ToolContext
 
@@ -94,7 +107,7 @@ def _ip_api_lookup(ctx: ToolContext, ip: str) -> Optional[dict]:
         error = result["error"] or {}
         ctx.console.print(
             "[red][!] Lookup failed: {}[/red]".format(
-                error.get("detail", "unknown error"))
+                escape_markup(error.get("detail", "unknown error")))
         )
     return result["data"]
 
@@ -112,9 +125,9 @@ def run_ip_tracker(ctx: ToolContext) -> Optional[ToolResult]:
     if not is_valid_ipv4(ip):
         ctx.console.print("[red][!] Invalid IPv4 address (octets must be 0-255).[/red]")
         return None
-    if not ctx.confirm_authorization(ip):
+    if not ctx.require_authorization(ip):
         return None
-    ctx.console.print("[cyan][*] Looking up {} ...[/cyan]".format(ip))
+    ctx.console.print("[cyan][*] Looking up {} ...[/cyan]".format(escape_markup(ip)))
     data = _ip_api_lookup(ctx, ip)
     if data is None:
         return None
@@ -145,7 +158,7 @@ def run_ip_tracker(ctx: ToolContext) -> Optional[ToolResult]:
 
 def run_my_ip(ctx: ToolContext) -> Optional[ToolResult]:
     """[06] Show local and public IP information."""
-    if not ctx.confirm_authorization("your own public IP (lookup via ipwho.is / ip-api.com)"):
+    if not ctx.require_authorization("your own public IP (lookup via ipwho.is / ip-api.com)"):
         return None
     rows: list[dict[str, str]] = []
     try:
@@ -162,7 +175,7 @@ def run_my_ip(ctx: ToolContext) -> Optional[ToolResult]:
         except OSError:
             pass
     except OSError as exc:
-        ctx.console.print("[red][!] Error: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Error: {}[/red]".format(escape_markup(exc)))
         return None
     ctx.console.print("[cyan][*] Fetching public IP ...[/cyan]")
     public_ip = get_public_ip()
@@ -191,8 +204,13 @@ def run_phone_info(ctx: ToolContext) -> Optional[ToolResult]:
     if not number:
         ctx.console.print("[red][!] No number entered.[/red]")
         return None
-    if not ctx.confirm_authorization(number):
+    if not re.match(r"^\+?[0-9\s\-()]{7,20}$", number):
+        ctx.console.print("[red][!] Invalid format. Use international format, e.g. +8801XXXXXXXXX[/red]")
         return None
+    if not ctx.require_authorization(number):
+        return None
+    phonenumbers, pn_carrier, pn_geocoder, pn_timezone = \
+        _load_phonenumbers()
     if phonenumbers is not None:
         try:
             parsed = phonenumbers.parse(number, None)
@@ -255,14 +273,18 @@ def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:
     if not re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$", username):
         ctx.console.print("[red][!] Invalid GitHub username format.[/red]")
         return None
-    if not ctx.confirm_authorization(username):
+    if not ctx.require_authorization(username):
         return None
-    ctx.console.print("[cyan][*] Checking GitHub for '{}' ...[/cyan]".format(username))
+    ctx.console.print("[cyan][*] Checking GitHub for '{}' ...[/cyan]".format(escape_markup(username)))
     session = get_session(timeout=ctx.timeout)
     try:
-        response = session.get(
-            "https://api.github.com/users/{}".format(username), timeout=ctx.timeout
-        )
+        # Fixed GitHub API host, fetched through the SSRF guard.
+        response = safe_fetch(
+            session, "https://api.github.com/users/{}".format(username),
+            timeout=ctx.timeout)
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
+        return None
     except requests.exceptions.ConnectionError:
         ctx.console.print("[red][!] No internet connection.[/red]")
         return None
@@ -270,7 +292,7 @@ def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] Request timed out.[/red]")
         return None
     except requests.RequestException as exc:
-        ctx.console.print("[red][!] Request failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Request failed: {}[/red]".format(escape_markup(exc)))
         return None
     if response.status_code == 404:
         return ToolResult("username-search", "Username Search (GitHub)", username,
@@ -284,7 +306,7 @@ def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:
         response.raise_for_status()
         data = response.json()
     except (requests.RequestException, ValueError) as exc:
-        ctx.console.print("[red][!] Error: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Error: {}[/red]".format(escape_markup(exc)))
         return None
     fields = [
         ("Name", data.get("name")), ("Bio", data.get("bio")),

@@ -42,7 +42,35 @@ _CHUNK = 1024 * 1024
 _V2_ID = 0x7109871A
 _V3_ID = 0xF05368C0
 _V31_ID = 0x1B93AD61
+# v3 signed-data additional attribute: proof of rotation / signing
+# certificate lineage (apksig PROOF_OF_ROTATION_ATTR_ID).
+_PROOF_OF_ROTATION_ATTR_ID = 0x3BA06D8C
 _MAGIC = b"APK Sig Block 42"
+
+# X.509 signature algorithm OID -> display name (Phase 3 detail).
+_SIGNATURE_ALGORITHM_OIDS = {
+    "1.2.840.113549.1.1.4": "MD5withRSA",
+    "1.2.840.113549.1.1.5": "SHA1withRSA",
+    "1.2.840.113549.1.1.11": "SHA256withRSA",
+    "1.2.840.113549.1.1.12": "SHA384withRSA",
+    "1.2.840.113549.1.1.13": "SHA512withRSA",
+    "1.2.840.113549.1.1.14": "SHA224withRSA",
+    "1.2.840.113549.1.1.10": "RSASSA-PSS",
+    "1.2.840.10045.4.1": "SHA1withECDSA",
+    "1.2.840.10045.4.3.1": "SHA224withECDSA",
+    "1.2.840.10045.4.3.2": "SHA256withECDSA",
+    "1.2.840.10045.4.3.3": "SHA384withECDSA",
+    "1.2.840.10045.4.3.4": "SHA512withECDSA",
+    "1.2.840.10040.4.3": "SHA1withDSA",
+    "2.16.840.1.101.3.4.3.2": "SHA256withDSA",
+    "1.3.101.112": "Ed25519",
+    "1.3.101.113": "Ed448",
+}
+_WEAK_SIGNATURE_ALGORITHMS = {
+    "MD5withRSA", "SHA1withRSA", "SHA1withECDSA", "SHA1withDSA",
+}
+# Well-known Android debug certificate identity (AOSP debug keystore).
+_DEBUG_CERT_MARKERS = ("CN=Android Debug", "O=Android", "C=US")
 
 # APK signature algorithm IDs (v2/v3) -> (kind, hash name)
 _SIG_ALGORITHMS = {
@@ -292,6 +320,16 @@ class _PublicKey:
             return "DSA", "{}-bit".format(self.p.bit_length())
         return self.kind, ""
 
+    def key_size_bits(self) -> Optional[int]:
+        """Public-key size in bits (EC: curve order size)."""
+        if self.kind == "RSA":
+            return self.n.bit_length()
+        if self.kind == "ECDSA":
+            return self.order.bit_length()
+        if self.kind == "DSA":
+            return self.p.bit_length()
+        return None
+
 
 def _parse_spki(der: bytes) -> _PublicKey:
     node, end = _parse_der(der, 0)
@@ -535,6 +573,25 @@ def parse_certificate(der: bytes) -> dict[str, Any]:
     key = _parse_spki(spki_der)
     alg, detail = key.describe()
     now = datetime.now(timezone.utc)
+    # Certificate signature algorithm: outer AlgorithmIdentifier,
+    # falling back to the TBS signature field when needed.
+    sig_oid = ""
+    try:
+        outer_alg = items[1].children()
+        if outer_alg:
+            sig_oid = _oid_text(outer_alg[0])
+    except SignatureError:
+        sig_oid = ""
+    if not sig_oid:
+        try:
+            tbs_alg = tbs[idx + 1].children()
+            if tbs_alg:
+                sig_oid = _oid_text(tbs_alg[0])
+        except SignatureError:
+            sig_oid = ""
+    signature_algorithm = _SIGNATURE_ALGORITHM_OIDS.get(
+        sig_oid, "OID {}".format(sig_oid) if sig_oid else "unknown")
+    is_debug = all(marker in subject for marker in _DEBUG_CERT_MARKERS)
     return {
         "fingerprint_sha256": hashlib.sha256(der).hexdigest(),
         "subject": subject,
@@ -544,8 +601,17 @@ def parse_certificate(der: bytes) -> dict[str, Any]:
         "not_after": not_after.isoformat() if not_after else "",
         "expired": bool(not_after and now > not_after),
         "not_yet_valid": bool(not_before and now < not_before),
+        "validity_days": ((not_after - not_before).days
+                          if not_before and not_after else None),
         "public_key_algorithm": alg,
         "public_key_detail": detail,
+        "key_size_bits": key.key_size_bits(),
+        "signature_algorithm": signature_algorithm,
+        "signature_algorithm_oid": sig_oid,
+        "weak_signature_algorithm": signature_algorithm
+        in _WEAK_SIGNATURE_ALGORITHMS,
+        "self_signed": bool(subject and subject == issuer),
+        "is_debug_certificate": is_debug,
         "_key": key,
         "_spki_der": spki_der,
         "_der": der,
@@ -900,6 +966,54 @@ def _lp_sequence(data: bytes) -> list[bytes]:
     return out
 
 
+def _parse_proof_of_rotation(value: bytes) -> list[dict[str, Any]]:
+    """Parse a v3 proof-of-rotation (signing certificate lineage).
+
+    The attribute value is a length-prefixed sequence of lineage
+    levels, oldest signer first.  Each level carries length-prefixed
+    signed data (length-prefixed certificate, then optional uint32
+    capability flags), signatures and the level public key.  The
+    attribute sits inside the signer signed-data, so it is covered
+    by the verified signer signature; the per-level lineage
+    signatures themselves are reported, not separately re-verified.
+    Raises SignatureError on malformed data (callers treat lineage
+    as best-effort detail and never let it change the verdict).
+    """
+    history: list[dict[str, Any]] = []
+    for level_index, level in enumerate(_lp_sequence(value)):
+        fields = _lp_sequence(level)
+        if not fields:
+            raise SignatureError("lineage level is empty")
+        signed_data = fields[0]
+        if len(signed_data) < 4:
+            raise SignatureError("lineage signed data is malformed")
+        cert_len = struct.unpack_from("<I", signed_data, 0)[0]
+        if 4 + cert_len > len(signed_data):
+            raise SignatureError("lineage certificate exceeds signed data")
+        cert = parse_certificate(signed_data[4:4 + cert_len])
+        rest = signed_data[4 + cert_len:]
+        flags = (struct.unpack_from("<I", rest, 0)[0]
+                 if len(rest) >= 4 else None)
+        entry = _public_cert(cert)
+        entry["lineage_level"] = level_index
+        entry["lineage_flags"] = flags
+        history.append(entry)
+        if len(history) > MAX_SIGNERS:
+            raise SignatureError("lineage has too many levels")
+    return history
+
+
+def _parse_additional_attributes(blob: bytes) -> dict[int, bytes]:
+    """Parse v3 additional attributes: LP entries of uint32 id + value."""
+    attributes: dict[int, bytes] = {}
+    for entry in _lp_sequence(blob):
+        if len(entry) < 4:
+            raise SignatureError("additional attribute entry is malformed")
+        attr_id = struct.unpack_from("<I", entry, 0)[0]
+        attributes[attr_id] = entry[4:]
+    return attributes
+
+
 def _content_digest(data: bytes, block_start: int, cd_offset: int,
                     eocd_offset: int, hash_name: str) -> bytes:
     """Chunked content digest exactly as the v2/v3 spec defines."""
@@ -1038,6 +1152,31 @@ def _verify_block_scheme(data: bytes, block_start: int, cd_offset: int,
             if scheme != "v2":
                 public["min_sdk"] = min_sdk
                 public["max_sdk"] = max_sdk
+            # Phase 3 detail (best-effort, never changes the verdict):
+            # extra certificates form the signer chain, and the v3
+            # proof-of-rotation attribute carries signer history.
+            chain = []
+            for extra_blob in cert_blobs[1:]:
+                try:
+                    chain.append(_public_cert(parse_certificate(extra_blob)))
+                except SignatureError:
+                    chain.append({"subject": "(unparsable certificate)",
+                                  "fingerprint_sha256":
+                                  hashlib.sha256(extra_blob).hexdigest()})
+            public["certificate_chain"] = chain
+            public["signer_history"] = []
+            if scheme != "v2" and pos < len(signed_data):
+                try:
+                    attr_len = struct.unpack_from("<I", signed_data, pos)[0]
+                    if pos + 4 + attr_len <= len(signed_data):
+                        attributes = _parse_additional_attributes(
+                            signed_data[pos + 4:pos + 4 + attr_len])
+                        lineage = attributes.get(_PROOF_OF_ROTATION_ATTR_ID)
+                        if lineage is not None:
+                            public["signer_history"] = \
+                                _parse_proof_of_rotation(lineage)
+                except (SignatureError, struct.error):
+                    public["signer_history"] = []
             signers.append(public)
         result["signers"] = signers
         result["status"] = "VERIFIED"
@@ -1066,6 +1205,10 @@ def verify_apk_signature(apk_path: str | Path) -> dict[str, Any]:
     path = Path(apk_path)
     if not path.is_file():
         raise FileNotFoundError("APK not found: {}".format(path))
+    # Same 500 MB sanity cap as analyze_apk, checked before the
+    # whole file is read into memory (Phase 6 audit).
+    if path.stat().st_size > 500 * 1024 * 1024:
+        raise ValueError("APK file exceeds the 500 MB limit: {}".format(path))
     data = path.read_bytes()
     schemes: dict[str, dict[str, Any]] = {
         name: {"present": False, "status": "ABSENT", "reason": "",
@@ -1080,7 +1223,7 @@ def verify_apk_signature(apk_path: str | Path) -> dict[str, Any]:
             scheme.update(present=False, status="FAILED",
                           reason="not a valid ZIP/APK file")
         return {"signed": False, "status": "FAILED", "schemes": schemes,
-                "signers": []}
+                "signers": [], "signer_count": 0, "signer_history": []}
     try:
         eocd_offset, cd_offset = _find_eocd(data)
         block = _signing_block(data, cd_offset)
@@ -1110,5 +1253,15 @@ def verify_apk_signature(apk_path: str | Path) -> dict[str, Any]:
         status = "VERIFIED"
     else:
         status = "FAILED"
+    # Signer history (proof of rotation) aggregated across schemes.
+    history: list[dict[str, Any]] = []
+    history_seen = set()
+    for cert in signers:
+        for entry in cert.get("signer_history") or []:
+            fingerprint = entry.get("fingerprint_sha256", "")
+            if fingerprint not in history_seen:
+                history_seen.add(fingerprint)
+                history.append(entry)
     return {"signed": bool(present), "status": status,
-            "schemes": schemes, "signers": signers}
+            "schemes": schemes, "signers": signers,
+            "signer_count": len(signers), "signer_history": history}

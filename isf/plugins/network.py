@@ -29,25 +29,37 @@ try:
 except ImportError:  # dnspython is optional at runtime
     dns = None
 
-from isf.core.report import ToolResult
+from isf.core.report import ToolResult, make_finding
 from isf.core.utils import (
+    escape_markup,
     TOP_100_PORTS,
     TOP_1000_PORTS,
     SSRFBlockedError,
     describe_fetch_error,
+    enforce_scope_host,
     get_session,
-    normalize_domain,
     normalize_url,
     parse_port_range,
     resolve_host,
     resolve_hostname,
     safe_fetch,
     service_name,
+    validate_domain,
     validate_host,
 )
 from isf.plugins import Plugin, ToolContext
 
 console = Console()
+
+# ANSI/ESC sequences in untrusted command/banner output must never
+# reach the terminal raw (they could recolour or overwrite output).
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)"
+    r"|\x1b[()][0-9A-B]"
+    r"|\x1b[@-Z\\-_]"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+)
 
 # ---------------------------------------------------------------------------
 # Security header grading (pure function — no network access)
@@ -147,12 +159,38 @@ COVERAGE_NOTES_TEXT = (
 )
 
 
+#: CWE-ready mapping for the header checks with a well-known CWE.
+_HEADER_CWE = {
+    "HSTS": "CWE-319",
+    "CSP": "CWE-79",
+    "X-Frame-Options": "CWE-1021",
+}
+
+
 def _finding(
     header: str, status: str, detail: str, fix: str,
     points: int, max_points: int, deduction: str = "",
 ) -> dict[str, object]:
-    """One header finding. ``deduction`` explains any lost points."""
-    return {
+    """One header finding, in the unified finding schema.
+
+    ``deduction`` explains any lost points. A missing/weak/invalid
+    header is a *configuration* finding with high confidence (the
+    header value was directly observed) and low/medium severity —
+    never a confirmed vulnerability.
+    """
+    if status in ("missing", "weak", "invalid"):
+        severity = "medium" if header in ("HSTS", "CSP") else "low"
+        finding_status = "configuration"
+    else:
+        severity = "info"
+        finding_status = "informational"
+    finding = make_finding(
+        "{} header {}".format(header, status),
+        severity=severity, confidence=95, evidence=detail,
+        remediation=fix, cwe=_HEADER_CWE.get(header),
+        status=finding_status,
+    )
+    finding.update({
         "header": header,
         "status": status,
         "detail": detail,
@@ -160,7 +198,11 @@ def _finding(
         "points": points,
         "max_points": max_points,
         "deduction": deduction,
-    }
+    })
+    # ``status`` above is the header status (good/missing/...); the
+    # schema status travels as ``finding_status`` so neither is lost.
+    finding["finding_status"] = finding_status
+    return finding
 
 
 def _hsts_directives(value: str) -> set[str]:
@@ -632,23 +674,24 @@ def run_ip_ping(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         host = validate_host(raw)
     except ValueError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(host):
+    if not ctx.require_authorization(host):
         return None
     count_flag = "-n" if platform.system().lower() == "windows" else "-c"
-    ctx.console.print("[cyan][*] Pinging {} ...[/cyan]".format(host))
+    ctx.console.print("[cyan][*] Pinging {} ...[/cyan]".format(escape_markup(host)))
     try:
         result = subprocess.run(
             ["ping", count_flag, "4", host],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=20,
         )
         output = result.stdout or result.stderr
         # Untrusted command output: render as plain text, never as Rich
         # markup, so "[bold red]..." in a reply cannot forge output.
         from rich.text import Text
 
-        ctx.console.print(Text(output))
+        ctx.console.print(Text(_ANSI_RE.sub("", output)))
         success = result.returncode == 0
     except subprocess.TimeoutExpired:
         ctx.console.print("[red][!] Ping timed out.[/red]")
@@ -660,7 +703,7 @@ def run_ip_ping(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] 'ping' command not found on this system.[/red]")
         return None
     except OSError as exc:
-        ctx.console.print("[red][!] Error: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Error: {}[/red]".format(escape_markup(exc)))
         return None
     if success:
         return ToolResult("ip-ping", "IP Pinger", host,
@@ -677,7 +720,8 @@ def run_ip_ping(ctx: ToolContext) -> Optional[ToolResult]:
     reachable_port = None
     for port in (80, 443):
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            family = socket.AF_INET6 if ":" in target_ip else socket.AF_INET
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
                 sock.settimeout(3.0)
                 if sock.connect_ex((target_ip, port)) == 0:
                     reachable_port = port
@@ -687,10 +731,10 @@ def run_ip_ping(ctx: ToolContext) -> Optional[ToolResult]:
             pass
     if reachable_port:
         msg = "Host {} ({}) is reachable on TCP port {}.".format(host, target_ip, reachable_port)
-        ctx.console.print("[green][+] {}[/green]".format(msg))
+        ctx.console.print("[green][+] {}[/green]".format(escape_markup(msg)))
     else:
         msg = "Host may be down or blocking ICMP and TCP 80/443."
-        ctx.console.print("[yellow][!] {}[/yellow]".format(msg))
+        ctx.console.print("[yellow][!] {}[/yellow]".format(escape_markup(msg)))
     return ToolResult("ip-ping", "IP Pinger", host,
                       [{"label": "Host", "value": host},
                        {"label": "IP", "value": target_ip},
@@ -766,8 +810,9 @@ def _protocol_for_port(port: int) -> str:
 
 
 def _clean_banner(text: str) -> str:
-    """Make untrusted banner text safe to display: one line, capped."""
-    return " ".join((text or "").split())[:BANNER_MAX_LEN]
+    """Make untrusted banner text safe to display: one line, capped,
+    with ANSI/ESC sequences stripped."""
+    return " ".join(_ANSI_RE.sub("", text or "").split())[:BANNER_MAX_LEN]
 
 
 def _recv_until(sock, marker: bytes, limit: int, timeout: float) -> tuple[bytes, str]:
@@ -829,8 +874,9 @@ def _grab_http_banner(sock, host: str, read_timeout: float):
     An empty banner is never treated as proof of insecurity — it is
     just reported as "No Banner Returned" / "Connection Closed".
     """
+    host_header = "[{}]".format(host) if ":" in host else host
     request = ("HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n"
-               .format(host))
+               .format(host_header))
     try:
         sock.sendall(request.encode("ascii", errors="ignore"))
     except OSError:
@@ -841,7 +887,7 @@ def _grab_http_banner(sock, host: str, read_timeout: float):
         # then stop. A closed socket fails here and is reported.
         try:
             sock.sendall(("GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n"
-                          .format(host)).encode("ascii", errors="ignore"))
+                          .format(host_header)).encode("ascii", errors="ignore"))
         except OSError:
             return "", "Connection Closed", "-", {}
         data, reason = _recv_until(sock, b"\r\n\r\n", BANNER_MAX_BYTES, read_timeout)
@@ -1000,8 +1046,9 @@ def _check_port(args) -> dict:
     result: dict = {"port": port, "state": "unknown", "protocol": protocol,
                     "banner": "", "banner_status": "-", "response_status": "-",
                     "tls": {}}
+    family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.settimeout(connect_timeout)
             state = _port_state_from_errno(sock.connect_ex((host, port)))
             result["state"] = state
@@ -1029,9 +1076,9 @@ def run_port_scan(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         host = validate_host(raw)
     except ValueError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(host):
+    if not ctx.require_authorization(host):
         return None
     target_ip = resolve_host(host)
     if not target_ip:
@@ -1060,7 +1107,7 @@ def run_port_scan(ctx: ToolContext) -> Optional[ToolResult]:
             try:
                 ports = parse_port_range(spec)
             except ValueError as exc:
-                ctx.console.print("[red][!] {}[/red]".format(exc))
+                ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
                 return None
             spec_label = spec
     grab_banner = bool(ctx.options.get("banner"))
@@ -1079,11 +1126,12 @@ def run_port_scan(ctx: ToolContext) -> Optional[ToolResult]:
     read_timeout = _opt_timeout("read_timeout", READ_TIMEOUT)
     cafile = ctx.options.get("cafile") or None
     if cafile and not os.path.isfile(cafile):
-        ctx.console.print("[red][!] CA file not found: {}[/red]".format(cafile))
+        ctx.console.print("[red][!] CA file not found: {}[/red]".format(escape_markup(cafile)))
         return None
     ctx.console.print(
         "[cyan][*] Scanning {} port(s): {} on {} ({}) [{}] ...[/cyan]".format(
-            len(ports), summarise_ports(ports), host, target_ip, spec_label)
+            len(ports), summarise_ports(ports), escape_markup(host),
+            escape_markup(target_ip), escape_markup(spec_label))
     )
     open_rows: list[dict[str, object]] = []
     counts = {"open": 0, "closed": 0, "filtered": 0, "unreachable": 0, "unknown": 0}
@@ -1120,7 +1168,7 @@ def run_port_scan(ctx: ToolContext) -> Optional[ToolResult]:
             counts["open"], counts["closed"], counts["filtered"],
             counts["unreachable"], counts["unknown"], len(ports), host)
     )
-    ctx.console.print("\n[bold]{}[/bold]".format(summary))
+    ctx.console.print("\n[bold]{}[/bold]".format(escape_markup(summary)))
     extra: dict[str, object] = {"ports_checked": len(ports),
                                 "open": counts["open"], "closed": counts["closed"],
                                 "filtered": counts["filtered"],
@@ -1177,13 +1225,12 @@ def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
         )
         return None
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
-    from isf.core.utils import normalize_domain
-
-    domain = normalize_domain(raw)
-    if not domain:
-        ctx.console.print("[red][!] No domain entered.[/red]")
+    try:
+        domain = validate_domain(raw)
+    except ValueError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(domain):
+    if not ctx.require_authorization(domain):
         return None
     try:
         resolver, used_fallback = make_resolver(timeout=ctx.timeout)
@@ -1205,12 +1252,18 @@ def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
     txt_records: list[str] = []
     for rtype in _DNS_TYPES:
         try:
+            # Phase 6: DNS-layer scope, checked before each query.
+            enforce_scope_host(domain)
             answers = resolver.resolve(domain, rtype)
             for answer in answers:
                 value = answer.to_text().strip('"')
                 rows.append({"label": rtype, "value": value})
                 if rtype == "TXT":
                     txt_records.append(value)
+        except SSRFBlockedError as exc:
+            ctx.console.print("[red][!] {}[/red]".format(
+                escape_markup(describe_fetch_error(exc))))
+            return None
         except dns.resolver.NXDOMAIN:
             rows.append({"label": rtype, "value": "NXDOMAIN - domain does not exist"})
             break
@@ -1224,13 +1277,24 @@ def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
         rows.append({"label": "SPF policy", "value": spf["verdict"]})
     if spf.get("lookups"):
         rows.append({"label": "SPF lookups", "value": "{}/10 DNS lookups".format(spf["lookups"])})
+    dmarc_scope_blocked = False
     try:
+        # _dmarc.<domain> is a different name: it needs its own
+        # scope coverage (e.g. '*.example.com'), checked pre-query.
+        enforce_scope_host("_dmarc." + domain)
         dmarc_answers = resolver.resolve("_dmarc." + domain, "TXT")
         dmarc_txt = [a.to_text().strip('"') for a in dmarc_answers]
+    except SSRFBlockedError:
+        dmarc_txt = []
+        dmarc_scope_blocked = True
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.exception.DNSException, OSError):
         dmarc_txt = []
     dmarc = parse_dmarc_record(dmarc_txt)
-    rows.append({"label": "DMARC", "value": "{} - {}".format(dmarc["dmarc"], dmarc["detail"])})
+    if dmarc_scope_blocked:
+        rows.append({"label": "DMARC", "value": "not checked - "
+                     "_dmarc.{} is outside the declared scope".format(domain)})
+    else:
+        rows.append({"label": "DMARC", "value": "{} - {}".format(dmarc["dmarc"], dmarc["detail"])})
     if dmarc.get("policy"):
         rows.append({"label": "DMARC policy", "value": "p={}".format(dmarc["policy"])})
     summary = "DNS lookup for {}: {} record(s) found.".format(domain, len(rows))
@@ -1250,9 +1314,9 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(url):
+    if not ctx.require_authorization(url):
         return None
-    ctx.console.print("[cyan][*] Fetching headers from {} ...[/cyan]".format(url))
+    ctx.console.print("[cyan][*] Fetching headers from {} ...[/cyan]".format(escape_markup(url)))
     session = get_session(timeout=ctx.timeout)
     try:
         response = safe_fetch(
@@ -1260,7 +1324,7 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
             allow_private=bool(ctx.options.get("allow_private", False)),
         )
     except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(describe_fetch_error(exc))))
         return ToolResult(
             "header-analyzer", "Security Header Analyzer", url,
             [{"label": "URL", "value": url},
@@ -1274,7 +1338,7 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] Request timed out.[/red]")
         return None
     except requests.RequestException as exc:
-        ctx.console.print("[red][!] Request failed: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Request failed: {}[/red]".format(escape_markup(exc)))
         return None
     headers = dict(response.headers)
     final_url = response.url or url
@@ -1326,6 +1390,8 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
         {"score": score, "grade": grade, "final_url": final_url,
          "status_code": status_code, "redirect_chain": chain,
          "is_https": is_https, "findings": findings},
+        findings=[f for f in findings
+                  if f["status"] in ("missing", "weak", "invalid")],
     )
 
 
@@ -1343,6 +1409,7 @@ def _measure_via_getaddrinfo(domain: str, samples: int, label: str) -> dict:
     for _ in range(samples):
         start = time.monotonic()
         try:
+            enforce_scope_host(domain)
             socket.getaddrinfo(domain, None, proto=socket.IPPROTO_TCP)
             times.append(round((time.monotonic() - start) * 1000.0, 2))
         except OSError as exc:
@@ -1387,6 +1454,7 @@ def measure_dns_time(domain: str, samples: int = DNS_TIMING_SAMPLES,
         for _ in range(samples):
             start = time.monotonic()
             try:
+                enforce_scope_host(domain)
                 resolver.resolve(domain, "A")
                 times.append(round((time.monotonic() - start) * 1000.0, 2))
             except Exception as exc:  # NXDOMAIN, timeout, no answer...
@@ -1410,15 +1478,16 @@ def measure_dns_time(domain: str, samples: int = DNS_TIMING_SAMPLES,
 def run_dns_timing(ctx: ToolContext) -> Optional[ToolResult]:
     """[39] Measure real DNS resolution time for a domain."""
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
-    domain = normalize_domain(raw)
-    if not domain:
-        ctx.console.print("[red][!] No domain entered.[/red]")
+    try:
+        domain = validate_domain(raw)
+    except ValueError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(domain):
+    if not ctx.require_authorization(domain):
         return None
     ctx.console.print(
         "[cyan][*] Timing DNS resolution for {} ({} queries) ...[/cyan]".format(
-            domain, DNS_TIMING_SAMPLES))
+            escape_markup(domain), DNS_TIMING_SAMPLES))
     result = measure_dns_time(domain, samples=DNS_TIMING_SAMPLES, timeout=ctx.timeout)
     rows = [
         {"label": "Domain", "value": domain},
@@ -1480,9 +1549,15 @@ def run_ip_version(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         host = validate_host(raw)
     except ValueError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(host):
+    if not ctx.require_authorization(host):
+        return None
+    try:
+        enforce_scope_host(host)
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(
+            escape_markup(describe_fetch_error(exc))))
         return None
     ips = resolve_hostname(host, timeout=ctx.timeout)
     ipv4 = [ip for ip in ips if ":" not in ip]
@@ -1613,9 +1688,15 @@ def run_net_quality(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         host = validate_host(raw)
     except ValueError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(host):
+    if not ctx.require_authorization(host):
+        return None
+    try:
+        enforce_scope_host(host, count=False)
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(
+            escape_markup(describe_fetch_error(exc))))
         return None
     samples = NET_QUALITY_SAMPLES
     count_flag = "-n" if platform.system().lower() == "windows" else "-c"
@@ -1625,7 +1706,8 @@ def run_net_quality(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         proc = subprocess.run(
             ["ping", count_flag, str(samples), host],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=20,
         )
         parsed = parse_ping_output(proc.stdout or proc.stderr, sent=samples)
         times, loss = parsed["times_ms"], parsed["loss_pct"]
@@ -1636,7 +1718,7 @@ def run_net_quality(ctx: ToolContext) -> Optional[ToolResult]:
             "[yellow][!] 'ping' command not found - using TCP connect timing instead.[/yellow]")
     except (subprocess.TimeoutExpired, OSError) as exc:
         ctx.console.print(
-            "[yellow][!] Ping failed ({}) - using TCP connect timing instead.[/yellow]".format(exc))
+            "[yellow][!] Ping failed ({}) - using TCP connect timing instead.[/yellow]".format(escape_markup(exc)))
     if not times:
         # No ICMP replies (or no ping binary): try TCP connect timing.
         target_ip = resolve_host(host)

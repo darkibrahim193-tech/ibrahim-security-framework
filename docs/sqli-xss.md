@@ -146,7 +146,7 @@ the digits 1 / 2 / 3 also work in CLI mode).
 
 ## Install and verify — Kali NetHunter Rootless
 
-These steps run on the phone (Termux / NetHunter Rootless).
+These steps run in the Kali NetHunter rootless terminal on the phone.
 Each command is separate — run them one at a time.
 
 ```

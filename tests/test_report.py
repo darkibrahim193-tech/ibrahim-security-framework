@@ -88,7 +88,7 @@ def test_txt_report_includes_extra_details(tmp_path):
 
 def test_unknown_format_raises():
     with pytest.raises(ValueError):
-        save_report(_sample_result(), "pdf", report_dir="/tmp")
+        save_report(_sample_result(), "docx", report_dir="/tmp")
 
 
 def test_report_filename_is_timestamped():

@@ -13,6 +13,7 @@ import base64
 import difflib
 import html
 import hashlib
+import ipaddress
 import os
 import re
 import secrets
@@ -33,16 +34,21 @@ try:
 except ImportError:  # dnspython is optional at runtime
     dns = None
 
-from isf.core.report import ToolResult
+from isf.core.report import ToolResult, make_finding
 from isf.core.utils import (
+    escape_markup,
     MAX_REDIRECTS,
     SSRFBlockedError,
     describe_fetch_error,
+    enforce_scope_host,
     get_session,
     normalize_domain,
     normalize_url,
+    resolve_and_validate_host,
     resolve_hostname,
     safe_fetch,
+    validate_domain,
+    validate_host,
 )
 from isf.plugins import Plugin, ToolContext
 
@@ -105,9 +111,9 @@ def run_url_scan(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(url):
+    if not ctx.require_authorization(url):
         return None
-    ctx.console.print("[cyan][*] Checking {} ...[/cyan]".format(url))
+    ctx.console.print("[cyan][*] Checking {} ...[/cyan]".format(escape_markup(url)))
     session = get_session(timeout=ctx.timeout)
     try:
         response = safe_fetch(
@@ -130,7 +136,7 @@ def run_url_scan(ctx: ToolContext) -> Optional[ToolResult]:
                            {"label": "Result", "value": "DOWN - connection timed out"}],
                           "DOWN - Connection timed out.")
     except requests.RequestException as exc:
-        ctx.console.print("[red][!] Error: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Error: {}[/red]".format(escape_markup(exc)))
         return None
     status = response.status_code
     up = status < 400
@@ -498,7 +504,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
     if not base_url:
         ctx.console.print("[red][!] No valid URL entered.[/red]")
         return None
-    if not ctx.confirm_authorization(base_url):
+    if not ctx.require_authorization(base_url):
         return None
     session = get_session(timeout=ctx.timeout, retries=1)
     allow_private = bool(ctx.options.get("allow_private", False))
@@ -514,7 +520,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 allow_private=allow_private, follow_redirects=False,
             )
         except SSRFBlockedError as exc:
-            ctx.console.print("[red][!] {}[/red]".format(describe_fetch_error(exc)))
+            ctx.console.print("[red][!] {}[/red]".format(escape_markup(describe_fetch_error(exc))))
             return None
         except requests.RequestException:
             baseline_failures += 1
@@ -656,31 +662,31 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
         status = item["status"] or "?"
         if classification == "CONFIRMED CANDIDATE":
             ctx.console.print("[green][+] CONFIRMED CANDIDATE[/green] {}  (HTTP {}) - {}".format(
-                item["path"], status, item["evidence"]))
+                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
         elif classification == "LOGIN PAGE":
             ctx.console.print("[yellow][+] LOGIN PAGE[/yellow] {}  (HTTP {}) - {}".format(
-                item["path"], status, item["evidence"]))
+                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
         elif classification == "ACCESS RESTRICTED":
             ctx.console.print("[yellow][+] ACCESS RESTRICTED[/yellow] {}  (HTTP {}) - {}".format(
-                item["path"], status, item["evidence"]))
+                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
         elif classification == "UNVERIFIED":
             ctx.console.print("[yellow][?] UNVERIFIED[/yellow] {}  (HTTP {}) - {}".format(
-                item["path"], status, item["evidence"]))
+                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
         elif classification == "CATCH-ALL":
             ctx.console.print("[red][!] CATCH-ALL[/red] {}  (HTTP {})".format(
-                item["path"], status))
+                escape_markup(item["path"]), status))
         elif classification == "REDIRECT":
             ctx.console.print("[dim]      REDIRECT      {}  (HTTP {}) - {}[/dim]".format(
-                item["path"], status, item["evidence"]))
+                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
         elif classification == "SOFT-404":
             ctx.console.print("[dim]      soft-404      {}  (HTTP {}) - {}[/dim]".format(
-                item["path"], status, item["evidence"]))
+                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
         elif classification in ("RATE LIMITED", "SERVER ERROR", "INCONCLUSIVE"):
             ctx.console.print("[dim]      {}  {}  (HTTP {}) - {}[/dim]".format(
-                classification.lower(), item["path"], status, item["evidence"]))
+                classification.lower(), escape_markup(item["path"]), status, escape_markup(item["evidence"])))
         else:
             ctx.console.print("[dim]      not found     {}  (HTTP {})[/dim]".format(
-                item["path"], status))
+                escape_markup(item["path"]), status))
     if catch_all:
         ctx.console.print(
             "[red][!] Catch-all site - results unreliable. "
@@ -771,7 +777,26 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                            "comparison; JavaScript-rendered panels are "
                            "reported INCONCLUSIVE. Login forms are "
                            "identified and reported; no login was "
-                           "attempted.")})
+                           "attempted.")},
+                      findings=[make_finding(
+                          "Admin panel candidate at {}".format(item["path"]),
+                          severity="medium"
+                          if item["classification"] == "CONFIRMED CANDIDATE"
+                          else "low",
+                          confidence={"CONFIRMED CANDIDATE": 80,
+                                      "LOGIN PAGE": 70,
+                                      "ACCESS RESTRICTED": 50}.get(
+                                          item["classification"], 30),
+                          evidence=item["evidence"],
+                          remediation="Confirm the panel is intended to be "
+                                      "reachable and protected by strong "
+                                      "authentication.",
+                          cwe="CWE-862",
+                          status="potential_candidate",
+                          path=item["path"],
+                          classification=item["classification"],
+                      ) for item in results
+                      if item["classification"] in ADMIN_ACTIONABLE])
 
 
 #: Per-subdomain states reported by the subdomain finder. "DNS
@@ -862,6 +887,10 @@ def _resolve_records(host: str, timeout: float = 5.0) -> dict[str, object]:
     other resolver failure). ``resolve_hostname`` has a real timeout,
     so a stalled resolver cannot hang the enumeration.
     """
+    # Phase 6: DNS-layer scope — an out-of-scope name is refused
+    # before the resolver is touched (ScopeBlockedError propagates
+    # to the caller, which counts it separately from DNS failure).
+    enforce_scope_host(host)
     ips = resolve_hostname(host, timeout=timeout)
     a = sorted({ip for ip in ips if "." in ip and ":" not in ip})
     aaaa = sorted({ip for ip in ips if ":" in ip})
@@ -883,6 +912,7 @@ def _cname_lookup(host: str, timeout: float = 5.0) -> list[str]:
     """
     if dns is None:
         return []
+    enforce_scope_host(host)
     try:
         resolver = dns.resolver.Resolver()
         if not resolver.nameservers:
@@ -950,18 +980,19 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     of a live website.
     """
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
-    domain = normalize_domain(raw)
-    if not domain:
-        ctx.console.print("[red][!] No domain entered.[/red]")
+    try:
+        domain = validate_domain(raw)
+    except ValueError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(domain):
+    if not ctx.require_authorization(domain):
         return None
     session = get_session(timeout=ctx.timeout)
     allow_private = bool(ctx.options.get("allow_private", False))
     http_check = bool(ctx.options.get("http_check", False))
 
     # --- Passive source: crt.sh certificate transparency logs ---
-    ctx.console.print("[cyan][*] Querying crt.sh for {} ...[/cyan]".format(domain))
+    ctx.console.print("[cyan][*] Querying crt.sh for {} ...[/cyan]".format(escape_markup(domain)))
     crtsh_names, crtsh_status, crtsh_detail = _query_crtsh(
         session, domain, ctx.timeout, allow_private
     )
@@ -970,7 +1001,7 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[cyan][*] crt.sh returned {} subdomains.[/cyan]".format(len(crtsh_names)))
     else:
         ctx.console.print(
-            "[yellow][!] crt.sh {} - continuing with wordlist only.[/yellow]".format(crtsh_detail)
+            "[yellow][!] crt.sh {} - continuing with wordlist only.[/yellow]".format(escape_markup(crtsh_detail))
         )
 
     # --- Wildcard DNS detection (IPv4 and IPv6) ---
@@ -978,6 +1009,14 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     wildcard_v6: set[str] = set()
     for _ in range(3):
         probe = "isf-wildcard-{}-{}".format(secrets.token_hex(3), domain)
+        try:
+            enforce_scope_host(probe)
+        except SSRFBlockedError:
+            # Scope does not cover subdomains of the target (declare
+            # '*.{}' to enumerate them); wildcard detection and the
+            # per-name DNS validation below are scope-blocked, and
+            # the summary says so instead of faking DNS failures.
+            break
         for ip in resolve_hostname(probe):
             (wildcard_v6 if ":" in ip else wildcard_v4).add(ip)
     wildcard_ips = wildcard_v4 | wildcard_v6
@@ -1005,12 +1044,23 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
                     )
                     custom = custom[:MAX_WORDLIST_WORDS]
                 words = custom
-                ctx.console.print("[cyan][*] Using custom wordlist: {} ({} words)[/cyan]".format(wordlist_path, len(words)))
+                ctx.console.print("[cyan][*] Using custom wordlist: {} ({} words)[/cyan]".format(escape_markup(wordlist_path), len(words)))
         except OSError as exc:
-            ctx.console.print("[red][!] Could not read wordlist: {}[/red]".format(exc))
+            ctx.console.print("[red][!] Could not read wordlist: {}[/red]".format(escape_markup(exc)))
             return None
+    # Custom wordlist entries are untrusted input: only real DNS
+    # labels may become probe hosts (no spaces, dots or shell text).
+    valid_words = [w for w in words
+                   if re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$", w)]
+    if len(valid_words) != len(words):
+        ctx.console.print(
+            "[yellow][!] Skipped {} wordlist entr{} that are not valid "
+            "DNS labels.[/yellow]".format(
+                len(words) - len(valid_words),
+                "y" if len(words) - len(valid_words) == 1 else "ies"))
+        words = valid_words
     wordlist_hosts = {"{}.{}".format(word, domain) for word in words}
-    ctx.console.print("[cyan][*] Checking {} subdomains of {} ...[/cyan]".format(len(words), domain))
+    ctx.console.print("[cyan][*] Checking {} subdomains of {} ...[/cyan]".format(len(words), escape_markup(domain)))
 
     # --- DNS validation: A / AAAA (+ CNAME for live hosts) ---
     # Internal entries keep the real source set; rows are rendered
@@ -1019,20 +1069,33 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     found: dict[str, dict[str, object]] = {}
     wordlist_failed = 0
     wildcard_excluded = 0
+    scope_blocked = 0
 
-    def _validate(host: str) -> tuple[str, dict[str, object], list[str], list[str], bool, list[str]]:
+    def _validate(host: str) -> tuple[str, dict[str, object], list[str], list[str], bool, list[str], bool]:
         try:
             records = _resolve_records(host, timeout=ctx.timeout)
+        except SSRFBlockedError:
+            # Out of the declared scope: never resolved, counted
+            # separately so it is never reported as a DNS failure.
+            return host, {"a": [], "aaaa": [], "error": "scope blocked"}, [], [], False, [], True
         except Exception:
             # A single broken resolver answer must never kill the run.
             records = {"a": [], "aaaa": [], "error": "DNS lookup error"}
         live_a, live_aaaa, is_wildcard = _classify_records(records, wildcard_v4, wildcard_v6)
-        cnames = _cname_lookup(host, timeout=ctx.timeout) if (live_a or live_aaaa) else []
-        return host, records, live_a, live_aaaa, is_wildcard, cnames
+        cnames: list[str] = []
+        if live_a or live_aaaa:
+            try:
+                cnames = _cname_lookup(host, timeout=ctx.timeout)
+            except SSRFBlockedError:
+                cnames = []
+        return host, records, live_a, live_aaaa, is_wildcard, cnames, False
 
     candidates = sorted(crtsh_set | wordlist_hosts)
     with ThreadPoolExecutor(max_workers=ctx.threads) as pool:
-        for host, records, live_a, live_aaaa, is_wildcard, cnames in pool.map(_validate, candidates):
+        for host, records, live_a, live_aaaa, is_wildcard, cnames, blocked in pool.map(_validate, candidates):
+            if blocked:
+                scope_blocked += 1
+                continue
             sources = set()
             if host in crtsh_set:
                 sources.add("crt.sh")
@@ -1108,10 +1171,11 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     for row in rows:
         if row["state"] == SUBDOMAIN_STATE_FAILED:
             ctx.console.print("[dim][-] {}  ({} - DNS resolution failed)[/dim]".format(
-                row["subdomain"], row["source"]))
+                escape_markup(row["subdomain"]), escape_markup(row["source"])))
         else:
             ctx.console.print("[green][+] FOUND[/green] {}  ->  {}  ({}, {})".format(
-                row["subdomain"], row["ip"], row["source"], row["state"]))
+                escape_markup(row["subdomain"]), escape_markup(row["ip"]),
+                escape_markup(row["source"]), escape_markup(row["state"])))
     discovered = len(rows)
     resolved_count = counts[SUBDOMAIN_STATE_RESOLVED] + counts[SUBDOMAIN_STATE_HTTP] + counts[SUBDOMAIN_STATE_HTTPS]
     reachable_count = counts[SUBDOMAIN_STATE_HTTP] + counts[SUBDOMAIN_STATE_HTTPS]
@@ -1128,6 +1192,12 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
             wildcard_excluded, crtsh_detail, len(words), wordlist_failed,
         )
     )
+    if scope_blocked:
+        summary += (
+            " {} name(s) were outside the declared scope and were "
+            "not resolved (declare '*.{}' in the scope to enumerate "
+            "subdomains).".format(scope_blocked, domain)
+        )
     return ToolResult("subdomain-finder", "Subdomain Finder", domain, rows, summary,
                       {"wildcard": sorted(wildcard_ips),
                        "http_check": http_check,
@@ -1138,6 +1208,7 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
                                         "resolved": resolved_count,
                                         "failed": wordlist_failed},
                        },
+                       "scope_blocked": scope_blocked,
                        "counts": {"discovered": discovered,
                                   "dns_resolved": resolved_count,
                                   "http_reachable": counts[SUBDOMAIN_STATE_HTTP],
@@ -1198,7 +1269,7 @@ def _san_ip_names(cert: dict) -> list[str]:
 
 def _subject_cn(cert: dict) -> str:
     """CommonName from the certificate subject, or "" when absent."""
-    return dict(item[0] for item in cert.get("subject", [])).get("commonName", "")
+    return dict(item[0] for item in cert.get("subject", []) if item).get("commonName", "")
 
 
 def _match_hostname(cert: dict, host: str) -> tuple[bool, str, Optional[str]]:
@@ -1242,12 +1313,11 @@ def _match_hostname(cert: dict, host: str) -> tuple[bool, str, Optional[str]]:
 def _apex_domain(host: str) -> str:
     """Best-effort apex domain for ``host`` (strip the left-most label).
 
-    For a two-label host the apex is the host itself. Limitation: a
-    multi-level public suffix such as ``co.uk`` is not resolved, so
+    For a two-label host the apex is the host itself. A multi-level
+    public suffix such as ``co.uk`` is handled by label count only:
     the apex of ``www.example.co.uk`` is computed as ``example.co.uk``
-    (correct here) but the apex of ``a.b.example.co.uk`` comes out as
-    ``b.example.co.uk`` instead of ``example.co.uk``. The value is
-    shown in the output, never silently assumed.
+    and the apex of ``a.b.example.co.uk`` as ``b.example.co.uk``. The
+    computed apex is shown in the output, never silently assumed.
     """
     labels = (host or "").strip().rstrip(".").split(".")
     if len(labels) <= 2:
@@ -1351,16 +1421,21 @@ def _decode_peer_cert(secure) -> dict:
 
 
 def _fetch_certificate(
-    host: str, timeout: float
+    host: str, timeout: float, allow_private: bool = False
 ) -> tuple[dict, Optional[str], Optional[tuple], bool, str]:
     """Fetch the peer certificate for ``host`` on port 443 with SNI.
 
     Returns ``(cert, tls_version, cipher, chain_ok, chain_error)``.
-    The first attempt uses the default verifying context (system trust
-    store, TLS verification ON, ``check_hostname=False`` because the
-    hostname is verified separately by ``_match_hostname`` so each
-    check can be reported on its own). If the handshake fails only
-    because the chain is untrusted or the dates are bad
+    The host is validated and resolved exactly once through
+    ``resolve_and_validate_host`` and the TCP connection is pinned
+    to a validated public address (SNI keeps the original hostname),
+    so a private/metadata target or a DNS answer that changes after
+    validation can never move the connection. The first attempt uses
+    the default verifying context (system trust store, TLS
+    verification ON, ``check_hostname=False`` because the hostname
+    is verified separately by ``_match_hostname`` so each check can
+    be reported on its own). If the handshake fails only because the
+    chain is untrusted or the dates are bad
     (``SSLCertVerificationError``), the connection is retried once
     with a non-verifying context for the sole purpose of reading the
     presented certificate; ``chain_ok`` stays False and the original
@@ -1368,11 +1443,23 @@ def _fetch_certificate(
     never reported as trusted on the basis of that second connection.
     Network errors (DNS, refused, timeout) propagate to the caller.
     """
+    ascii_host, ips = resolve_and_validate_host(
+        host, allow_private=allow_private, timeout=max(1.0, float(timeout)))
+
+    def _connect():
+        last_error = None
+        for ip in ips:
+            try:
+                return socket.create_connection((ip, 443), timeout=timeout)
+            except OSError as exc:
+                last_error = exc
+        raise last_error
+
     verify_ctx = ssl.create_default_context()
     verify_ctx.check_hostname = False
     try:
-        with socket.create_connection((host, 443), timeout=timeout) as sock:
-            with verify_ctx.wrap_socket(sock, server_hostname=host) as secure:
+        with _connect() as sock:
+            with verify_ctx.wrap_socket(sock, server_hostname=ascii_host) as secure:
                 return (
                     secure.getpeercert(),
                     secure.version(),
@@ -1384,8 +1471,8 @@ def _fetch_certificate(
         insecure_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         insecure_ctx.check_hostname = False
         insecure_ctx.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((host, 443), timeout=timeout) as sock:
-            with insecure_ctx.wrap_socket(sock, server_hostname=host) as secure:
+        with _connect() as sock:
+            with insecure_ctx.wrap_socket(sock, server_hostname=ascii_host) as secure:
                 return (
                     _decode_peer_cert(secure),
                     secure.version(),
@@ -1398,17 +1485,29 @@ def _fetch_certificate(
 def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
     """[13] Fetch a website's SSL certificate, validate it and report expiry."""
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
-    host = normalize_domain(raw)
-    if not host:
-        ctx.console.print("[red][!] No domain entered.[/red]")
+    try:
+        # A domain or an IP literal; anything else is refused before
+        # the authorization prompt and before any network contact.
+        candidate = normalize_domain(raw)
+        try:
+            host = validate_domain(candidate)
+        except ValueError:
+            host = validate_host((raw or "").strip().strip("[]"))
+    except ValueError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
-    if not ctx.confirm_authorization(host):
+    if not ctx.require_authorization(host):
         return None
-    ctx.console.print("[cyan][*] Fetching SSL certificate for {} ...[/cyan]".format(host))
+    ctx.console.print("[cyan][*] Fetching SSL certificate for {} ...[/cyan]".format(escape_markup(host)))
     try:
         cert, tls_version, cipher, chain_ok, chain_error = _fetch_certificate(
-            host, ctx.timeout
+            host, ctx.timeout,
+            allow_private=bool(ctx.options.get("allow_private", False)),
         )
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(
+            escape_markup(describe_fetch_error(exc))))
+        return None
     except socket.gaierror:
         ctx.console.print("[red][!] Could not resolve domain.[/red]")
         return None
@@ -1416,13 +1515,13 @@ def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] Connection refused - port 443 may be closed.[/red]")
         return None
     except ssl.SSLError as exc:
-        ctx.console.print("[red][!] SSL error: {}[/red]".format(exc))
+        ctx.console.print("[red][!] SSL error: {}[/red]".format(escape_markup(exc)))
         return None
     except (socket.timeout, OSError) as exc:
-        ctx.console.print("[red][!] Error: {}[/red]".format(exc))
+        ctx.console.print("[red][!] Error: {}[/red]".format(escape_markup(exc)))
         return None
-    subject = dict(item[0] for item in cert.get("subject", []))
-    issuer = dict(item[0] for item in cert.get("issuer", []))
+    subject = dict(item[0] for item in cert.get("subject", []) if item)
+    issuer = dict(item[0] for item in cert.get("issuer", []) if item)
     not_before, not_after = _parse_cert_dates(cert)
     date_status, days_left = _cert_date_status(not_before, not_after)
     if date_status == "expired":
@@ -1437,7 +1536,7 @@ def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
         validity = "Expires soon: {} day(s) left.".format(days_left)
     else:
         validity = "Valid for {} more day(s).".format(days_left)
-    sans = _san_dns_names(cert)
+    sans = _san_dns_names(cert) + _san_ip_names(cert)
     matched, match_kind, matched_name = _match_hostname(cert, host)
     apex, apex_covered, apex_kind, apex_name = _covers_apex(cert, host)
     if matched:
@@ -1446,7 +1545,14 @@ def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
         )
     else:
         hostname_check = "FAIL - no SAN in this certificate matches {}".format(host)
-    if apex_covered:
+    try:
+        ipaddress.ip_address(host)
+        apex_check = "N/A - target is an IP address, not a domain"
+    except ValueError:
+        apex_check = None
+    if apex_check is not None:
+        pass
+    elif apex_covered:
         apex_check = "PASS - {} is covered by SAN {} ({} match)".format(
             apex, apex_name, apex_kind
         )

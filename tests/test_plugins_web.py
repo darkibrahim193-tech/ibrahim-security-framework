@@ -1039,6 +1039,12 @@ def _run_ssl(monkeypatch, target, cert, verify_error=None, fallback_cert=None):
         "isf.plugins.web.socket.create_connection",
         lambda addr, timeout=None: _FakeSocket(),
     )
+    # The certificate fetch validates + pins the host first; resolve
+    # to a public address without live DNS.
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
+    )
     verify_ctx = _FakeContext(cert, verify_error=verify_error)
     monkeypatch.setattr(
         "isf.plugins.web.ssl.create_default_context",
@@ -1214,6 +1220,10 @@ def test_ssl_info_unresolvable_domain(monkeypatch):
         raise socket.gaierror("Name or service not known")
 
     monkeypatch.setattr("isf.plugins.web.socket.create_connection", fail_connect)
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: ([], "NXDOMAIN"),
+    )
     ctx = make_ctx(target="nonexistent.invalid")
     assert run_ssl_info(ctx) is None
 
@@ -1223,6 +1233,10 @@ def test_ssl_info_connection_refused(monkeypatch):
         raise ConnectionRefusedError("Connection refused")
 
     monkeypatch.setattr("isf.plugins.web.socket.create_connection", refused)
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
+    )
     assert run_ssl_info(make_ctx(target="example.com")) is None
 
 
@@ -1234,6 +1248,10 @@ def test_ssl_info_handshake_error_returns_none(monkeypatch):
     monkeypatch.setattr(
         "isf.plugins.web.socket.create_connection",
         lambda addr, timeout=None: _FakeSocket(),
+    )
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
     )
     monkeypatch.setattr(
         "isf.plugins.web.ssl.create_default_context", lambda: ctx)

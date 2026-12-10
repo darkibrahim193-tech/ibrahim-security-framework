@@ -127,7 +127,7 @@ def test_discover_json_inputs_top_level_and_nested_limit():
     assert any("is a list" in limit for limit in limits)
 
 
-def test_discover_inputs_reports_js_limitation():
+def test_discover_inputs_reports_js_coverage_note():
     found = discover_inputs(URL_SINGLE)
     assert any("JavaScript" in limit for limit in found["coverage_notes"])
 

@@ -1,0 +1,1 @@
+{"author":"DARK IBRAHIM","description":"Example local plugin: offline MD5/SHA-1/SHA-256 hashing of text you supply.","entry_point":"text_hash:register","isf_version":">=7.0,<9.0","name":"example-text-hash","requires_authorization":false,"version":"1.0.0"}

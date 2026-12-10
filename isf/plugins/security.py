@@ -21,7 +21,8 @@ from typing import Optional
 import requests
 
 from isf.core.report import ToolResult
-from isf.core.utils import get_session
+from isf.core.utils import escape_markup
+from isf.core.utils import SSRFBlockedError, get_session, safe_fetch
 from isf.plugins import Plugin, ToolContext
 
 MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$")
@@ -219,21 +220,24 @@ def run_mac_lookup(ctx: ToolContext) -> Optional[ToolResult]:
     if not MAC_RE.match(mac):
         ctx.console.print("[red][!] Invalid MAC format. Use AA:BB:CC:DD:EE:FF[/red]")
         return None
-    if not ctx.confirm_authorization(mac):
+    if not ctx.require_authorization(mac):
         return None
     oui = mac.upper().replace("-", ":")[:8]
     ctx.console.print("[cyan][*] Looking up vendor ...[/cyan]")
     session = get_session(timeout=ctx.timeout)
     vendor = "unknown"
     try:
-        response = session.get("https://api.macvendors.com/{}".format(mac), timeout=ctx.timeout)
+        # Fixed vendor API host, fetched through the SSRF guard.
+        response = safe_fetch(
+            session, "https://api.macvendors.com/{}".format(mac),
+            timeout=ctx.timeout)
         if response.status_code == 200 and response.text.strip():
             vendor = response.text.strip()
         elif response.status_code == 404:
             vendor = "not found in the database"
         else:
             vendor = "lookup service returned an unexpected response"
-    except requests.RequestException:
+    except (requests.RequestException, SSRFBlockedError):
         vendor = "vendor API unreachable (no internet?) - OUI shown above"
     return ToolResult("mac-lookup", "MAC Address Lookup", mac,
                       [{"label": "MAC", "value": mac},
@@ -272,7 +276,7 @@ def run_jwt_decode(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         decoded = decode_jwt(token)
     except ValueError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
     rows = [{"label": "Algorithm", "value": str(decoded["header"].get("alg", "unknown"))}]
     for key, value in decoded["header"].items():

@@ -1,6 +1,165 @@
 # Changelog
 
-## [Unreleased] - 2026-12-04 - OPTION 24 SQLi/XSS PROFESSIONAL UPGRADE
+## [8.0.0] - 2026-12-10 - NEXT GENERATION SECURITY FRAMEWORK
+
+All six roadmap phases are built and tested. ISF stays free
+through v8.0.8. 60 tools, menu 01-60 + Exit 61.
+Tests: **1185 passed**.
+
+- **Advanced Information Gathering — tools 52-60**: nine new
+  tools in their own **Advanced Information Gathering** menu
+  category (51 + 9 = **60 tools**, Exit 61; tools 01-51 keep
+  their numbers): SpiderFoot Integration (JSON/CSV export import
+  plus run mode for an installed SpiderFoot), Subdomain
+  Discovery (crt.sh + extended wordlist, wildcard detection,
+  takeover candidate signals), DNS Enumeration (full record set,
+  SPF/DMARC/DKIM/CAA, AXFR check on the zone's own nameservers),
+  WHOIS Intelligence (age/expiry signals), IP Intelligence
+  (reverse DNS, ASN/geo/hosting), Email Intelligence (MX/SPF/
+  DMARC, disposable/role signals, Gravatar), SSL Certificate
+  Discovery (SANs, TLS version/cipher, legacy-TLS and CT-log
+  discovery), OSINT Report Generator (tools 53-58 aggregated)
+  and JSON/HTML Export. Detection/reporting only,
+  authorization-gated network tools, existing dependencies only.
+  Guide: `docs/advanced-information-gathering.md`.
+- **Advanced Web Security pack v2.0.2 — tools 42-51**: ten
+  professional analyzers in their own **Advanced Web Security**
+  menu category: SQLi Analyzer, XSS Analyzer, CSRF Checker,
+  IDOR/BOLA Checker, SSRF Detector, SSTI Detector, Path Traversal,
+  Smuggling Config, Misconfig Scanner, API Security. Detection
+  only, authorization-gated, Python standard library only, local
+  lab + self-test included. v2.0.2 fixes: lab request counting
+  (the permission-refusal zero-request check is real), an
+  unreachable target reports scan-incomplete instead of no
+  findings, and the pack HTTP client pins each connection to a
+  validated address (resolve once, public unless
+  `--allow-private` for the configured target, Host/SNI/
+  certificate hostname preserved, redirects re-validated and
+  re-pinned per hop). Engine: `isf/web_security/`; guide:
+  `docs/advanced-web-security-pack.md`.
+
+- **CLI robustness fixes**: non-UTF-8 console encodings no longer
+  crash `--list` or the menu (unencodable characters are replaced);
+  `--api-port` is validated to 1-65535 with a clean error; a missing
+  home directory falls back instead of stopping startup, and quoted
+  `"false"`/`"no"`/`"0"` config booleans parse as false; empty
+  `--tool`/`--plugin-*` values are a clean error instead of opening
+  the menu; a failed report save exits non-zero; Android menu
+  prompts cancel cleanly on EOF/Ctrl-C; subprocess output is decoded
+  with replacement; ANSI/ESC sequences are stripped from untrusted
+  strings in console and TXT report output.
+- **Phase 1 — Core Hardening**: every HTTP path through the SSRF
+  guard (fixed-host APIs included), pinned socket tools (SSL,
+  WHOIS), strict domain/host validation, clean escaped errors,
+  unified finding schema with evidence + confidence,
+  false-positive fixes (CORS, CVE candidates), one authorization
+  gate on all 24 active tools.
+- **Phase 2 — Advanced Web Security**: API security + passive CSRF
+  and two-account IDOR/BOLA in `vuln-scan`; SSTI (safe arithmetic
+  probes) + advanced XSS context/DOM analysis in `sqli-xss`.
+  Authorization-gated, GET-only, candidate findings with evidence.
+- **Phase 3 — Android Intelligence**: read-only ADB audit of your
+  own device in `device-audit`, APK signer certificate detail +
+  debug-certificate detection + rotation history, deep manifest
+  analysis (exported components, deep links, flags, dangerous
+  permission combinations).
+- **Phase 4 — Professional Reporting**: CVSS v3.1 + CWE per
+  finding, SARIF 2.1.0, stdlib-only PDF report, redacted
+  SHA-256 evidence bundle; JSON/HTML/TXT/PDF/SARIF/evidence all
+  render from one finding list with identical counts.
+- **Phase 5 — Framework Engine**: scan profiles
+  (quick/standard/deep/custom), scope manager enforced before any
+  network contact, loopback + token local API mode, local-only
+  plugin management with manifest + SHA-256.
+- **Audit fixes**: fresh-environment test hermeticity, blind-SQLi
+  boolean probes append to the original value, report redaction
+  enforced in every export format (JSON/HTML/TXT/PDF/SARIF/
+  evidence), `phonenumbers` lazy-loaded only when Phone Info runs
+  (faster startup, far less RAM on phone), NetHunter `apt` install
+  steps, and registry discovery no longer repeats warnings.
+- **Phase 6 — Quality Assurance**: offline `--self-check` device
+  verification, DNS-layer scope enforcement, full framework
+  security audit fixes, CI matrix Python 3.9-3.13 with lint and
+  tag ZIP packaging, controlled integration tests.
+
+### Included in 8.0.0 - Phase 6 Quality Assurance (v8.0.0)
+
+- **Device self-check** (`isf --self-check`): one offline command
+  verifies Python version, platform, dependencies, terminal, core
+  modules, the 41-tool registry, JSON/PDF/SARIF rendering and the
+  SSRF/scope guards — built for the NetHunter/ARM64 phone test.
+  Guide: `docs/quality-assurance.md`.
+- **DNS-layer scope enforcement**: subdomain finder candidates and
+  wildcard probes, DNS lookup (including `_dmarc.<domain>`), DNS
+  timing, IP-version resolution and direct-socket target
+  resolution are scope-checked before the resolver is touched;
+  out-of-scope names are counted and reported, never resolved.
+- **Security audit fixes**: manifest XML `DOCTYPE`/`ENTITY`
+  refused before parsing; password-audit prompt hides input and
+  the mask shows no characters; size caps on profile/scope JSON,
+  plugin manifests/state, config and quarantine metadata; plugin
+  hashing streams and never follows symlinks; APK signature
+  verification enforces the 500 MB cap before reading; API mode
+  handler timeout, one request per connection, bounded job queue
+  and retained jobs.
+- **CI/CD**: lint job (ruff, py39 target), test matrix Python
+  3.9-3.13 with coverage floor and self-check, tag-only release
+  ZIP artifact job; `permissions: contents: read`, no secrets,
+  nothing auto-published.
+- **Integration tests**: profile + scope scan to all report
+  formats with identical counts, API job to report, plugin
+  enable/run/disable, synthetic APK to report — fully offline.
+- Version remains **7.9.0**; 41 tools, menu 01-41 + Exit 42.
+  Tests: **1051 passed** (1025 Phase 5 baseline + 26 new Phase 6
+  tests).
+
+### Included in 8.0.0 - Phase 5 Framework Engine (v8.0.0)
+
+- **Scan profiles** (`--profile quick|standard|deep`, `--profile-file` custom JSON, `--list-profiles`): check families inside the host tools (API/CSRF in `vuln-scan`, SSTI/advanced-XSS + mode in `sqli-xss`) plus request budget, timeout, rate limit, parameter/page caps and probe delay. Explicit CLI flags win; no profile means Phase 4 behaviour exactly; an invalid profile is a clean error and no scan starts. Engine: `isf/core/engine.py`.
+- **Scope manager** (`--scope`/`--scope-host` exact + `*.example.com` wildcard, `--scope-path`, `--scope-exclude-path`, `--scope-file`, `--scope-max-requests`, `--scope-rate`): enforced in the shared fetch layer (`safe_fetch`/`safe_post` + pinned socket helper), process-wide so threaded tools cannot bypass it. Out-of-scope URLs/hosts/paths and redirects leaving scope are refused before DNS or any network contact (`SCOPE_BLOCKED`); budget/rate enforced per run; profile + scope combine stricter-wins. Scope never replaces the authorization gate.
+- **API mode** (`--api`, stdlib only): binds 127.0.0.1 by default; non-loopback needs `--api-allow-remote` AND `ISF_API_TOKEN`; token required on every endpoint (env or generated-and-shown-once, never logged); `GET /health|/tools|/profiles`, `POST /jobs` (authorization flag + scope enforced, built-in profiles only, no file paths/account headers/allow-private over HTTP), `GET /jobs/<id>` and `/report?format=json|sarif`; JSON-only, 64 KB body cap, rate limit, redacted responses, jobs serialised reusing existing tools. Engine: `isf/core/api_mode.py`.
+- **Local plugin management** (`--plugin-list/info/enable/disable/run`, `--plugins-dir`): manifest JSON (name/version/author/description/entry point/ISF compatibility) loaded only from a user-controlled local directory; no download/install/auto-update; disabled or incompatible plugins are never imported; enable state persisted atomically at `~/.isf/plugin-state.json` (0600); per-file + combined SHA-256 in `--plugin-info`; broken plugins isolated; core-slug collisions refused; enabled plugin tools are CLI-only so menu 01-41 + Exit 42 never changes. Example `example-text-hash` plugin shipped disabled. Engine: `isf/core/external_plugins.py`; guide: `docs/framework-engine.md`.
+- Version remains **7.9.0**; 41 tools, menu 01-41 + Exit 42. Tests: **1025 passed** (972 Phase 4 baseline + 53 new Phase 5 tests).
+
+### Included in 8.0.0 - Phase 4 Professional Reporting (v8.0.0)
+
+- **CVSS v3.1 + CWE enrichment for every finding**: FIRST-spec base-score calculator (`isf/core/cvss.py`, verified against published example vectors) and a curated finding catalog (`isf/core/finding_catalog.py`, 50+ types across web/API, headers, Android and ADB) with a default vector and written rationale per type. Vectors are chosen per severity variant so the CVSS band matches the finding severity; unmapped types and severity variants with no meaningful base score get `cvss: null` with an explanatory note — no invented scores. CVE candidates carry the NVD-published score when available. CWE id/name/reference URL fill the schema everywhere; a producer-set CWE wins.
+- **SARIF 2.1.0 export** (`--sarif`, menu `s`): one rule per finding type with CWE/CVSS properties and `security-severity`, one result per finding, level from severity, endpoint/target locations, stable `partialFingerprints`, candidates labelled.
+- **PDF report** (`--pdf`, menu `p`): stdlib-only writer (no new dependency), cover header, executive summary with severity counts, findings table, per-finding CVSS/CWE/confidence/evidence/remediation detail, page-number footers.
+- **Evidence management** (`--evidence`, menu `e`): credential redaction before saving (auth/cookie/API-key headers, secret assignments, Bearer/JWT, URL passwords, device serials), SHA-256 per evidence item, captured-at timestamp, source record, deduplication with an index; the bundle is saved alongside every report with findings.
+- **Cross-format consistency**: JSON/HTML/TXT/PDF/SARIF/evidence all render from one prepared finding list; APK deep-manifest and ADB-audit findings now flow into the unified report findings. Guide: `docs/professional-reporting.md`. Version remains **7.9.0**; 41 tools, menu 01-41 + Exit 42. Tests: **972 passed** (936 Phase 3 baseline + 36 new Phase 4 tests).
+
+### Included in 8.0.0 - Phase 3 Android Intelligence (v8.0.0)
+
+- **ADB audit of your own device** inside `device-audit` (`--adb`, `--adb-serial`, `--adb-tcp IP:PORT`): explicit ownership confirmation before any command runs (menu prompt + serial pick, `--authorize` in CLI), fixed read-only queries only (`getprop`, `settings get`, lock state, package count), private/LAN network targets only, missing adb / no device reported plainly as unavailable, serial masked in results and reports. Checks verified boot, bootloader lock, security patch age, ADB-over-TCP and wireless/USB debugging exposure, developer options, screen lock, encryption and unknown-source installs, with unified-schema findings. Engine: `isf/android/adb_audit.py`.
+- **APK signature deepening** in `apk-analyze`: per-signer certificate detail (subject, issuer, serial, validity, signature algorithm, key algorithm/size, SHA-256 fingerprint, self-signed signal), Android debug-certificate detection, weak signature algorithm and sub-2048-bit RSA flags, multiple-signer and certificate-chain reporting, and v3 proof-of-rotation signer history. VERIFIED / FAILED / UNSIGNED verdicts unchanged.
+- **Deeper manifest analysis** (`manifest_deep`): exported component inventory with permission protection, browsable deep links with scheme/host/path and autoVerify state, provider authorities and grantUriPermissions, application flags (debuggable, allowBackup, cleartext, network security config, legacy external storage, extractNativeLibs, testOnly), device-admin/accessibility declarations, and dangerous permission combinations as confidence-scored potential candidates.
+- Guide: `docs/android-intelligence.md`. Version remains **7.9.0**; 41 tools, menu 01-41 + Exit 42. Tests: **936 passed** (917 Phase 2 baseline + 19 new Phase 3 tests).
+
+### Included in 8.0.0 - Phase 2 Advanced Web Security (v8.0.0)
+
+- **Five advanced web check families inside existing tools** (menu stays 01-41 + Exit 42, still 41 tools): API Security analysis and passive CSRF analysis in `vuln-scan` (`--advanced-web`), two-account IDOR/BOLA in `vuln-scan` (`--idor-url` + `--account-a` / `--account-b`), SSTI detection and advanced XSS analysis in `sqli-xss` (`--advanced-web`). Engine: `isf/plugins/advanced_web.py`; guide: `docs/advanced-web.md`.
+- **API Security**: target + curated well-known API paths (GET only, same origin), soft-404 baseline against SPA fallbacks, exposed docs/schema, unauthenticated sensitive fields (field names only in evidence), API CORS policy, missing `X-Content-Type-Options`, cacheable sensitive responses, verbose error detail, auth-gated paths and rate-limit signals; probing stops on HTTP 429.
+- **IDOR/BOLA**: user-supplied object URLs compared as account A, account B and unauthenticated (max 10, same host). No ID enumeration, no credential guessing; account headers are never printed, logged or saved in reports.
+- **SSTI**: harmless arithmetic probes across six template syntax families with a plain-text control — a candidate needs the computed product absent from baseline and control. No attribute, file or command payloads.
+- **CSRF**: passive form/cookie analysis only (token field presence, state-changing GET forms, SameSite/Secure/HttpOnly); nothing is submitted, Origin/Referer enforcement is reported as not actively tested.
+- **Advanced XSS**: harmless marker reflection with context classification (script / attribute / URL / HTML / comment) and encoding checks, static DOM source+sink signals in inline and same-host external scripts; stored XSS reported as not tested.
+- All Phase 2 checks run behind the shared authorization gate, through `safe_fetch`, rate-limited and request-capped, with unified-schema POTENTIAL CANDIDATE / configuration findings.
+- Version remains **7.9.0**; 41 tools. Tests: **917 passed** (875 Phase 1 baseline + 42 new Phase 2 tests, including a local-lab integration test).
+
+### Included in 8.0.0 - Phase 1 Core Hardening (v8.0.0)
+
+- **Every HTTP path through the SSRF guard**: the fixed-host API calls (NVD, GitHub username, username platforms, MAC vendor, IP lookup services, update check) now use `safe_fetch` — validated DNS, pinned connection, capped body, guarded redirects — like every user-target fetch already did.
+- **Pinned socket tools**: SSL certificate fetch and WHOIS resolve and validate the host once and connect to the validated public address (SNI/query unchanged); private or metadata targets are refused unless `--allow-private` is given. WHOIS replies are size-capped with a wall-clock deadline.
+- **Strict target validation**: shared `validate_domain` for DNS lookup/timing, subdomain finder, WHOIS and dorking (no spaces, control characters, empty labels or IP-as-domain reaching a resolver or query line); stronger `is_valid_host` (canonical IPs, label rules, bracketed IPv6); custom subdomain wordlist entries must be real DNS labels.
+- **Clean errors everywhere**: user/server-controlled text is escaped before it enters Rich markup, so a target or error containing `[/foo]` can no longer crash the error path or restyle output; JSON reports survive bytes/set cells.
+- **Unified finding schema**: findings carry title, severity, confidence (0-100), evidence, remediation, a CWE-ready field and status (`confirmed` / `potential_candidate` / `configuration` / `informational`) in JSON, HTML and TXT reports. Header findings are configuration findings; SQLi/XSS and CVE keyword matches are potential candidates with confidence.
+- **False-positive fixes**: CORS wildcard origin with credentials is RISKY (browsers block credentialed wildcard reads), while a reflected `null` origin with credentials is VULNERABLE; CVE keyword matches are labelled POTENTIAL CANDIDATE; technology detection reports a confidence score.
+- **Authorization gate unified**: every active tool uses the shared `require_authorization()` gate after target validation.
+- **IPv6**: port scan and ping TCP fallback use the correct socket family for IPv6 targets.
+- Version remains **7.9.0**; 41 tools. Tests: **875 passed** (801 baseline + 74 new Phase 1 tests).
+
+### Included in 8.0.0 - 2026-12-04 - OPTION 24 SQLi/XSS PROFESSIONAL UPGRADE
 
 - **SQLi / XSS Checker** (`sqli-xss`, menu 24) upgraded to a modular Web Input Discovery and SQL Injection Assessment Engine (`isf/plugins/sqli_engine.py`, ~1000 lines; `isf/plugins/ethical_tools.py` keeps `probe_sqli_xss`, `run_sqli_xss`, `detect_sqli_errors`, `reflection_found`, `SQLI_PROBES`, `XSS_TOKEN`, `MAX_TEST_PARAMS` as thin wrappers, so existing imports and tests keep working).
 - **Input discovery**: GET query parameters (duplicates preserved, each name tested once with all occurrences replaced), HTML forms (GET + POST via stdlib `html.parser`, no new dependency), JSON inputs (top-level keys, depth <= 2), URL query parsing, input source tracking (`url-query` / `form-get` / `form-post` / `json` / `default`), and discovery coverage reporting (discovered, skipped and untested inputs each recorded with a reason).
@@ -25,7 +184,7 @@
 - Boolean differential compares true/false responses against the baseline; timing anomalies are recorded as inconclusive with reasons.
 - Platform steps for Kali / NetHunter Rootless / ARM64 are documented for on-device runs.
 
-## [Unreleased] - 2026-12-04 - MENU RENUMBERING
+### Included in 8.0.0 - 2026-12-04 - MENU RENUMBERING
 
 - **Menu numbers 01-42, sequential by category** - tools are now numbered in display order: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41, Exit 42. Tool slugs (`isf --tool <slug>`) and all tool behaviour are unchanged; only the menu numbers changed. No version change.
 
@@ -35,7 +194,7 @@ Version 7.9.0 grew in two stages — do not mix their counts:
 
 - **Stage 1 (2026-12-03):** six new ethical tools added to the 32 tools of v7.8.0, making **38 tools total** (Exit was then 39). Version bumped to 7.9.0 everywhere (code, pyproject, README badge, User-Agent). The original 01-32 tool numbers are unchanged at this stage; the new tools are appended as 33-38.
 - **Stage 2 (2026-12-03):** three network tools added (`dns-timing`, `ip-version`, `net-quality`), making **41 tools total** (Exit is now 42). The menu was then renumbered 01-41 sequentially by category — see the "MENU RENUMBERING" section above.
-- **Stage 3 (Unreleased, 2026-12-04):** the Option 24 SQLi/XSS upgrade plus the P0 audit fixes — see the top of this file. No new tools, still **41 tools**; the full test suite is now **680 tests**.
+- **Stage 3 (2026-12-04, shipped in 8.0.0):** the Option 24 SQLi/XSS upgrade plus the P0 audit fixes — see the top of this file. No new tools, still **41 tools**; the full test suite is now **680 tests**.
 
 ### Added
 - **Website Vulnerability Scanner** (`vuln-scan`, Web Utilities): ported from the standalone Vulnerability Scanner v3.0.6 — version-aware tech detection + real NVD CVE lookup, score 0-100 + grade. CVEs are matched to detected technology and version with severity and CVSS.
@@ -72,7 +231,7 @@ Version 7.9.0 grew in two stages — do not mix their counts:
 - New `tests/test_ip_lookup.py` (23 tests): primary ipwho.is success (incl. 103.153.170.4 Bangladesh/Chittagong), primary 429 then fallback success, fallback 403-then-HTTP success, both providers failing, rate limit on both (Retry-After reported), connection/DNS/timeout failures, invalid JSON, success=false with the provider message, 9 non-public IP rejections (private/loopback/CGNAT/link-local/multicast/unspecified/reserved), missing fields, free-tier hosting/proxy keys omitted. Header analyzer: `tests/test_grading.py` grew to 23 tests (scoring boundaries, CSP tiers, preload, HSTS on HTTP, frame-ancestors, malformed values, every deduction explained) and `tests/test_plugins_network.py` gained 4 run-level tests (redirect chain, no-redirect, HTTP target, scoring model + coverage-notes rows).
 
 ### Tests
-- New test file `tests/test_plugins_ethical.py` plus registry/menu contract updates (32 -> 38 tools). At this stage the counts were: hardening copy 450 -> **603 tests**, all passing; base copy 418 -> **571 tests**, all passing. Those were the counts at the 7.9.0 release stage — the Option 24 upgrade (Unreleased, 2026-12-04, top of this file) later grew the base suite to **680 tests** (672 after the upgrade, 680 after the P0 fixes).
+- New test file `tests/test_plugins_ethical.py` plus registry/menu contract updates (32 -> 38 tools). At this stage the counts were: hardening copy 450 -> **603 tests**, all passing; base copy 418 -> **571 tests**, all passing. Those were the counts at the 7.9.0 release stage — the Option 24 upgrade (2026-12-04, shipped in 8.0.0 above) later grew the base suite to **680 tests** (672 after the upgrade, 680 after the P0 fixes).
 
 ### Notes
 - NVD lookup matches CVEs by technology keyword with an 8s pause between calls; each CVE is listed with severity and CVSS score.

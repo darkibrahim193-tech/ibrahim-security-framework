@@ -1,7 +1,7 @@
 {
   "tool": "sqli-xss",
   "title": "SQLi / XSS Checker",
-  "version": "7.9.0",
+  "version": "8.0.0",
   "timestamp": "2026-12-04 05:25:37 UTC",
   "target": "http://127.0.0.1:45767/search?q=1",
   "summary": "SQLi/XSS check: 2 candidate(s) on 1 parameter(s). Verdict: potential candidate(s) — manual verification required.",

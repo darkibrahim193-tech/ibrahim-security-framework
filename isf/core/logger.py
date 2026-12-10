@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from isf.core.config import get_config_dir
+from isf.core.evidence import redact_text
 
 
 def setup_logger(name: str = "isf") -> logging.Logger:
@@ -49,7 +50,14 @@ def log_run(tool: str, target: str = "", log_path: Optional[Path] = None) -> Non
         path = log_path or (get_config_dir() / "history.log")
         path.parent.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Redact secrets in the target (query tokens, userinfo,
+        # cookies) and strip CR/LF from both fields so a crafted
+        # target cannot forge extra history lines.
+        safe_tool = str(tool or "-").replace("\r", " ").replace("\n", " ")
+        safe_target = redact_text(target or "-") \
+            .replace("\r", " ").replace("\n", " ")
         with path.open("a", encoding="utf-8") as handle:
-            handle.write("{} | {} | {}\n".format(stamp, tool, target or "-"))
+            handle.write("{} | {} | {}\n".format(
+                stamp, safe_tool, safe_target))
     except OSError:
         pass

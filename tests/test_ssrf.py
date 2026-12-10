@@ -383,6 +383,10 @@ def test_ip_api_lookup_reuses_shared_helper(monkeypatch):
             )
 
     monkeypatch.setattr("isf.core.utils.get_session", lambda **kw: _FakeSession())
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
+    )
     data = utils.ip_api_lookup("8.8.8.8", timeout=5)
     assert data is not None
     assert data["country"] == "Bangladesh"

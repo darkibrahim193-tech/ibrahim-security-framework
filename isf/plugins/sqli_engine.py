@@ -33,7 +33,7 @@ Safety limits (honest by design):
   authentication, and therefore can never report a "verified
   vulnerability" — only a candidate that needs manual verification.
 * No JavaScript is executed, so inputs rendered only by JavaScript
-  are not discovered; that is reported as a limitation.
+  are not discovered; that coverage note is reported with the result.
 * Only the Python standard library plus ``requests`` (already a
   project dependency) is used. No BeautifulSoup, no new dependency.
 """
@@ -366,7 +366,7 @@ def discover_json_inputs(data: Any, prefix: str = "", depth: int = 0):
     """Discover probeable keys in a decoded JSON value.
 
     Only scalar top-level / depth-2 keys become inputs. Deeper keys
-    are reported as a limitation, not silently probed.
+    are reported in the coverage notes, not silently probed.
     """
     inputs: list[dict[str, Any]] = []
     coverage_notes: list[str] = []
@@ -736,7 +736,7 @@ def assess_url(
     ``injection_points``, ``probes_attempted`` / ``probes_completed`` /
     ``probes_failed``, ``failed_probes``, ``complete``, ``verdict``,
     ``findings``, ``baseline_status``, ``error``) plus the new
-    discovery, coverage, scope, timing and limitation keys.
+    discovery, coverage, scope, timing and coverage-note keys.
     """
     mode = (mode or "both").strip().lower()
     # B4: accept the menu digits (1/2/3) here too, not only in the
@@ -962,12 +962,26 @@ def _assess_with_session(
             return ref["body"], ref["status"], detect_sqli_errors(ref["body"]), None
         return baseline_body, baseline["status"], baseline_errors, None
 
-    def _do_probe(target_input: dict[str, Any], test: str, probe: str) -> Optional[dict[str, Any]]:
-        """Send one probe, tracking attempts, failures and timing."""
+    def _do_probe(target_input: dict[str, Any], test: str, probe: str,
+                  append_to_original: bool = False) -> Optional[dict[str, Any]]:
+        """Send one probe, tracking attempts, failures and timing.
+
+        With ``append_to_original`` the probe suffix is appended to
+        the input's original value (boolean differential pair): a
+        blind endpoint such as ``WHERE name='<value>'`` only keeps
+        its baseline row when the original value is preserved, e.g.
+        ``apple' AND '1'='1``. Replacing the value would lose the
+        row for both conditions and miss the injection.
+        """
         nonlocal probes_attempted, probes_completed
         _check_payload_safe(probe)
+        effective_probe = probe
+        if append_to_original:
+            original = target_input.get("value")
+            effective_probe = "{}{}".format(
+                "" if original is None else original, probe)
         method, probe_url, data, json_body = _build_probe_request(
-            target_input, probe,
+            target_input, effective_probe,
             baseline_json_by_action.get(target_input["action"]))
         probes_attempted += 1
         points[(target_input["name"], test)] = points.get((target_input["name"], test), 0) + 1
@@ -1066,16 +1080,23 @@ def _assess_with_session(
                         "method": "db_error", "detection_method": "db_error",
                         "confidence": _confidence_for("db_error"),
                         "severity": "Medium", "input_source": target_input["source"],
+                        "title": "Possible SQL injection in parameter {!r}".format(
+                            target_input["name"]),
+                        "status": "potential_candidate", "cwe": "CWE-89",
+                        "remediation": "Use parameterised queries and "
+                                       "suppress database error details.",
                     })
                     sqli_found = True
                     break
             if not sqli_found and not assessor.request_limit_hit:
                 # Boolean differential: true condition must look like
                 # the baseline, false must look different.
-                true_fetched = _do_probe(target_input, "SQLi", BOOLEAN_TRUE_PROBE)
+                true_fetched = _do_probe(target_input, "SQLi", BOOLEAN_TRUE_PROBE,
+                                         append_to_original=True)
                 false_fetched = None
                 if true_fetched is not None:
-                    false_fetched = _do_probe(target_input, "SQLi", BOOLEAN_FALSE_PROBE)
+                    false_fetched = _do_probe(target_input, "SQLi", BOOLEAN_FALSE_PROBE,
+                                              append_to_original=True)
                 if true_fetched is not None and false_fetched is not None:
                     true_like = _responses_similar(
                         true_fetched["status"], true_fetched["body"], ref_status, ref_body)
@@ -1096,13 +1117,20 @@ def _assess_with_session(
                             "detection_method": "boolean_differential",
                             "confidence": _confidence_for("boolean_differential"),
                             "severity": "Medium", "input_source": target_input["source"],
+                            "title": "Possible SQL injection in parameter {!r}".format(
+                                target_input["name"]),
+                            "status": "potential_candidate", "cwe": "CWE-89",
+                            "remediation": "Use parameterised queries and "
+                                           "suppress database error details.",
                         })
-                    elif not (true_like and false_like):
-                        # Both conditions behaving like the baseline is a
-                        # clean result, not an inconclusive one. Only an
-                        # inconsistent pattern (e.g. both differ, or the
-                        # false condition looks like the baseline while
-                        # the true one does not) is inconclusive.
+                    elif pair_differs and not (true_like and false_like):
+                        # The true/false pair behaving the same as each
+                        # other is a clean result (parameterised query:
+                        # both appended values simply match no row),
+                        # whether or not they match the baseline. Only
+                        # an inconsistent pattern (pair differs, but not
+                        # in the true-like-baseline shape) is
+                        # inconclusive.
                         inconclusive.append(
                             "Boolean differential for {!r} was inconclusive "
                             "(true/false responses did not differ as expected).".format(target_input["name"]))
@@ -1127,6 +1155,11 @@ def _assess_with_session(
                         "confidence": _confidence_for("reflected_token"),
                         "severity": "Medium", "input_source": target_input["source"],
                         "reflection_context": context["context"],
+                        "title": "Possible reflected XSS in parameter {!r}".format(
+                            target_input["name"]),
+                        "status": "potential_candidate", "cwe": "CWE-79",
+                        "remediation": "Context-encode reflected input and "
+                                       "serve a Content-Security-Policy.",
                     })
         if not input_had_probe:
             skipped_inputs.append({

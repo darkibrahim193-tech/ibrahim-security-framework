@@ -38,6 +38,17 @@ from isf.plugins.ethical_tools import (
 from tests.conftest import FakeResponse, make_ctx
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    """Fixed-host API calls now go through safe_fetch, which resolves
+    and validates DNS before the (mocked) transport runs. Resolve
+    every name to a public address so no live DNS is needed."""
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 33. Website Vulnerability Scanner
 # ---------------------------------------------------------------------------
@@ -266,7 +277,7 @@ def test_run_exif_missing_file():
 class _FakeSession:
     """Fake session: GitHub found, GitLab not found, Instagram blocked."""
 
-    def get(self, url, timeout=None, allow_redirects=True):
+    def get(self, url, timeout=None, allow_redirects=True, **kwargs):
         if "api.github.com" in url:
             return FakeResponse(status_code=200, json_data={"login": "octocat"})
         if "gitlab.com" in url:
@@ -433,9 +444,9 @@ def test_run_pass_audit_nothing_given():
 
 def test_ethical_tools_registered_in_order():
     slugs = [p.slug for p in get_plugins()]
-    assert len(slugs) == 41
+    assert len(slugs) == 60
     # The v7.9.0 tools sit inside their own categories in number
-    # order, so the menu reads 01-41 sequentially by category.
+    # order, so the menu reads 01-60 sequentially by category.
     assert slugs.index("vuln-scan") == 22
     assert slugs.index("dorking") == 12
     assert slugs.index("exif-analyze") == 13
@@ -463,7 +474,7 @@ def test_menu_numbers_sequential_by_category(capsys):
     from isf.main import show_menu
 
     number_map = show_menu(get_plugins(), {"accent": "red"})
-    assert len(number_map) == 41
+    assert len(number_map) == 60
     assert number_map["05"].slug == "dns-timing"
     assert number_map["06"].slug == "ip-version"
     assert number_map["07"].slug == "net-quality"
@@ -476,7 +487,7 @@ def test_menu_numbers_sequential_by_category(capsys):
     assert number_map["01"].slug == "ip-ping"
     assert number_map["41"].slug == "quarantine"
     out = capsys.readouterr().out
-    assert out.count("┏") == 6  # still 6 category boxes, no new boxes
+    assert out.count("┏") == 8  # 8 category boxes incl. Advanced Information Gathering
     for name in ("Website Vulnerability Scanner", "Google Dorking Query Builder",
                  "Image EXIF Analyzer", "Instagram & Username OSINT",
                  "SQLi / XSS Checker", "Password Strength & Hash Audit"):

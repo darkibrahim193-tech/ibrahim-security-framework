@@ -23,11 +23,32 @@ except ImportError:  # pragma: no cover - exercised by the fallback path
 
 VALID_THEMES = ("dark", "hacker", "minimal")
 
+
+def _safe_home() -> Path:
+    """Return the user's home directory, with a usable fallback.
+
+    ``Path.home()`` raises ``RuntimeError`` when no home directory can
+    be determined (for example ``HOME`` is unset and the account has
+    no passwd entry, as in some containers / NetHunter setups). That
+    must never kill ISF at import or startup, so fall back to the
+    current working directory, then to the system temp directory;
+    ISF state then lives under ``<fallback>/.isf``.
+    """
+    try:
+        return Path.home()
+    except (RuntimeError, OSError):
+        pass
+    try:
+        return Path.cwd()
+    except (RuntimeError, OSError):
+        return Path(tempfile.gettempdir())
+
+
 DEFAULTS: dict[str, Any] = {
     "theme": "dark",
     "timeout": 10,
     "threads": 20,
-    "report_dir": str(Path.home() / ".isf" / "reports"),
+    "report_dir": str(_safe_home() / ".isf" / "reports"),
     "consent_accepted": False,
     "update_check": True,
 }
@@ -43,7 +64,7 @@ THEMES: dict[str, dict[str, str]] = {
 
 def get_config_dir() -> Path:
     """Return the ISF home directory (``~/.isf``), creating it if possible."""
-    path = Path.home() / ".isf"
+    path = _safe_home() / ".isf"
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -58,7 +79,7 @@ def get_config_path() -> Path:
 
 def get_default_report_dir() -> Path:
     """Return the default folder where reports are saved."""
-    return Path.home() / ".isf" / "reports"
+    return _safe_home() / ".isf" / "reports"
 
 
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
@@ -79,9 +100,9 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
             continue
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             data[key] = value[1:-1]
-        elif value.lower() == "true":
+        elif value.lower() in ("true", "yes", "on"):
             data[key] = True
-        elif value.lower() == "false":
+        elif value.lower() in ("false", "no", "off"):
             data[key] = False
         else:
             try:
@@ -105,6 +126,32 @@ def _dump_simple_yaml(data: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_TRUE_WORDS = frozenset({"true", "yes", "y", "on", "1"})
+_FALSE_WORDS = frozenset({"false", "no", "n", "off", "0", ""})
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    """Parse a config boolean, including quoted string forms.
+
+    A hand-edited ``consent_accepted: "false"`` (or ``"no"`` / ``"0"``)
+    arrives as a string, and ``bool("false")`` is True — that would
+    silently record consent the user never gave, or keep the update
+    check on after it was turned off. Recognised words map to their
+    real value; anything unrecognised falls back to ``default``.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in _TRUE_WORDS:
+            return True
+        if word in _FALSE_WORDS:
+            return False
+    return default
+
+
 def _coerce(config: dict[str, Any]) -> dict[str, Any]:
     """Merge a loaded dict over the defaults and validate the values."""
     merged: dict[str, Any] = dict(DEFAULTS)
@@ -121,8 +168,10 @@ def _coerce(config: dict[str, Any]) -> dict[str, Any]:
         merged["threads"] = max(1, min(100, int(merged.get("threads", 20))))
     except (TypeError, ValueError):
         merged["threads"] = DEFAULTS["threads"]
-    merged["consent_accepted"] = bool(merged.get("consent_accepted", False))
-    merged["update_check"] = bool(merged.get("update_check", True))
+    merged["consent_accepted"] = _parse_bool(
+        merged.get("consent_accepted", False), False)
+    merged["update_check"] = _parse_bool(
+        merged.get("update_check", True), True)
     merged["report_dir"] = str(
         merged.get("report_dir") or DEFAULTS["report_dir"]
     )
@@ -135,8 +184,13 @@ def load_config(path: Path | str | None = None) -> dict[str, Any]:
     Never raises: a missing file, a corrupt file, an unreadable file or
     a missing PyYAML all result in the default configuration.
     """
-    config_path = Path(path) if path is not None else get_config_path()
     try:
+        config_path = Path(path) if path is not None else get_config_path()
+    except (RuntimeError, OSError, ValueError):
+        return dict(DEFAULTS)
+    try:
+        if config_path.stat().st_size > 256 * 1024:
+            return dict(DEFAULTS)
         text = config_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return dict(DEFAULTS)
@@ -159,7 +213,10 @@ def save_config(config: dict[str, Any], path: Path | str | None = None) -> bool:
     ``config.yaml`` behind. Never raises, so a read-only home
     directory cannot crash ISF.
     """
-    config_path = Path(path) if path is not None else get_config_path()
+    try:
+        config_path = Path(path) if path is not None else get_config_path()
+    except (RuntimeError, OSError, ValueError):
+        return False
     tmp_path: Path | None = None
     try:
         config_path.parent.mkdir(parents=True, exist_ok=True)

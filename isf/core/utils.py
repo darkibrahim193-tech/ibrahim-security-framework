@@ -11,7 +11,9 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -20,7 +22,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
-USER_AGENT = "DARK-IBRAHIM-ISF/7.9.0 (+https://github.com/darkibrahim193-tech)"
+USER_AGENT = "DARK-IBRAHIM-ISF/8.0.0 (+https://github.com/darkibrahim193-tech)"
 
 # Characters that must never appear in a host passed to a shell command
 # (ping) or to a resolver. A leading "-" is also rejected so a target
@@ -66,18 +68,22 @@ def get_public_ip(timeout: int = 8) -> Optional[str]:
     session = get_session(timeout=timeout, retries=1)
     for url in IP_LOOKUP_SERVICES:
         try:
-            ip = session.get(url, timeout=timeout).text.strip()
-            if ip and _IP_RE.match(ip):
+            # Fixed service URLs still go through the SSRF guard:
+            # validated DNS, pinned connection, capped body, and a
+            # redirect to a non-public address is refused.
+            ip = safe_fetch(session, url, timeout=timeout).text.strip()
+            if ip and is_valid_ipv4(ip):
                 return ip
-        except requests.RequestException:
+        except (requests.RequestException, SSRFBlockedError):
             continue
     try:
         # NOTE: plain http — the ip-api.com free tier returns HTTP 403
         # for HTTPS (see IP_API_URL above).
-        data = session.get("http://ip-api.com/json/", timeout=timeout).json()
+        data = safe_fetch(
+            session, "http://ip-api.com/json/", timeout=timeout).json()
         if data.get("status") == "success" and data.get("query"):
             return str(data["query"])
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, SSRFBlockedError, ValueError):
         pass
     return None
 
@@ -240,7 +246,14 @@ def _fetch_ip_json(
     never silently swallowed — the caller gets the reason.
     """
     try:
-        response = session.get(url, timeout=timeout)
+        response = safe_fetch(session, url, timeout=timeout)
+    except SSRFBlockedError as exc:
+        reason = "dns" if isinstance(exc, DNSResolutionError) else "blocked"
+        return None, {
+            "reason": reason,
+            "detail": "Request to {} was not sent: {}.".format(
+                service, describe_fetch_error(exc)),
+        }
     except requests.exceptions.Timeout:
         return None, {
             "reason": "timeout",
@@ -527,12 +540,119 @@ class MalformedURLError(SSRFBlockedError):
     code = "MALFORMED_URL"
 
 
+class ScopeBlockedError(SSRFBlockedError):
+    """The scope manager refused this fetch before any contact.
+
+    Phase 5: a user-declared scope (allowed hosts/paths, exclusions,
+    request budget, rate limit) is enforced here in the shared fetch
+    layer. Subclasses ``SSRFBlockedError`` so every existing handler
+    fails closed; ``code`` tells it apart from an SSRF policy block.
+    """
+
+    code = "SCOPE_BLOCKED"
+
+
+# --- Active scope (Phase 5) -------------------------------------------------
+# Process-wide on purpose: threaded tools must not bypass the scope.
+# The CLI runs one tool at a time and API mode serialises jobs.
+_active_scope = None
+_active_scope_lock = threading.Lock()
+
+
+def set_active_scope(scope):
+    """Install the scope enforced by safe_fetch/safe_post; returns old."""
+    global _active_scope
+    with _active_scope_lock:
+        previous = _active_scope
+        _active_scope = scope
+        return previous
+
+
+def get_active_scope():
+    """The currently enforced scope, or None."""
+    with _active_scope_lock:
+        return _active_scope
+
+
+@contextmanager
+def active_scope(scope):
+    """Enforce ``scope`` for the duration of the block (restores after)."""
+    previous = set_active_scope(scope)
+    try:
+        yield scope
+    finally:
+        set_active_scope(previous)
+
+
+def _enforce_scope_url(url, scope=None):
+    """Scope-check one URL before DNS/network; raise ScopeBlockedError."""
+    effective = scope if scope is not None else get_active_scope()
+    if effective is None:
+        return
+    try:
+        effective.acquire_url(url)
+    except ValueError as exc:
+        if str(getattr(exc, "code", "")).startswith("SCOPE"):
+            error = ScopeBlockedError(str(exc))
+            error.code = exc.code
+            raise error from exc
+        raise
+
+
+def _enforce_scope_host(host, scope=None):
+    """Scope-check one bare host before DNS/network."""
+    effective = scope if scope is not None else get_active_scope()
+    if effective is None:
+        return
+    try:
+        effective.acquire_host(host)
+    except ValueError as exc:
+        if str(getattr(exc, "code", "")).startswith("SCOPE"):
+            error = ScopeBlockedError(str(exc))
+            error.code = exc.code
+            raise error from exc
+        raise
+
+
+def enforce_scope_host(host, scope=None, count=True):
+    """Scope-check one bare host before DNS/network contact (Phase 6).
+
+    Public entry point for DNS and direct-socket tools, which do not
+    go through ``safe_fetch``: the subdomain finder's per-name DNS
+    validation, DNS lookup/timing queries and IP-version resolution
+    all call this first, so a name outside the declared scope is
+    refused before the resolver is touched. With ``count=True``
+    (default) the lookup also spends one unit of the scope request
+    budget and obeys the rate limit, exactly like one fetch;
+    ``count=False`` is a host-restriction check only, for connection
+    tools whose target was already accounted for.
+    Raises ScopeBlockedError when refused; no-op without a scope.
+    """
+    effective = scope if scope is not None else get_active_scope()
+    if effective is None:
+        return
+    if count:
+        _enforce_scope_host(host, scope=effective)
+        return
+    reason = effective.check_host(host)
+    if reason:
+        raise ScopeBlockedError(
+            "Scope blocked: {}. The lookup was not made.".format(reason))
+
+
+def enforce_scope_url(url, scope=None):
+    """Scope-check one URL before DNS/network contact (Phase 6)."""
+    _enforce_scope_url(url, scope=scope)
+
+
 def describe_fetch_error(exc: BaseException) -> str:
     """Human label for a fetch-guard error, with the correct category.
 
     A DNS failure reads "DNS resolution failed: ...", never
     "Blocked by SSRF protection".
     """
+    if isinstance(exc, ScopeBlockedError):
+        return str(exc)
     if isinstance(exc, DNSResolutionError):
         return "DNS resolution failed: {}".format(exc)
     if isinstance(exc, RedirectBlockedError):
@@ -771,6 +891,99 @@ def _validate_fetch_url(url: str, allow_private: bool = False) -> str:
     return cleaned
 
 
+def resolve_and_validate_host(
+    host: str, allow_private: bool = False, timeout: float = 5.0
+) -> tuple[str, list[str]]:
+    """Validate a bare host and resolve it exactly once, for pinning.
+
+    The socket-level counterpart of ``safe_fetch`` for tools that do
+    not speak HTTP (SSL certificate fetch, WHOIS): returns
+    ``(ascii_host, ips)`` where ``ips`` is the validated address list
+    the caller must connect to directly — the name is never resolved
+    a second time for the connection, so a DNS answer that changes
+    after validation cannot move the connection elsewhere. Any
+    non-public resolved address blocks the connection unless
+    ``allow_private``. Raises ``MalformedURLError`` for a bad host,
+    ``SSRFBlockedError`` for a blocked/non-public target and
+    ``DNSResolutionError`` when the name does not resolve.
+    """
+    cleaned = (host or "").strip().rstrip(".")
+    if not cleaned:
+        raise MalformedURLError("Empty host.")
+    _enforce_scope_host(cleaned)
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned) or "\\" in cleaned:
+        raise MalformedURLError(
+            "Host {!r} contains spaces or control characters.".format(host))
+    lowered = cleaned.lower()
+    if lowered in BLOCKED_HOSTNAMES or lowered.endswith(".localhost"):
+        raise SSRFBlockedError("Host {!r} is blocked.".format(host))
+    if "%" in cleaned:
+        raise MalformedURLError(
+            "Host {!r} contains a percent sign.".format(host))
+    try:
+        literal = ipaddress.ip_address(cleaned)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if literal.version == 4 and str(literal) != cleaned:
+            raise MalformedURLError(
+                "IP address {!r} is not in canonical form.".format(host))
+        if not allow_private and not is_public_ip(cleaned):
+            raise SSRFBlockedError(
+                "IP address {} is not a public address.".format(cleaned))
+        connect_ip = cleaned
+        if literal.version == 6 and literal.ipv4_mapped is not None:
+            connect_ip = str(literal.ipv4_mapped)
+        return cleaned, [connect_ip]
+    if ":" in cleaned:
+        raise MalformedURLError(
+            "Host {!r} is not a valid IP address.".format(host))
+    if _NUMERIC_HOST_RE.match(cleaned):
+        raise MalformedURLError(
+            "Host {!r} is a non-canonical numeric address form.".format(host))
+    ascii_host = _idna_host(cleaned).lower()
+    if not ascii_host or len(ascii_host) > 253 or any(
+            not _HOST_LABEL_RE.match(label)
+            for label in ascii_host.split(".")):
+        raise MalformedURLError(
+            "Host {!r} is not a valid hostname.".format(host))
+    ips, dns_error = resolve_hostname_detailed(ascii_host, timeout=timeout)
+    if not ips:
+        raise DNSResolutionError(
+            "Could not resolve host {!r} ({}).".format(
+                host, dns_error or "DNS resolution failed"))
+    pinned: list[str] = []
+    for ip in ips:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            raise SSRFBlockedError(
+                "Host {!r} resolved to an invalid address ({!r}).".format(host, ip))
+        if addr.version == 6 and addr.ipv4_mapped is not None:
+            ip = str(addr.ipv4_mapped)
+        if ip not in pinned:
+            pinned.append(ip)
+    if not allow_private:
+        bad = [ip for ip in pinned if not is_public_ip(ip)]
+        if bad:
+            raise SSRFBlockedError(
+                "Host {!r} resolves to a non-public address ({}).".format(
+                    host, ", ".join(bad)))
+    return ascii_host, pinned
+
+
+def escape_markup(text: object) -> str:
+    """Escape untrusted text for safe interpolation into Rich markup.
+
+    A target, banner, header value or error message containing
+    ``[/foo]`` would otherwise raise Rich's ``MarkupError`` (crashing
+    the error path itself) and ``[red]`` would silently restyle or
+    swallow output. Every user/server-controlled value printed inside
+    a markup string goes through here first.
+    """
+    return str(text).replace("[", "\\[")
+
+
 class _PinnedHTTPAdapter(HTTPAdapter):
     """HTTP adapter whose connection pool can only reach one IP.
 
@@ -1000,8 +1213,9 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
                   max_redirects: int, max_bytes: int,
                   headers: Optional[dict], allow_private: bool,
                   follow_redirects: bool, data=None, json_body=None,
-                  params=None) -> requests.Response:
+                  params=None, scope=None) -> requests.Response:
     """Shared pinned transport behind ``safe_fetch`` / ``safe_post``."""
+    _enforce_scope_url(url, scope)
     current, scheme, host, port, ips = _resolve_and_validate(
         url, allow_private=allow_private)
     deadline = time.monotonic() + max(1, timeout) * 2
@@ -1041,6 +1255,13 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
                     "Too many redirects (more than {} hops).".format(max_redirects)
                 )
             previous_origin = (scheme, host.lower(), port)
+            # Scope is re-checked for the redirect target BEFORE it
+            # is resolved: a redirect leaving scope is never fetched.
+            try:
+                _enforce_scope_url(urljoin(current, location), scope)
+            except ScopeBlockedError:
+                _close_pinned_response(response)
+                raise
             try:
                 # Re-resolve, re-validate AND re-pin for the next hop.
                 # A malformed Location (credentials, backslash, bad
@@ -1093,6 +1314,8 @@ def safe_fetch(
     headers: Optional[dict] = None,
     allow_private: bool = False,
     follow_redirects: bool = True,
+    params=None,
+    scope=None,
 ) -> requests.Response:
     """Fetch a URL with SSRF protection. Returns the final response.
 
@@ -1124,7 +1347,7 @@ def safe_fetch(
     return _safe_request(
         session, "GET", url, timeout=timeout, max_redirects=max_redirects,
         max_bytes=max_bytes, headers=headers, allow_private=allow_private,
-        follow_redirects=follow_redirects)
+        follow_redirects=follow_redirects, params=params, scope=scope)
 
 
 def safe_post(
@@ -1137,6 +1360,7 @@ def safe_post(
     max_bytes: int = MAX_RESPONSE_BYTES,
     headers: Optional[dict] = None,
     allow_private: bool = False,
+    scope=None,
 ) -> requests.Response:
     """POST with the same SSRF validation and connection pinning.
 
@@ -1147,7 +1371,7 @@ def safe_post(
     return _safe_request(
         session, "POST", url, timeout=timeout, max_redirects=0,
         max_bytes=max_bytes, headers=headers, allow_private=allow_private,
-        follow_redirects=False, data=data, json_body=json_body)
+        follow_redirects=False, data=data, json_body=json_body, scope=scope)
 
 
 def is_valid_ipv4(ip: str) -> bool:
@@ -1173,19 +1397,54 @@ def is_valid_ipv4(ip: str) -> bool:
 def is_valid_host(host: str) -> bool:
     """Return True when ``host`` is safe to use as a ping / lookup target.
 
-    Rejects empty input, a leading "-" (flag injection) and any shell
-    character, space or newline. Accepts hostnames, IPv4 addresses and
-    IPv6 addresses in brackets or plain form.
+    Accepts a hostname (labels of letters/digits/hyphens/underscores,
+    1-63 chars each, no empty label, no leading/trailing hyphen or
+    dot), a canonical IPv4 address, or an IPv6 address in plain or
+    bracketed form. Rejects empty input, a leading "-" (flag
+    injection), shell characters, spaces/newlines, over-long names
+    and non-canonical numeric forms such as ``999.999.999.999`` or
+    ``127.1`` that different resolvers read differently.
     """
     if not host or not isinstance(host, str):
         return False
     host = host.strip()
     if not host or host.startswith("-"):
         return False
+    if host.startswith("[") or host.endswith("]"):
+        # Brackets are only for IPv6 literals: [::1], never [example.com].
+        if not (host.startswith("[") and host.endswith("]")):
+            return False
+        host = host[1:-1]
+        try:
+            return ipaddress.ip_address(host).version == 6
+        except ValueError:
+            return False
     if any(ch in SHELL_CHARS for ch in host):
         return False
-    if not _HOST_RE.match(host):
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return literal.version == 6 or str(literal) == host
+    if ":" in host or "%" in host:
         return False
+    if _NUMERIC_HOST_RE.match(host.rstrip(".")):
+        return False
+    ascii_host = host.rstrip(".")
+    try:
+        ascii_host = ascii_host.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError):
+        return False
+    if not ascii_host or len(ascii_host) > 253:
+        return False
+    for label in ascii_host.split("."):
+        if not 1 <= len(label) <= 63:
+            return False
+        if label.startswith("-") or label.endswith("-"):
+            return False
+        if not re.match(r"^[a-z0-9_-]+$", label):
+            return False
     return True
 
 
@@ -1193,16 +1452,58 @@ def validate_host(host: str) -> str:
     """Return a stripped, validated host or raise ValueError.
 
     Use this before any host is handed to ``ping`` or a resolver.
+    A bracketed IPv6 literal (``[::1]``) is returned unbracketed, the
+    form socket and ping calls expect.
     """
     if not isinstance(host, str):
         raise ValueError("Host must be text.")
     cleaned = host.strip()
     if not is_valid_host(cleaned):
         raise ValueError(
-            "Invalid host '{}'. Hosts may not start with '-' and may not "
-            "contain spaces or shell characters.".format(host)
+            "Invalid host '{}'. Use a hostname or IP address without "
+            "spaces or shell characters, e.g. 'example.com' or "
+            "'192.168.1.1'.".format(host)
         )
-    return cleaned
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return cleaned.rstrip(".") if ":" not in cleaned else cleaned
+
+
+def validate_domain(domain: str) -> str:
+    """Return the validated ASCII form of a public domain or raise.
+
+    The shared gate for every domain-target tool (DNS lookup/timing,
+    subdomain finder, WHOIS, dorking): the input is first reduced
+    with ``normalize_domain`` (scheme/path/port/trailing dot removed),
+    then each label must be a real DNS label (letters/digits, inner
+    hyphens, 1-63 chars, IDNA-encoded) and the final label must not
+    be all-numeric, so an IP address or a malformed string such as
+    ``example.com\r\nEVIL`` can never reach a resolver or a WHOIS
+    query line. Raises ValueError with a user-readable message.
+    """
+    cleaned = normalize_domain(domain or "")
+    if not cleaned:
+        raise ValueError("No domain entered. Enter a domain like 'example.com'.")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(
+            "Invalid domain '{}'. Domains may not contain spaces or "
+            "control characters.".format(domain))
+    try:
+        ascii_domain = cleaned.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError):
+        raise ValueError(
+            "Invalid domain '{}'. Enter a domain like 'example.com'.".format(domain)
+        ) from None
+    labels = ascii_domain.split(".")
+    if len(ascii_domain) > 253 or any(
+            not _HOST_LABEL_RE.match(label) for label in labels):
+        raise ValueError(
+            "Invalid domain '{}'. Enter a domain like 'example.com'.".format(domain))
+    if labels[-1].isdigit():
+        raise ValueError(
+            "Invalid domain '{}'. Enter a domain like 'example.com', "
+            "not an IP address.".format(domain))
+    return ascii_domain
 
 
 def normalize_url(url: str) -> Optional[str]:
@@ -1219,18 +1520,39 @@ def normalize_url(url: str) -> Optional[str]:
     if not url:
         return None
     if url.startswith("//"):
-        return "https:" + url
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url):
-        return url
-    return "https://" + url
+        url = "https:" + url
+    elif not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url):
+        url = "https://" + url
+    # Reject malformed URLs (bad IPv6 literal, invalid port) here so
+    # callers get the same clean "no valid URL" path as empty input
+    # instead of a ValueError from a later urlparse().
+    try:
+        parsed = urlparse(url)
+        _ = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    return url
 
 
 def normalize_domain(domain: str) -> str:
-    """Strip scheme, path, port and trailing dot from a domain name."""
+    """Strip scheme, userinfo, path, port and trailing dot from a domain.
+
+    A pasted URL such as ``https://user:pass@example.com:443/x``
+    reduces to ``example.com`` — never to the username. This only
+    normalises; callers that contact the network must still run the
+    result through ``validate_domain``.
+    """
     domain = (domain or "").strip()
-    domain = re.sub(r"^https?://", "", domain, flags=re.IGNORECASE)
-    domain = domain.split("/")[0].split(":")[0].rstrip(".")
-    return domain.lower()
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", domain):
+        host = urlparse(domain).hostname or ""
+        return host.rstrip(".").lower()
+    domain = domain.split("/")[0].split("?")[0].split("#")[0]
+    if "@" in domain:
+        domain = domain.rsplit("@", 1)[1]
+    if domain.startswith("["):  # bracketed IPv6 literal: keep whole
+        return domain.rstrip(".").lower()
+    return domain.split(":")[0].rstrip(".").lower()
 
 
 def parse_port_range(spec: str) -> list[int]:
@@ -1371,6 +1693,10 @@ def resolve_host(host: str, timeout: float = 5.0) -> Optional[str]:
     ``resolve_hostname``) and gives up after ``timeout`` seconds,
     instead of blocking on a stalled system resolver.
     """
+    # Phase 6: direct-socket tools resolve through here, so the
+    # declared scope host restriction applies before DNS contact.
+    # Check-only: the connection itself is the accounted request.
+    enforce_scope_host(host, count=False)
     ips = resolve_hostname(host, timeout=timeout)
     for ip in ips:
         if "." in ip and ":" not in ip:

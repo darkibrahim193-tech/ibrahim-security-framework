@@ -5,3 +5,5 @@ coverage>=7.0
 # real JPEG/PNG bytes with it). The EXIF tool itself is stdlib-only.
 # Pinned below 12 so Python 3.9 (still in the CI matrix) keeps working.
 Pillow>=10.0,<12
+# Lint (CI lint job; also runnable locally: ruff check isf main.py plugins)
+ruff>=0.6,<1

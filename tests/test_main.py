@@ -61,7 +61,7 @@ def test_version_flag(capsys):
         main(["--version"])
     assert excinfo.value.code == 0
     assert "ISF {}".format(__version__) in capsys.readouterr().out
-    assert __version__ == "7.9.0"
+    assert __version__ == "8.0.0"
 
 
 @pytest.mark.parametrize("latest,current,expected", [
@@ -83,15 +83,15 @@ def test_is_newer_version(latest, current, expected):
 
 
 def test_check_for_updates_ignores_older_release(monkeypatch, capsys):
-    """The live GitHub release is still v7.0.0 — running v7.9.0 must
+    """The live GitHub release is still v7.0.0 — running v8.0.0 must
     NOT print a bogus 'newer version available' notice."""
     from tests.conftest import FakeResponse
 
-    def fake_get(url, **kwargs):
+    def fake_fetch(session, url, **kwargs):
         assert "github.com" in url
         return FakeResponse(text='{"tag_name": "v7.0.0"}', url=url)
 
-    monkeypatch.setattr("isf.main.requests.get", fake_get)
+    monkeypatch.setattr("isf.main.safe_fetch", fake_fetch)
     from isf.main import check_for_updates
 
     check_for_updates()
@@ -101,22 +101,22 @@ def test_check_for_updates_ignores_older_release(monkeypatch, capsys):
 def test_check_for_updates_announces_newer_release(monkeypatch, capsys):
     from tests.conftest import FakeResponse
 
-    def fake_get(url, **kwargs):
-        return FakeResponse(text='{"tag_name": "v7.9.1"}', url=url)
+    def fake_fetch(session, url, **kwargs):
+        return FakeResponse(text='{"tag_name": "v8.0.1"}', url=url)
 
-    monkeypatch.setattr("isf.main.requests.get", fake_get)
+    monkeypatch.setattr("isf.main.safe_fetch", fake_fetch)
     from isf.main import check_for_updates
 
     check_for_updates()
     out = capsys.readouterr().out
     assert "newer ISF version" in out
-    assert "v7.9.1" in out
+    assert "v8.0.1" in out
 
 
 def test_list_flag_lists_41_tools(capsys):
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
-    assert "ISF v7.9.0" in out
+    assert "ISF v8.0.0" in out
     for plugin in get_plugins():
         assert plugin.slug in out
 
@@ -256,19 +256,19 @@ def test_menu_runs_a_tool_and_quits(monkeypatch, capsys, _isolated_config, _no_u
 
 
 def test_menu_redtiger_style_category_boxes(capsys):
-    """41 tools are shown as one HEAVY-bordered box per category.
+    """60 tools are shown as one HEAVY-bordered box per category.
 
     RedTiger-style: Network Scanner, OSINT, Web Utilities, Security
     Utilities, System Info and Android Security (shortened on screen
     from the full category name) each get their own box, laid out in
-    columns on a wide terminal. The tools are numbered 01-41 in
-    display order, sequentially by category, and Exit is 42 in the
+    columns on a wide terminal. The tools are numbered 01-60 in
+    display order, sequentially by category, and Exit is 61 in the
     last box.
     """
     plugins = get_plugins()
-    assert len(plugins) == 41
+    assert len(plugins) == 60
     number_map = show_menu(plugins, {"accent": "red"})
-    assert len(number_map) == 41
+    assert len(number_map) == 60
     assert number_map["01"].name == "IP Pinger"
     assert number_map["05"].name == "DNS Resolution Time"
     assert number_map["06"].name == "IPv4 / IPv6 Detection"
@@ -288,15 +288,19 @@ def test_menu_redtiger_style_category_boxes(capsys):
     assert number_map["41"].name == "Malware Sample Quarantine"
     out = capsys.readouterr().out
     for category in ("Network Scanner", "OSINT", "Web Utilities",
-                     "Security Utilities", "System Info", "Android Security"):
+                     "Security Utilities", "System Info", "Android Security",
+                         "Advanced Web Security",
+                         "Advanced Information Gathering"):
         assert category in out
     assert "Android Security & Malware Intelligence" not in out
     assert out.index("Network Scanner") < out.index("OSINT") < out.index("Web Utilities")
     assert out.index("Web Utilities") < out.index("Security Utilities") < out.index("Android Security")
-    assert out.index("Malware Sample Quarantine") < out.index("Exit Toolkit")
-    # Medium-thick HEAVY border, one box per category: 6 boxes.
-    assert out.count("┏") == 6
-    assert out.count("┗") == 6
+    assert out.index("Malware Sample Quarantine") < out.index("Advanced Web Security")
+    assert out.index("API Security") < out.index("Advanced Information Gathering")
+    assert out.index("JSON / HTML Export") < out.index("Exit Toolkit")
+    # Medium-thick HEAVY border, one box per category: 8 boxes.
+    assert out.count("┏") == 8
+    assert out.count("┗") == 8
 
 
 def test_menu_filtered_view_shows_only_matching_boxes(capsys):
@@ -304,7 +308,7 @@ def test_menu_filtered_view_shows_only_matching_boxes(capsys):
     plugins = [p for p in get_plugins() if "hash" in p.name.lower()]
     assert 0 < len(plugins) <= 16
     number_map = show_menu(plugins, {"accent": "red"})
-    assert len(number_map) == 41  # full map, so numbers still work in a filtered view
+    assert len(number_map) == 60  # full map, so numbers still work in a filtered view
     out = capsys.readouterr().out
     assert "Security Utilities" in out
     assert "Network Scanner" not in out
@@ -331,3 +335,27 @@ def test_consent_accept_saves_config(monkeypatch, home_dir):
     assert main(["--tool", "md5", "--text", "hello"]) == 0
     saved = config_mod.load_config()
     assert saved.get("consent_accepted") is True
+
+
+@pytest.mark.parametrize("width", [50, 60, 76, 80, 87, 88, 100, 120])
+def test_menu_names_never_cut_at_any_width(monkeypatch, width):
+    """Regression: 2-column menu squeezed boxes at 76-87 cols and cut
+    long tool names. Below 88 cols boxes must stack; at/above, the
+    2-column boxes are wide enough for the longest name."""
+    import io
+
+    from rich.console import Console
+
+    import isf.main as main_mod
+
+    buf = io.StringIO()
+    monkeypatch.setattr(main_mod, "console",
+                        Console(file=buf, width=width, force_terminal=False))
+    number_map = show_menu(get_plugins(), {"accent": "red"})
+    out = buf.getvalue()
+    assert number_map["51"].slug == "adv-api"
+    assert number_map["60"].slug == "osint-export"
+    for name in ("Website Vulnerability Scanner",
+                 "Password Strength & Hash Audit",
+                 "Advanced Web Security", "Exit Toolkit"):
+        assert name in out, (width, name)

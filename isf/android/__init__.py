@@ -1,9 +1,11 @@
-"""ISF Android Security & Malware Intelligence subsystem (v7.9.0).
+"""ISF Android Security & Malware Intelligence subsystem (v8.0.0).
 
-Defensive-only static analysis helpers. Nothing in this package
-executes, installs, or contacts a device or a remote host: every
-module analyses files or data the user supplies (an APK, a log file,
-a connection list, a device report) and returns structured findings.
+Defensive-only analysis helpers. Nothing in this package executes
+or installs code: modules analyse files or data the user supplies
+(an APK, a log file, a connection list, a device report) and return
+structured findings. The single exception is adb_audit, which runs
+fixed read-only queries on the user's own device after explicit
+ownership confirmation.
 
 Shared helpers live here; each of the seven engines is an
 independent module under this package.
@@ -14,7 +16,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-__version__ = "7.9.0"
+__version__ = "8.0.0"
 
 # ---------------------------------------------------------------------------
 # Resource limits (hardening, 2026-12-03 audit).

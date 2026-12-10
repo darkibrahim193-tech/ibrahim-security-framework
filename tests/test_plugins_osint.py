@@ -18,6 +18,17 @@ from isf.plugins.osint import (
 from tests.conftest import FakeResponse, make_ctx
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    """Fixed-host API calls now go through safe_fetch, which resolves
+    and validates DNS before the (mocked) transport runs. Resolve
+    every name to a public address so no live DNS is needed."""
+    monkeypatch.setattr(
+        "isf.core.utils.resolve_hostname_detailed",
+        lambda host, timeout=5.0: (["93.184.216.34"], ""),
+    )
+
+
 @pytest.mark.parametrize("number,expected_operator", [
     ("+8801312345678", "Grameenphone (Bangladesh)"),   # 013
     ("+8801412345678", "Banglalink (Bangladesh)"),     # 014 — was wrong before
@@ -49,7 +60,9 @@ def test_phone_info_uses_builtin_check_when_phonenumbers_missing(monkeypatch):
 
     # Force the "library missing" state instead of assuming the environment:
     # CI installs phonenumbers, so asserting it is None fails there.
-    monkeypatch.setattr(osint, "phonenumbers", None)
+    # The library is lazy-loaded now, so stub the loader.
+    monkeypatch.setattr(osint, "_load_phonenumbers",
+                        lambda: (None, None, None, None))
     ctx = make_ctx(target="+8801412345678")
     result = run_phone_info(ctx)
     assert result is not None

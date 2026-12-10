@@ -28,6 +28,7 @@ from isf.android import grade_risk, verdict_for_score
 from isf.android.axml import AXMLError, attribute_value, extract_strings, parse_axml
 from isf.android.apk_signature import verify_apk_signature
 from isf.android.rat_detect import classify_permission
+from isf.core.report import make_finding
 
 logger = logging.getLogger("isf")
 
@@ -178,6 +179,49 @@ def _add_permission(manifest: dict[str, Any], name: str) -> None:
         manifest["permissions"].append(name)
 
 
+_DATA_ATTRS = ("scheme", "host", "port", "path", "pathPrefix",
+               "pathPattern", "pathAdvancedPattern", "mimeType")
+_DATA_KEYS = {"pathPrefix": "path_prefix", "pathPattern": "path_pattern",
+              "pathAdvancedPattern": "path_advanced_pattern",
+              "mimeType": "mime_type"}
+
+
+def _data_entry(values: dict[str, Any]) -> dict[str, str]:
+    entry = {}
+    for attr_name in _DATA_ATTRS:
+        value = _as_text(values.get(attr_name))
+        if value:
+            entry[_DATA_KEYS.get(attr_name, attr_name)] = value
+    return entry
+
+
+def _component_extras(values: dict[str, Any],
+                      meta_data: list[str]) -> dict[str, Any]:
+    """Protection / provider / admin signals for one component."""
+    extra: dict[str, Any] = {}
+    for attr_name, key in (("permission", "permission"),
+                           ("readPermission", "read_permission"),
+                           ("writePermission", "write_permission"),
+                           ("authorities", "authorities"),
+                           ("targetActivity", "target_activity")):
+        value = _as_text(values.get(attr_name))
+        if value:
+            extra[key] = value
+    grant = _as_bool(values.get("grantUriPermissions"))
+    if grant is not None:
+        extra["grant_uri_permissions"] = grant
+    enabled = _as_bool(values.get("enabled"))
+    if enabled is not None:
+        extra["enabled"] = enabled
+    if meta_data:
+        extra["meta_data"] = meta_data
+    if "android.app.device_admin" in meta_data:
+        extra["device_admin"] = True
+    if "android.accessibilityservice" in meta_data:
+        extra["accessibility_service"] = True
+    return extra
+
+
 def parse_manifest_xml_text(text: str) -> dict[str, Any]:
     """Parse a plain-text AndroidManifest.xml into a manifest dict.
 
@@ -187,6 +231,12 @@ def parse_manifest_xml_text(text: str) -> dict[str, Any]:
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Empty manifest text")
+    # Phase 6 audit: a real AndroidManifest never needs a DOCTYPE.
+    # Refusing it closes XML entity-expansion ("billion laughs")
+    # against the parser before any parsing happens.
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        raise ValueError(
+            "Manifest XML with DOCTYPE/ENTITY declarations is refused")
     try:
         root = ElementTree.fromstring(text)
     except ElementTree.ParseError as exc:
@@ -227,6 +277,9 @@ def parse_manifest_xml_text(text: str) -> dict[str, Any]:
                 "uses_cleartext_traffic": _as_bool(attr(child, "usesCleartextTraffic")),
                 "network_security_config": attr(child, "networkSecurityConfig") or "",
                 "extract_native_libs": _as_bool(attr(child, "extractNativeLibs")),
+                "request_legacy_external_storage": _as_bool(
+                    attr(child, "requestLegacyExternalStorage")),
+                "test_only": _as_bool(attr(child, "testOnly")),
             }
             for comp in child:
                 ctag = comp.tag.split("}")[-1]
@@ -236,20 +289,33 @@ def parse_manifest_xml_text(text: str) -> dict[str, Any]:
                 if not name:
                     continue
                 filters = []
+                meta_data = []
                 for sub in comp:
-                    if sub.tag.split("}")[-1] != "intent-filter":
+                    stag = sub.tag.split("}")[-1]
+                    if stag == "meta-data":
+                        meta_name = attr(sub, "name") or ""
+                        if meta_name:
+                            meta_data.append(meta_name)
+                        continue
+                    if stag != "intent-filter":
                         continue
                     filters.append({
                         "actions": [attr(a, "name") or "" for a in sub
                                     if a.tag.split("}")[-1] == "action"],
                         "categories": [attr(c, "name") or "" for c in sub
                                        if c.tag.split("}")[-1] == "category"],
+                        "data": [_data_entry({a: attr(d, a) for a in _DATA_ATTRS})
+                                 for d in sub
+                                 if d.tag.split("}")[-1] == "data"],
+                        "auto_verify": _as_bool(attr(sub, "autoVerify")),
                     })
-                extra = {}
-                if ctag == "provider":
-                    extra["authorities"] = attr(comp, "authorities") or ""
-                if attr(comp, "permission"):
-                    extra["permission"] = attr(comp, "permission")
+                values = {a: attr(comp, a) for a in (
+                    "permission", "readPermission", "writePermission",
+                    "authorities", "targetActivity", "grantUriPermissions",
+                    "enabled")}
+                extra = _component_extras(values, meta_data)
+                if ctag == "provider" and "authorities" not in extra:
+                    extra["authorities"] = ""
                 _add_component(manifest, _component_detail(
                     ctag, name, _as_bool(attr(comp, "exported")), filters, extra))
     return manifest
@@ -301,6 +367,9 @@ def parse_binary_manifest(data: bytes) -> dict[str, Any]:
                 "uses_cleartext_traffic": _as_bool(attr(child, "usesCleartextTraffic")),
                 "network_security_config": _as_text(attr(child, "networkSecurityConfig")),
                 "extract_native_libs": _as_bool(attr(child, "extractNativeLibs")),
+                "request_legacy_external_storage": _as_bool(
+                    attr(child, "requestLegacyExternalStorage")),
+                "test_only": _as_bool(attr(child, "testOnly")),
             }
             for comp in child["children"]:
                 ctag = comp["name"]
@@ -310,7 +379,13 @@ def parse_binary_manifest(data: bytes) -> dict[str, Any]:
                 if not name:
                     continue
                 filters = []
+                meta_data = []
                 for sub in comp["children"]:
+                    if sub["name"] == "meta-data":
+                        meta_name = _as_text(attr(sub, "name"))
+                        if meta_name:
+                            meta_data.append(meta_name)
+                        continue
                     if sub["name"] != "intent-filter":
                         continue
                     filters.append({
@@ -318,12 +393,18 @@ def parse_binary_manifest(data: bytes) -> dict[str, Any]:
                                     if a["name"] == "action"],
                         "categories": [_as_text(attr(c, "name")) for c in sub["children"]
                                        if c["name"] == "category"],
+                        "data": [_data_entry({a: attr(d, a) for a in _DATA_ATTRS})
+                                 for d in sub["children"]
+                                 if d["name"] == "data"],
+                        "auto_verify": _as_bool(attr(sub, "autoVerify")),
                     })
-                extra = {}
-                if ctag == "provider":
-                    extra["authorities"] = _as_text(attr(comp, "authorities"))
-                if attr(comp, "permission"):
-                    extra["permission"] = _as_text(attr(comp, "permission"))
+                values = {a: attr(comp, a) for a in (
+                    "permission", "readPermission", "writePermission",
+                    "authorities", "targetActivity", "grantUriPermissions",
+                    "enabled")}
+                extra = _component_extras(values, meta_data)
+                if ctag == "provider" and "authorities" not in extra:
+                    extra["authorities"] = ""
                 _add_component(manifest, _component_detail(
                     ctag, name, _as_bool(attr(comp, "exported")), filters, extra))
     return manifest
@@ -386,6 +467,275 @@ def classify_permissions(permissions: list[str]) -> dict[str, Any]:
         "normal": normal,
         "other": other,
         "dangerous_count": len(dangerous),
+    }
+
+
+# Dangerous permission combinations (Phase 3). Each entry:
+# (title, required-any groups, severity, confidence, remediation).
+# A combination is a review candidate, never proof of malware.
+_PERMISSION_COMBINATIONS = (
+    ("Accessibility service with overlay capability",
+     (("android.permission.BIND_ACCESSIBILITY_SERVICE",),
+      ("android.permission.SYSTEM_ALERT_WINDOW",)), "high", 60,
+     "Confirm the app genuinely needs both accessibility and overlay; "
+     "this pair can observe and draw over other apps."),
+    ("SMS access with internet access",
+     (("android.permission.READ_SMS", "android.permission.RECEIVE_SMS",
+       "android.permission.SEND_SMS"),
+      ("android.permission.INTERNET",)), "high", 55,
+     "Confirm SMS data cannot leave the device; review why both SMS "
+     "and network access are required."),
+    ("Device-admin capability",
+     (("android.permission.BIND_DEVICE_ADMIN",),), "medium", 60,
+     "Device-admin apps can enforce lock/wipe policy; confirm the "
+     "publisher and the admin policies requested."),
+    ("Package installation with internet access",
+     (("android.permission.REQUEST_INSTALL_PACKAGES",),
+      ("android.permission.INTERNET",)), "high", 55,
+     "Confirm downloaded packages are signature-checked before "
+     "installation prompts are shown."),
+    ("Background location with internet access",
+     (("android.permission.ACCESS_BACKGROUND_LOCATION",),
+      ("android.permission.INTERNET",)), "medium", 50,
+     "Confirm background location collection is disclosed and "
+     "necessary."),
+    ("Contacts or call-log access with internet access",
+     (("android.permission.READ_CONTACTS",
+       "android.permission.READ_CALL_LOG"),
+      ("android.permission.INTERNET",)), "medium", 45,
+     "Confirm contacts/call data cannot be uploaded without consent."),
+    ("Microphone or camera with internet access",
+     (("android.permission.RECORD_AUDIO", "android.permission.CAMERA"),
+      ("android.permission.INTERNET",)), "medium", 40,
+     "Confirm recording only happens with visible user action."),
+    ("All-packages visibility with internet access",
+     (("android.permission.QUERY_ALL_PACKAGES",),
+      ("android.permission.INTERNET",)), "low", 45,
+     "Confirm the app needs visibility of every installed package."),
+)
+
+
+def _deep_link_text(entry: dict[str, str]) -> str:
+    scheme = entry.get("scheme", "")
+    host = entry.get("host", "")
+    path = (entry.get("path") or entry.get("path_prefix")
+            or entry.get("path_pattern")
+            or entry.get("path_advanced_pattern") or "")
+    if scheme and host:
+        return "{}://{}{}".format(scheme, host, path)
+    if scheme:
+        return "{}:{}".format(scheme, path)
+    return host + path
+
+
+def analyze_manifest_deep(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Deep manifest inventory + unified-schema findings (Phase 3).
+
+    Exported components with their permission protection, browsable
+    deep links, provider authorities, application flags and
+    dangerous permission combinations.  Pure function over a parsed
+    manifest dict; combinations are candidates with confidence,
+    never presented as proof of malware.
+    """
+    permissions = set(manifest.get("permissions", []) or [])
+    components = manifest.get("components", []) or []
+    application = manifest.get("application", {}) or {}
+    target_sdk = manifest.get("target_sdk", "")
+    target_int = int(target_sdk) if str(target_sdk).isdigit() else None
+
+    exported: list[dict[str, Any]] = []
+    deep_links: list[dict[str, Any]] = []
+    providers: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+
+    for comp in components:
+        effective = comp.get("exported_effective")
+        if comp.get("type") == "provider" and effective is None:
+            # Providers default to exported only on very old targets.
+            effective = bool(target_int is not None and target_int <= 16)
+        protection = (comp.get("permission") or comp.get("read_permission")
+                      or comp.get("write_permission") or "")
+        if comp.get("type") == "provider":
+            providers.append({
+                "name": comp.get("name", ""),
+                "authorities": comp.get("authorities", ""),
+                "exported_effective": effective,
+                "grant_uri_permissions": comp.get("grant_uri_permissions"),
+                "read_permission": comp.get("read_permission", ""),
+                "write_permission": comp.get("write_permission", ""),
+            })
+            if effective is True and not protection:
+                findings.append(make_finding(
+                    "Exported content provider without permission protection",
+                    severity="high", confidence=80,
+                    evidence="Provider {} (authorities: {}) is exported "
+                             "with no read/write permission".format(
+                                 comp.get("name", ""),
+                                 comp.get("authorities", "") or "-"),
+                    remediation="Set android:exported=false or protect the "
+                                "provider with signature-level permissions.",
+                    cwe="CWE-862", status="configuration"))
+            if comp.get("grant_uri_permissions") is True:
+                findings.append(make_finding(
+                    "Content provider grants URI permissions",
+                    severity="low", confidence=70,
+                    evidence="Provider {} sets "
+                             "android:grantUriPermissions=true".format(
+                                 comp.get("name", "")),
+                    remediation="Confirm granted URIs are scoped and "
+                                "time-limited.",
+                    cwe="CWE-862", status="configuration"))
+        if effective is True:
+            exported.append({
+                "type": comp.get("type", ""),
+                "name": comp.get("name", ""),
+                "exported": comp.get("exported"),
+                "permission_protection": protection,
+                "intent_filter_count": len(comp.get("intent_filters", [])),
+            })
+            if not protection and comp.get("type") != "provider":
+                findings.append(make_finding(
+                    "Exported {} without permission protection".format(
+                        comp.get("type", "component")),
+                    severity="medium", confidence=75,
+                    evidence="{} {} is reachable from other apps with no "
+                             "android:permission guard".format(
+                                 comp.get("type", "component"),
+                                 comp.get("name", "")),
+                    remediation="Set android:exported=false, or guard the "
+                                "component with a signature-level "
+                                "permission and validate caller input.",
+                    cwe="CWE-862", status="configuration"))
+        for intent_filter in comp.get("intent_filters", []) or []:
+            actions = intent_filter.get("actions", []) or []
+            categories = intent_filter.get("categories", []) or []
+            browsable = ("android.intent.action.VIEW" in actions
+                         and "android.intent.category.BROWSABLE" in categories)
+            for entry in intent_filter.get("data", []) or []:
+                if not entry:
+                    continue
+                link = {
+                    "component": comp.get("name", ""),
+                    "uri_pattern": _deep_link_text(entry),
+                    "scheme": entry.get("scheme", ""),
+                    "host": entry.get("host", ""),
+                    "browsable": browsable,
+                    "auto_verify": intent_filter.get("auto_verify"),
+                }
+                deep_links.append(link)
+                if browsable and entry.get("scheme") == "http":
+                    findings.append(make_finding(
+                        "Browsable deep link over cleartext HTTP",
+                        severity="medium", confidence=70,
+                        evidence="{} handles {}".format(
+                            comp.get("name", ""), link["uri_pattern"]),
+                        remediation="Use verified HTTPS App Links "
+                                    "(autoVerify) for browsable links.",
+                        cwe="CWE-319", status="configuration"))
+                elif (browsable and entry.get("scheme") not in ("https", "")
+                      and intent_filter.get("auto_verify") is not True):
+                    findings.append(make_finding(
+                        "Browsable custom-scheme deep link",
+                        severity="low", confidence=55,
+                        evidence="{} handles {} without autoVerify; any "
+                                 "app or web page can invoke it".format(
+                                     comp.get("name", ""),
+                                     link["uri_pattern"]),
+                        remediation="Validate all deep-link parameters as "
+                                    "untrusted input; prefer verified "
+                                    "HTTPS App Links.",
+                        cwe="CWE-20", status="potential_candidate"))
+
+    flags = {
+        "debuggable": bool(manifest.get("debuggable")),
+        "allow_backup": manifest.get("allow_backup"),
+        "uses_cleartext_traffic": application.get("uses_cleartext_traffic"),
+        "network_security_config": application.get(
+            "network_security_config", ""),
+        "request_legacy_external_storage": application.get(
+            "request_legacy_external_storage"),
+        "extract_native_libs": application.get("extract_native_libs"),
+        "test_only": application.get("test_only"),
+    }
+    if flags["request_legacy_external_storage"] is True:
+        findings.append(make_finding(
+            "Legacy external storage requested",
+            severity="low", confidence=80,
+            evidence="android:requestLegacyExternalStorage=true opts out "
+                     "of scoped storage",
+            remediation="Migrate to scoped storage / MediaStore APIs.",
+            cwe="CWE-552", status="configuration"))
+    if flags["test_only"] is True:
+        findings.append(make_finding(
+            "Test-only application flag set",
+            severity="low", confidence=85,
+            evidence="android:testOnly=true",
+            remediation="Remove testOnly from release builds.",
+            status="configuration"))
+    if (flags["uses_cleartext_traffic"] is None
+            and not flags["network_security_config"]
+            and target_int is not None and target_int < 28
+            and "android.permission.INTERNET" in permissions):
+        findings.append(make_finding(
+            "Cleartext traffic allowed by old target SDK default",
+            severity="low", confidence=60,
+            evidence="targetSdk {} predates the cleartext-off default "
+                     "and no network security config is declared".format(
+                         target_int),
+            remediation="Raise targetSdk and declare a network security "
+                        "config that blocks cleartext.",
+            cwe="CWE-319", status="configuration"))
+
+    combinations: list[dict[str, Any]] = []
+    for title, groups, severity, confidence, remediation in \
+            _PERMISSION_COMBINATIONS:
+        matched: list[str] = []
+        for group in groups:
+            hit = [p for p in group if p in permissions]
+            if not hit:
+                matched = []
+                break
+            matched.extend(hit)
+        if matched:
+            combinations.append({"title": title, "permissions": matched})
+            findings.append(make_finding(
+                title, severity=severity, confidence=confidence,
+                evidence="Permissions present: {}".format(
+                    ", ".join(matched)),
+                remediation=remediation, status="potential_candidate"))
+    # Device-admin / accessibility component signals strengthen review.
+    for comp in components:
+        if comp.get("device_admin"):
+            findings.append(make_finding(
+                "Device-admin receiver declared",
+                severity="medium", confidence=85,
+                evidence="{} declares android.app.device_admin "
+                         "meta-data".format(comp.get("name", "")),
+                remediation="Confirm the requested admin policies match "
+                            "the app's stated purpose.",
+                status="potential_candidate"))
+        if comp.get("accessibility_service"):
+            findings.append(make_finding(
+                "Accessibility service declared",
+                severity="medium", confidence=85,
+                evidence="{} declares android.accessibilityservice "
+                         "meta-data".format(comp.get("name", "")),
+                remediation="Confirm accessibility use is disclosed and "
+                            "limited to its stated purpose.",
+                status="potential_candidate"))
+
+    return {
+        "exported_components": exported,
+        "exported_count": len(exported),
+        "unprotected_exported_count": sum(
+            1 for item in exported if not item["permission_protection"]),
+        "deep_links": deep_links,
+        "browsable_deep_link_count": sum(
+            1 for link in deep_links if link["browsable"]),
+        "providers": providers,
+        "application_flags": flags,
+        "permission_combinations": combinations,
+        "findings": findings,
     }
 
 
@@ -520,6 +870,26 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
         if exported:
             findings.append({"type": "manifest", "detail": "{} exported component(s): {}".format(
                 len(exported), ", ".join(c["name"] for c in exported[:6])), "weight": 0})
+        deep = analyze_manifest_deep(manifest)
+        result["manifest_deep"] = deep
+        result["findings_unified"] = list(deep["findings"])
+        unprotected = deep["unprotected_exported_count"]
+        if unprotected:
+            weight = min(unprotected * 2, 10)
+            score += weight
+            findings.append({"type": "manifest", "detail": "{} exported component(s) without permission protection".format(unprotected), "weight": weight})
+        if deep["browsable_deep_link_count"]:
+            findings.append({"type": "manifest", "detail": "{} browsable deep link(s): {}".format(
+                deep["browsable_deep_link_count"],
+                ", ".join(link["uri_pattern"] for link in deep["deep_links"]
+                          if link["browsable"])[:160]), "weight": 0})
+        for combo in deep["permission_combinations"]:
+            findings.append({"type": "permissions", "detail": "Permission combination candidate: {} ({})".format(
+                combo["title"], ", ".join(combo["permissions"])), "weight": 0})
+        if deep["application_flags"].get(
+                "request_legacy_external_storage") is True:
+            score += 5
+            findings.append({"type": "manifest", "detail": "App requests legacy external storage (android:requestLegacyExternalStorage=true)", "weight": 5})
         if (manifest.get("application") or {}).get("uses_cleartext_traffic") is True:
             score += 5
             findings.append({"type": "manifest", "detail": "App allows cleartext traffic (android:usesCleartextTraffic=true)", "weight": 5})
@@ -554,6 +924,25 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
         elif cert["not_yet_valid"]:
             score += 5
             findings.append({"type": "certificate", "detail": "Signer certificate is not valid before {}: {}".format(cert["not_before"][:10], cert["subject"]), "weight": 5})
+        if cert.get("is_debug_certificate"):
+            score += 10
+            findings.append({"type": "certificate", "detail": "Signed with the well-known Android debug certificate ({}): debug builds must not ship to users".format(cert["subject"]), "weight": 10})
+        if cert.get("weak_signature_algorithm"):
+            score += 5
+            findings.append({"type": "certificate", "detail": "Signer certificate uses a weak signature algorithm ({}): {}".format(cert.get("signature_algorithm"), cert["subject"]), "weight": 5})
+        key_bits = cert.get("key_size_bits")
+        if (cert.get("public_key_algorithm") == "RSA"
+                and isinstance(key_bits, int) and key_bits < 2048):
+            score += 5
+            findings.append({"type": "certificate", "detail": "Signer RSA key is {}-bit (below the 2048-bit baseline): {}".format(key_bits, cert["subject"]), "weight": 5})
+    if signature.get("signer_count", 0) > 1:
+        findings.append({"type": "certificate", "detail": "APK has {} signers: {}".format(
+            signature["signer_count"],
+            "; ".join(c["subject"] for c in signature["signers"])), "weight": 0})
+    if signature.get("signer_history"):
+        findings.append({"type": "certificate", "detail": "Signer history (proof of rotation): {} previous signer(s): {}".format(
+            len(signature["signer_history"]),
+            "; ".join(c["subject"] for c in signature["signer_history"])), "weight": 0})
 
     score = max(0, min(100, score))
     result["score"] = score

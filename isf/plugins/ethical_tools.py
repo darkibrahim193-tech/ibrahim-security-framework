@@ -29,6 +29,7 @@ without network access.
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import math
 import re
@@ -40,16 +41,28 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
 
 import requests
 
-from isf.core.report import ToolResult
+from isf.core.report import ToolResult, make_finding
 from isf.core.utils import (
+    escape_markup,
     SSRFBlockedError,
     describe_fetch_error,
     get_session,
     normalize_domain,
     normalize_url,
     safe_fetch,
+    validate_domain,
 )
 from isf.plugins import Plugin, ToolContext
+from isf.plugins.advanced_web import (
+    analyze_api,
+    analyze_csrf,
+    analyze_xss_advanced,
+    check_idor,
+    check_ssti,
+    merge_advanced_results,
+    merge_header_specs,
+    validate_http_url,
+)
 
 NVD_API = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 # NVD public rate limit without a key: 5 requests per 30 seconds.
@@ -235,8 +248,10 @@ def query_nvd(session, name, version, timeout=NVD_TIMEOUT):
     keyword = "{} {}".format(name, version).strip()
     params = {"keywordSearch": keyword, "resultsPerPage": NVD_RESULTS_PER_PAGE}
     try:
-        response = session.get(NVD_API, params=params, timeout=timeout)
-    except requests.RequestException:
+        # Fixed NVD endpoint, fetched through the SSRF guard
+        # (validated DNS, pinned connection, capped body).
+        response = safe_fetch(session, NVD_API, params=params, timeout=timeout)
+    except (requests.RequestException, SSRFBlockedError):
         return [], "unavailable"
     if response.status_code != 200:
         return [], "unavailable"
@@ -338,6 +353,89 @@ def calculate_score(cves, outdated_count, missing_headers):
         )
     score = max(0, min(100, score))
     return score, grade_for(score), verdict_for(score), deductions
+
+
+def _advanced_get(session, url, timeout, allow_private, headers):
+    """GET transport for the Phase 2 engine, via this module's safe_fetch.
+
+    Looked up here so tests monkeypatching
+    ``isf.plugins.ethical_tools.safe_fetch`` control advanced checks
+    exactly like the existing tools.
+    """
+    return safe_fetch(session, url, timeout=timeout,
+                      allow_private=allow_private, headers=headers)
+
+
+def _advanced_min_delay(ctx: ToolContext) -> float:
+    try:
+        return max(0.0, float(ctx.options.get("min_delay", 0.3)))
+    except (TypeError, ValueError):
+        return 0.3
+
+
+def _profile_families(ctx: ToolContext, families) -> set:
+    """Advanced families to run, honouring a Phase 5 scan profile.
+
+    No profile, or an explicit --advanced-web flag, runs every
+    family (Phase 2 behaviour). A profile without the explicit flag
+    runs only the families it lists (advanced-web means all).
+    """
+    checks = ctx.options.get("profile_checks")
+    if not checks or ctx.options.get("advanced_explicit"):
+        return set(families)
+    selected = set()
+    for family in families:
+        if family in checks or "advanced-web" in checks:
+            selected.add(family)
+    return selected
+
+
+def _profile_request_cap(ctx: ToolContext, default: int) -> int:
+    profile = ctx.options.get("profile") or {}
+    cap = profile.get("max_requests")
+    try:
+        return max(1, min(default, int(cap))) if cap else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _validate_idor_options(ctx: ToolContext, url: str):
+    """Validate CLI IDOR options before the authorization prompt.
+
+    Returns ``(idor_urls, headers_a, headers_b, error)``. Account
+    header values are validated for shape only and never printed.
+    """
+    idor_urls = ctx.options.get("idor_url") or []
+    if isinstance(idor_urls, str):
+        idor_urls = [idor_urls]
+    account_a = ctx.options.get("account_a") or []
+    account_b = ctx.options.get("account_b") or []
+    if not idor_urls and not account_a and not account_b:
+        return [], {}, {}, ""
+    if not idor_urls:
+        return [], {}, {}, ("--account-a/--account-b need at least one "
+                            "--idor-url (an object URL owned by account A).")
+    if not account_a or not account_b:
+        return [], {}, {}, ("IDOR/BOLA needs two authorized test "
+                            "accounts: supply both --account-a and "
+                            "--account-b headers.")
+    try:
+        headers_a = merge_header_specs(account_a)
+        headers_b = merge_header_specs(account_b)
+        validated = [validate_http_url(str(u).strip()) for u in idor_urls]
+    except ValueError as exc:
+        return [], {}, {}, str(exc)
+    if headers_a == headers_b:
+        return [], {}, {}, ("Account A and account B headers are "
+                            "identical; two different test accounts "
+                            "are required.")
+    target_host = (urlparse(url).hostname or "").lower()
+    for object_url in validated:
+        if (urlparse(object_url).hostname or "").lower() != target_host:
+            return [], {}, {}, ("Object URL {} is not on the target "
+                                "host; cross-host IDOR checks are "
+                                "refused.".format(object_url))
+    return validated, headers_a, headers_b, ""
 
 
 def scan_vuln(url, session=None, nvd_delay=NVD_DELAY, allow_private=False):
@@ -444,11 +542,48 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
     if not url:
         ctx.console.print("[red][!] No URL entered.[/red]")
         return None
+    # Phase 2 options are validated before the authorization prompt,
+    # so the scope shown to the user is already checked.
+    advanced = bool(ctx.options.get("advanced_web", False))
+    idor_urls, headers_a, headers_b, idor_error = _validate_idor_options(ctx, url)
+    if idor_error:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(idor_error)))
+        return None
     if not ctx.require_authorization(url):
         return None
-    result = scan_vuln(url, allow_private=bool(ctx.options.get("allow_private", False)))
+    if ctx.interactive and not advanced and not idor_urls:
+        choice = ctx.ask(
+            "[?] Advanced web checks - API security + CSRF analysis? (y/n, default n): ",
+            key="advanced_web", default="n")
+        advanced = str(choice).strip().lower() in ("y", "yes")
+        if advanced:
+            raw_objects = ctx.ask(
+                "[?] IDOR/BOLA object URLs owned by account A "
+                "(comma-separated, blank to skip): ", key="idor_url")
+            if raw_objects.strip():
+                ctx.options["idor_url"] = [
+                    u.strip() for u in raw_objects.split(",") if u.strip()]
+                try:
+                    # Account headers are secrets: read them without echo.
+                    spec_a = getpass.getpass(
+                        "[?] Account A header (e.g. Cookie: session=...): ")
+                    spec_b = getpass.getpass(
+                        "[?] Account B header (e.g. Cookie: session=...): ")
+                except (EOFError, KeyboardInterrupt):
+                    spec_a = spec_b = ""
+                ctx.options["account_a"] = [spec_a] if spec_a.strip() else []
+                ctx.options["account_b"] = [spec_b] if spec_b.strip() else []
+                idor_urls, headers_a, headers_b, idor_error = \
+                    _validate_idor_options(ctx, url)
+                if idor_error:
+                    ctx.console.print(
+                        "[yellow][!] IDOR/BOLA skipped: {}[/yellow]".format(
+                            escape_markup(idor_error)))
+                    idor_urls = []
+    allow_private = bool(ctx.options.get("allow_private", False))
+    result = scan_vuln(url, allow_private=allow_private)
     if result["status"] != "ok":
-        ctx.console.print("[red][!] {}[/red]".format(result["error"]))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(result["error"])))
         return ToolResult(
             "vuln-scan", "Website Vulnerability Scanner", url,
             [{"label": "URL", "value": url},
@@ -471,31 +606,79 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
     if not result["technologies"]:
         rows.append({"label": "Technology", "value": "None detected."})
     for cve in result["cves"]:
-        rows.append({"label": "CVE",
-                     "value": "{} [{} CVSS {}] - {} ({})".format(
+        rows.append({"label": "CVE candidate",
+                     "value": "POTENTIAL CANDIDATE {} [{} CVSS {}] - {} ({})".format(
                          cve["id"], cve["severity"],
                          cve["score"] if cve["score"] is not None else "-",
                          cve.get("technology", ""), (cve["description"] or "")[:100],
                      )})
     if not result["cves"]:
-        rows.append({"label": "CVE", "value": "No CVEs found for the detected versions."})
+        rows.append({"label": "CVE candidate",
+                     "value": "No CVE candidates found for the detected versions."})
     for item in result["headers"]:
         rows.append({"label": "Header: " + item["header"],
                      "value": item["value"] if item["present"] else "MISSING - " + item["note"]})
     for line in result["deductions"]:
         rows.append({"label": "Deduction", "value": line})
     rows.append({"label": "Note",
-                 "value": "CVEs matched by NVD keyword search against the "
-                          "detected technology and version, each listed "
-                          "with severity and CVSS score above."})
+                 "value": "CVE candidates matched by NVD keyword search "
+                          "against the detected technology and version. "
+                          "A keyword match is a POTENTIAL CANDIDATE, not "
+                          "proof the installed version is affected - "
+                          "verify against the vendor advisory."})
     unavailable = [k for k, v in result["cve_status"].items() if v == "unavailable"]
     if unavailable:
         rows.append({"label": "NVD", "value": "Lookup failed for: {} - no CVEs were invented.".format(", ".join(unavailable))})
+    # Phase 2: advanced web checks inside this existing tool.
+    advanced_results = []
+    if advanced:
+        families = _profile_families(ctx, ("api", "csrf"))
+        if "api" in families:
+            advanced_results.append(analyze_api(
+                url, timeout=ctx.timeout, allow_private=allow_private,
+                get_fn=_advanced_get, min_delay=_advanced_min_delay(ctx),
+                max_requests=_profile_request_cap(ctx, 40)))
+        if "csrf" in families:
+            advanced_results.append(analyze_csrf(
+                url, timeout=ctx.timeout, allow_private=allow_private,
+                get_fn=_advanced_get, min_delay=_advanced_min_delay(ctx),
+                max_requests=_profile_request_cap(ctx, 5)))
+    if idor_urls:
+        advanced_results.append(check_idor(
+            idor_urls, headers_a, headers_b, base_url=url,
+            timeout=ctx.timeout, allow_private=allow_private,
+            get_fn=_advanced_get, min_delay=_advanced_min_delay(ctx),
+            max_requests=_profile_request_cap(ctx, 30)))
+    merged = merge_advanced_results(advanced_results)
+    rows.extend(merged["rows"])
+    extra = {"score": result["score"], "grade": result["grade"],
+             "cves": len(result["cves"])}
+    summary = "Score {}/100 Grade {} Verdict {}. {} CVE candidate(s) found.".format(
+        result["score"], result["grade"], result["verdict"], len(result["cves"]))
+    if advanced_results:
+        extra["advanced_web"] = merged["extra"]
+        extra["advanced_requests"] = merged["requests_made"]
+        summary += " Advanced web checks: {} candidate/configuration finding(s).".format(
+            len(merged["findings"]))
     return ToolResult(
         "vuln-scan", "Website Vulnerability Scanner", url, rows,
-        "Score {}/100 Grade {} Verdict {}. {} CVE(s) found.".format(
-            result["score"], result["grade"], result["verdict"], len(result["cves"])),
-        {"score": result["score"], "grade": result["grade"], "cves": len(result["cves"])},
+        summary,
+        extra,
+        findings=merged["findings"] + [make_finding(
+            "CVE candidate {} for {}".format(cve["id"], cve.get("technology", "")),
+            severity=str(cve["severity"]).lower()
+            if str(cve["severity"]).lower() in ("critical", "high", "medium", "low")
+            else "info",
+            confidence=40,
+            evidence="NVD keyword match for the detected technology and "
+                     "version (CVSS {}). {}".format(
+                         cve["score"] if cve["score"] is not None else "-",
+                         (cve["description"] or "")[:160]),
+            remediation="Verify applicability in the vendor advisory and "
+                        "update the component if the version is affected.",
+            cwe=None, status="potential_candidate",
+            cve_id=cve["id"], cvss_score=cve.get("score"),
+        ) for cve in result["cves"]],
     )
 
 # ---------------------------------------------------------------------------
@@ -551,9 +734,10 @@ def build_dorks(domain: str, keyword: str = "") -> list[dict[str, str]]:
 def run_dorking(ctx: ToolContext) -> Optional[ToolResult]:
     """[34] Build Google dork queries for a domain (no scraping)."""
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
-    domain = normalize_domain(raw)
-    if not domain:
-        ctx.console.print("[red][!] No domain entered.[/red]")
+    try:
+        domain = validate_domain(raw)
+    except ValueError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
     keyword = ctx.options.get("keyword") or ctx.options.get("text") or ""
     if ctx.interactive and not keyword:
@@ -843,6 +1027,9 @@ def analyze_exif(path):
         raise ValueError("File is over 20 MB - too large to analyse.")
     data = file_path.read_bytes()
     result = parse_exif_bytes(data)
+    if result["format"] == "unknown":
+        raise ValueError(
+            "Not a JPEG or PNG image file: {}".format(path))
     result["path"] = str(file_path)
     result["size"] = len(data)
     exif = result["exif"]
@@ -877,7 +1064,7 @@ def run_exif(ctx: ToolContext) -> Optional[ToolResult]:
     try:
         result = analyze_exif(raw)
     except (FileNotFoundError, ValueError, OSError) as exc:
-        ctx.console.print("[red][!] {}[/red]".format(exc))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
     rows = [
         {"label": "File", "value": result["path"]},
@@ -941,11 +1128,13 @@ def check_username_platform(session, platform, url, kind, timeout=10):
     guessed as found or not found.
     """
     try:
-        if kind == "api":
-            response = session.get(url, timeout=timeout)
-        else:
-            response = session.get(url, timeout=timeout, allow_redirects=False)
-    except requests.RequestException as exc:
+        # Fixed platform hosts, fetched through the SSRF guard. Page
+        # checks do not follow redirects (a redirect to a login page
+        # is itself the signal); API checks follow validated hops.
+        response = safe_fetch(
+            session, url, timeout=timeout,
+            follow_redirects=(kind == "api"))
+    except (requests.RequestException, SSRFBlockedError) as exc:
         return "unknown", "Request failed: {}".format(exc)
     status = response.status_code
     if status == 200:
@@ -978,9 +1167,9 @@ def run_username_osint(ctx: ToolContext) -> Optional[ToolResult]:
             "[red][!] Invalid username. Use letters, digits, dot, underscore or hyphen (max 39 chars).[/red]"
         )
         return None
-    if not ctx.confirm_authorization(username):
+    if not ctx.require_authorization(username):
         return None
-    ctx.console.print("[cyan][*] Checking '{}' on public profiles ...[/cyan]".format(username))
+    ctx.console.print("[cyan][*] Checking '{}' on public profiles ...[/cyan]".format(escape_markup(username)))
     # No retries: a platform that hangs or rate-limits (HTTP 429) must
     # fail fast and be reported as blocked, not retried for minutes.
     # Same fail-fast principle as the NVD lookup in scan_vuln.
@@ -1160,6 +1349,13 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
     if not ctx.require_authorization(url):
         return None
     mode = ctx.options.get("mode") or "both"
+    _checks = ctx.options.get("profile_checks") or []
+    if not ctx.options.get("mode") and _checks and \
+            not ctx.options.get("advanced_explicit"):
+        if "sqli" in _checks and "xss" not in _checks:
+            mode = "sqli"
+        elif "xss" in _checks and "sqli" not in _checks:
+            mode = "xss"
     if ctx.interactive:
         choice = ctx.ask("[?] Test (1=SQLi, 2=XSS, 3=both, default 3): ", key="mode", default="3")
         mode = {"1": "sqli", "2": "xss", "3": "both"}.get(str(choice).strip(), "both")
@@ -1167,6 +1363,17 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
         # B4: the CLI digits 1/2/3 mean the same as in the menu.
         mode = {"1": "sqli", "2": "xss", "3": "both"}.get(
             str(mode).strip().lower(), str(mode).strip().lower() or "both")
+    if mode not in ("sqli", "xss", "both"):
+        ctx.console.print(
+            "[red][!] Invalid --mode {!r}: use sqli, xss or both.[/red]".format(
+                escape_markup(mode)))
+        return None
+    advanced = bool(ctx.options.get("advanced_web", False))
+    if ctx.interactive and not advanced:
+        choice = ctx.ask(
+            "[?] Advanced web checks - SSTI + advanced XSS analysis? (y/n, default n): ",
+            key="advanced_web", default="n")
+        advanced = str(choice).strip().lower() in ("y", "yes")
     max_params = _int_option(ctx.options.get("max_params"), MAX_TEST_PARAMS, 1, 20)
     max_requests = _int_option(ctx.options.get("max_requests"), DEFAULT_MAX_REQUESTS, 1, 200)
     try:
@@ -1193,7 +1400,7 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
         "assessment": result,
     }
     if result["error"]:
-        ctx.console.print("[red][!] {}[/red]".format(result["error"]))
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(result["error"])))
         return ToolResult(
             "sqli-xss", "SQLi / XSS Checker", url,
             [{"label": "URL", "value": url},
@@ -1323,11 +1530,44 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
                           "Probes were non-destructive: no data was changed, "
                           "deleted or exfiltrated, and no delay-inducing "
                           "payload was sent. Severity is Medium at most."})
+    # Phase 2: SSTI + advanced XSS inside this existing tool. The
+    # advanced XSS family respects the chosen mode (skipped for a
+    # SQLi-only run); SSTI is its own family and always runs when
+    # advanced checks were requested.
+    advanced_results = []
+    if advanced:
+        families = _profile_families(ctx, ("ssti", "xss"))
+        if "ssti" in families:
+            advanced_results.append(check_ssti(
+                url, timeout=ctx.timeout,
+                allow_private=bool(ctx.options.get("allow_private", False)),
+                get_fn=_advanced_get, min_delay=min_delay,
+                max_requests=_profile_request_cap(ctx, 40),
+                max_params=max_params))
+        if "xss" in families and mode in ("xss", "both"):
+            advanced_results.append(analyze_xss_advanced(
+                url, timeout=ctx.timeout,
+                allow_private=bool(ctx.options.get("allow_private", False)),
+                get_fn=_advanced_get, min_delay=min_delay,
+                max_requests=_profile_request_cap(ctx, 30),
+                max_params=max_params))
+        elif mode not in ("xss", "both"):
+            rows.append({"label": "Advanced XSS",
+                         "value": "Skipped - mode is SQLi only."})
+    merged = merge_advanced_results(advanced_results)
+    rows.extend(merged["rows"])
+    summary = "SQLi/XSS check: {} candidate(s) on {} parameter(s). Verdict: {}.".format(
+        len(result["findings"]), len(result["params"]), verdict_label)
+    if advanced_results:
+        extra["advanced_web"] = merged["extra"]
+        extra["advanced_requests"] = merged["requests_made"]
+        summary += " Advanced web checks: {} candidate/configuration finding(s).".format(
+            len(merged["findings"]))
     return ToolResult(
         "sqli-xss", "SQLi / XSS Checker", url, rows,
-        "SQLi/XSS check: {} candidate(s) on {} parameter(s). Verdict: {}.".format(
-            len(result["findings"]), len(result["params"]), verdict_label),
+        summary,
         extra,
+        findings=list(result["findings"]) + merged["findings"],
     )
 
 
@@ -1457,10 +1697,8 @@ def audit_hash(hash_value):
 
 
 def _masked(password):
-    """Mask a password for display: first + last char only."""
-    if len(password) <= 2:
-        return "*" * len(password)
-    return password[0] + "*" * (len(password) - 2) + password[-1]
+    """Mask a password for display: no character is ever shown."""
+    return "*" * len(password)
 
 
 def run_pass_audit(ctx: ToolContext) -> Optional[ToolResult]:
@@ -1472,7 +1710,13 @@ def run_pass_audit(ctx: ToolContext) -> Optional[ToolResult]:
         if str(choice).strip() == "2":
             hash_value = ctx.ask("[?] Enter the hash to audit (your own hash): ", key="hash")
         else:
-            password = ctx.ask("[?] Enter the password to audit: ", key="text")
+            # Hidden input: the password is never echoed to the
+            # terminal (Phase 6 audit), like the IDOR account specs.
+            try:
+                password = getpass.getpass(
+                    "[?] Enter the password to audit (hidden): ")
+            except (EOFError, KeyboardInterrupt):
+                password = ""
     password = (password or "").strip()
     hash_value = (hash_value or "").strip()
     if not password and not hash_value:
@@ -1513,8 +1757,11 @@ def run_pass_audit(ctx: ToolContext) -> Optional[ToolResult]:
 
 PLUGINS = [
     Plugin("vuln-scan", "Website Vulnerability Scanner", "Web Utilities",
-           "Tech detection + real NVD CVE lookup, score 0-100 + grade.",
-           run_vuln_scan, ["-t/--target", "--allow-private"], requires_authorization=True),
+           "Tech detection + NVD CVE lookup; --advanced-web adds API/CSRF, "
+           "--idor-url two-account IDOR/BOLA.",
+           run_vuln_scan, ["-t/--target", "--allow-private", "--advanced-web",
+                           "--idor-url", "--account-a", "--account-b"],
+           requires_authorization=True),
     Plugin("dorking", "Google Dorking Query Builder", "OSINT",
            "Build Google dork queries and search links for a domain.",
            run_dorking, ["-t/--target", "--keyword"]),
@@ -1525,9 +1772,11 @@ PLUGINS = [
            "Check a username on public profiles (no login).",
            run_username_osint, ["-t/--target"], requires_authorization=True),
     Plugin("sqli-xss", "SQLi / XSS Checker", "Web Utilities",
-           "Non-destructive SQLi/XSS probes for authorized targets.",
+           "Non-destructive SQLi/XSS probes; --advanced-web adds SSTI + "
+           "advanced XSS analysis.",
            run_sqli_xss, ["-t/--target", "--mode", "--max-params",
-                           "--max-requests", "--allow-private"],
+                           "--max-requests", "--allow-private",
+                           "--advanced-web"],
            requires_authorization=True),
     Plugin("pass-audit", "Password Strength & Hash Audit", "Security Utilities",
            "Offline password strength and hash audit (your own hash).",

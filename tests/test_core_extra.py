@@ -79,15 +79,15 @@ def test_report_save_and_load_roundtrip(tmp_path):
         text = path.read_text(encoding="utf-8")
         assert "hello" in text
         assert "abc" in text
-        assert "7.9.0" in text
+        assert "8.0.0" in text
 
 
 def test_save_report_rejects_bad_format(tmp_path):
     result = ToolResult("md5", "MD5", "", [], "ok")
     try:
-        report_mod.save_report(result, "pdf", report_dir=str(tmp_path))
+        report_mod.save_report(result, "docx", report_dir=str(tmp_path))
     except ValueError as exc:
-        assert "pdf" in str(exc)
+        assert "docx" in str(exc)
     else:
         raise AssertionError("expected ValueError for unknown format")
 
