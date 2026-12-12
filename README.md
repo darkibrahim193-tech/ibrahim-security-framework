@@ -7,7 +7,7 @@
 **Terminal Cybersecurity Toolkit — 60 Tools, CLI + Menu, Reports**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
+![License](https://img.shields.io/badge/license-Free%20Use-green)
 ![Version](https://img.shields.io/badge/version-8.0.0-red)
 ![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
 [![CI](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/darkibrahim193-tech/ibrahim-security-framework/actions/workflows/ci.yml)
@@ -54,7 +54,7 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What's new in v8.0.0
 
-**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1530 automated tests. ISF stays completely free (MIT) through v8.0.8.
+**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1530 automated tests. ISF stays completely free through v8.0.8 under the DARK IBRAHIM Free Use License.
 
 - **Advanced Information Gathering (tools 52-60)** — SpiderFoot Integration, Subdomain Discovery, DNS Enumeration, WHOIS / IP / Email Intelligence, SSL Certificate Discovery, OSINT Report Generator and JSON/HTML Export.
 - **Advanced Web Security pack v2.0.2 (tools 42-51)** — SQLi, XSS, CSRF, IDOR/BOLA, SSRF, SSTI, Path Traversal, Smuggling Config, Misconfig and API Security analyzers. Detection only, authorization-gated.
@@ -100,7 +100,7 @@ Tools are numbered 01-60 in menu order, sequentially by category: Network Scanne
   - **Android Forensic Log Analysis** (`forensic-log`) — parses logcat/syslog logs, flags suspicious events, builds a timeline and preserves evidence metadata (SHA-256, line count, time range).
   - **Malware Sample Quarantine** (`quarantine`) — safely isolates a sample (copy by default, SHA-256 verified, audit-logged) with list / verify / restore controls. Quarantined files are never executed.
 - **No new dependencies** — the Android subsystem uses only the Python standard library.
-- **Version 7.9.0 everywhere**; ISF stays completely free (MIT) through v8.0.8 — no paid tiers, no license activation, no feature restrictions.
+- **Version 7.9.0 everywhere**; ISF stays completely free through v8.0.8 — no paid tiers, no license activation, no feature restrictions.
 - **Tests expanded from 350 to 416** (66 new Android tests + registry updates).
 
 ## What's new in v5.0.2
@@ -634,7 +634,19 @@ python3 -m pytest tests/ -v
 
 ## License and disclaimer
 
-This project is licensed under the [MIT LICENSE](LICENSE).
+Copyright (c) 2024-2026 **DARK IBRAHIM** — original author of ISF.
+
+ISF is **free to use** under the
+[DARK IBRAHIM Free Use License v1.0](LICENSE) (see also
+[NOTICE.md](NOTICE.md)):
+
+- Use ISF free for personal, educational, research, and authorized
+  security-testing purposes.
+- Share exact copies free, with the LICENSE and NOTICE included.
+- Modified versions must credit DARK IBRAHIM as the original author,
+  describe their changes, stay free, and keep this license.
+- **Do not sell ISF, do not rebrand it as your own work, and do not
+  remove the DARK IBRAHIM name, copyright, or branding.**
 
 For educational purposes and authorized security testing only. Only test systems you own or are authorized to test. DARK IBRAHIM is not responsible for any misuse.
 

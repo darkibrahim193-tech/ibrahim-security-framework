@@ -1,21 +1,103 @@
-MIT License
+DARK IBRAHIM FREE USE LICENSE v1.0
 
-Copyright (c) 2024 DARK IBRAHIM
+Copyright (c) 2024-2026 DARK IBRAHIM
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+IBRAHIM SECURITY FRAMEWORK (ISF)
+Original author: DARK IBRAHIM
+Official repository: https://github.com/darkibrahim193-tech/ibrahim-security-framework
+Official website: https://darkibrahim193-tech.github.io/
+Official Telegram: https://t.me/Hunter_1B4H14
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+All rights are reserved except for the permissions granted below.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+1. FREE USE
+
+You may use, run, study, and copy this software free of charge for
+personal, educational, research, and authorized security-testing
+purposes. Using ISF as a tool in your own work is allowed. Charging
+other people for ISF itself is not (see section 4).
+
+2. SHARING UNMODIFIED COPIES
+
+You may share exact, unmodified copies of ISF free of charge, provided
+that every copy includes this LICENSE file and the NOTICE.md file, and
+keeps all copyright, author, and branding notices exactly as they are.
+
+3. MODIFICATIONS
+
+You may modify ISF for your own use. You may share a modified version
+only if all of the following conditions are met:
+
+  a. The modified version is clearly marked as modified, and the
+     changes are described.
+  b. DARK IBRAHIM is credited prominently as the original author,
+     using the attribution line in section 5.
+  c. All copyright, author, and branding notices from the original
+     are kept.
+  d. The modified version is shared free of charge under this same
+     license, with this LICENSE file and NOTICE.md included.
+  e. The modified version is not presented as the original or
+     official ISF, and does not claim DARK IBRAHIM's endorsement.
+
+4. PROHIBITED
+
+Without prior written permission from DARK IBRAHIM, you may not:
+
+  a. Sell, rent, lease, or charge any fee for ISF, for a modified
+     version of ISF, or for access to either of them, including as
+     part of a paid bundle, paid course, or paid download.
+  b. Claim authorship of ISF, present ISF or a modified version as
+     your own creation, or rebrand it under another name in a way
+     that hides or replaces the original author.
+  c. Remove, alter, or hide any copyright notice, author credit,
+     DARK IBRAHIM branding, or official link from the software, its
+     documentation, its menu, or its reports.
+  d. Use the names "DARK IBRAHIM" or "IBRAHIM SECURITY FRAMEWORK",
+     or the project logo, to imply endorsement of your product,
+     service, or modified version.
+  e. Sublicense ISF under different terms.
+
+5. ATTRIBUTION
+
+Where attribution is required, use this line:
+
+  IBRAHIM SECURITY FRAMEWORK (ISF) by DARK IBRAHIM -
+  https://github.com/darkibrahim193-tech/ibrahim-security-framework
+
+6. CONTRIBUTIONS
+
+By submitting a contribution to the official repository, you agree
+that your contribution is provided under this license and may be
+distributed as part of ISF with credit to you as a contributor.
+Original authorship of ISF remains with DARK IBRAHIM.
+
+7. NO WARRANTY AND AUTHORIZED USE ONLY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED. IN NO EVENT SHALL DARK IBRAHIM BE LIABLE FOR ANY
+CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF THIS
 SOFTWARE.
+
+ISF is for educational purposes and authorized security testing
+only. Only test systems you own or are authorized to test.
+DARK IBRAHIM is not responsible for any misuse.
+
+8. TERMINATION
+
+If you violate this license, your permissions under it end
+automatically. Copies already shared lawfully with other people
+remain licensed to them under this license.
+
+9. EARLIER COPIES
+
+This license applies to copies of ISF obtained on or after
+12 December 2026. Copies obtained before that date under the MIT
+License remain under the MIT License for those copies only; that
+does not grant MIT rights in copies obtained on or after
+12 December 2026.
+
+10. ALL OTHER RIGHTS RESERVED
+
+Any right not expressly granted above is reserved by DARK IBRAHIM.
+For commercial or other permission beyond this license, contact
+DARK IBRAHIM through the official Telegram link above.

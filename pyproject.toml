@@ -7,7 +7,7 @@ name = "isf"
 version = "8.0.0"
 description = "IBRAHIM SECURITY FRAMEWORK (ISF) - Terminal Cybersecurity Toolkit by DARK IBRAHIM"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "DARK IBRAHIM Free Use License v1.0" }
 authors = [
     { name = "DARK IBRAHIM" },
 ]

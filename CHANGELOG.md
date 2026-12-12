@@ -4,6 +4,15 @@
 
 60 tools, menu 01-60 + Exit 61 unchanged. Tests: **1530 passed**.
 
+- **License (12 December 2026)**: ISF remains completely free to use,
+  now under the DARK IBRAHIM Free Use License v1.0 (see LICENSE and
+  NOTICE.md): free personal, educational, research, and authorized
+  security-testing use; sharing and modified versions must credit
+  DARK IBRAHIM as original author and stay free; selling ISF or
+  rebranding it as another author's work is prohibited. Copies
+  obtained before 12 December 2026 under the MIT License remain
+  under MIT for those copies only.
+
 - **Batch 1**: web-security pack HTTP client opens http/https URLs
   only, on entry and every redirect hop, with no file/ftp/data
   handler; evidence redaction consumes full inline header values,

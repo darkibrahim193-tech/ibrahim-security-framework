@@ -59,6 +59,15 @@ pip install -r requirements.txt -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
+## License
+
+ISF is free to use under the
+[DARK IBRAHIM Free Use License v1.0](LICENSE) (see also
+[NOTICE.md](NOTICE.md)). By submitting a contribution, you agree it
+is provided under that license and may be distributed as part of ISF
+with credit to you as a contributor. Do not sell ISF or rebrand it
+as your own work, and keep the DARK IBRAHIM copyright and branding.
+
 ## Reporting bugs
 
 Open a GitHub issue at https://github.com/darkibrahim193-tech/ibrahim-security-framework/issues
