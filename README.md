@@ -465,6 +465,46 @@ python3 main.py
 
 Termux has no `/etc/resolv.conf`, so the DNS Lookup tool automatically uses public resolvers (8.8.8.8 / 1.1.1.1) there — no root needed.
 
+### Arch Linux
+
+```bash
+sudo pacman -S python python-pip git
+```
+
+Then clone and install ISF in a virtual environment, exactly as
+in the recommended install above:
+
+```bash
+git clone https://github.com/darkibrahim193-tech/ibrahim-security-framework.git
+```
+
+```bash
+cd ibrahim-security-framework
+```
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+source .venv/bin/activate
+```
+
+```bash
+pip install -r requirements.txt
+```
+
+```bash
+python3 main.py
+```
+
+### Any other terminal
+
+ISF runs in any terminal with Python 3.9 or newer — Kali Linux,
+Arch Linux, Debian, Ubuntu, Fedora, Termux, Kali NetHunter and
+other Linux terminals on ARM64 and x86_64. Use the virtual
+environment install above.
+
 ### Windows
 
 ```bash
@@ -482,7 +522,7 @@ Python 3.9 or newer is required.
 |---|---|
 | Kali Linux (x86_64) | Supported — use the virtual-environment install above |
 | Debian-based Linux (x86_64) | Supported — same install |
-| Arch Linux (x86_64) | Supported — same install |
+| Arch Linux (x86_64) | Supported — see the Arch Linux section |
 | Termux on Android (ARM64/aarch64) | Supported — see the Termux section |
 | Kali NetHunter rootless (Android) | Supported — apt install above; DNS Lookup uses the public-resolver fallback |
 | Linux x86_64 (other distros) | Supported — same install |
