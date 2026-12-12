@@ -3,14 +3,42 @@ name: ISF CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
+# Least privilege: CI only reads the repository. The release job
+# builds a ZIP artifact; it never publishes a release or pushes.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: pip install "ruff>=0.6,<1"
+      - name: Lint (syntax + pyflakes rules, py39 target)
+        run: ruff check isf main.py plugins tests
+      - name: Compile check
+        run: python -m compileall -q isf main.py
+
   test:
-    # Python 3.9 is still claimed as supported, but the ubuntu-latest
-    # runner (Ubuntu 26.04) has no 3.9 — so 3.9 runs on ubuntu-22.04.
+    # Python 3.9 is the declared minimum (pyproject requires-python
+    # >=3.9), but the ubuntu-latest runner has no 3.9 — so 3.9 runs
+    # on ubuntu-22.04. The matrix covers every declared version.
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +50,8 @@ jobs:
           - python-version: "3.11"
             os: ubuntu-latest
           - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.13"
             os: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -36,7 +66,35 @@ jobs:
           pip install -r requirements-dev.txt
       - name: Compile check
         run: python -m compileall -q isf main.py
-      - name: Run tests with coverage
-        run: python -m coverage run -m pytest tests/ -v
+      - name: Offline self-check
+        run: python -m isf --self-check
+      - name: Run tests with coverage (offline suite)
+        # Coverage is scoped to the shipped package (isf/), not
+        # the test suite itself.
+        run: python -m coverage run --source=isf -m pytest tests/ -q
       - name: Coverage report (must stay at or above 70%)
         run: python -m coverage report --fail-under=70
+
+  release-zip:
+    # Tag builds only: package the tagged source as a ZIP artifact.
+    # Nothing is published — DARK IBRAHIM creates the GitHub Release
+    # himself after checking the artifact.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build release ZIP from tagged source
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          zip -r "ISF-v${VERSION}.zip" . \
+            -x ".git/*" "*/__pycache__/*" ".pytest_cache/*" \
+               ".coverage" "*.pyc"
+          ls -lh "ISF-v${VERSION}.zip"
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: isf-release-zip
+          path: ISF-v*.zip
+          if-no-files-found: error
