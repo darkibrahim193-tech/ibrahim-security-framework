@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from isf.android import MAX_OBSERVABLE_LENGTH, MAX_OBSERVABLES
+from isf.android import INCONCLUSIVE, MAX_OBSERVABLE_LENGTH, MAX_OBSERVABLES, grade_risk, verdict_for_score
 
 logger = logging.getLogger("isf")
 
@@ -93,6 +93,9 @@ def validate_rules(rules: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         else:
             warnings.append("Dropped invalid IOC hash: {!r}".format(value))
     for port in rules.get("ports", []) or []:
+        if isinstance(port, bool):
+            warnings.append("Dropped invalid IOC port: {!r}".format(port))
+            continue
         try:
             port_int = int(port)
             if 1 <= port_int <= 65535:
@@ -210,7 +213,14 @@ def match_ioc(value: str, rules: dict[str, Any]) -> list[dict[str, Any]]:
     for agent in rules.get("user_agents", []):
         if agent.lower() in lowered:
             matches.append({"type": "user_agent", "value": agent, "severity": "medium"})
-    return matches
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for match in matches:
+        key = (match["type"], str(match["value"]).lower())
+        if key not in seen:
+            seen.add(key)
+            deduped.append(match)
+    return deduped
 
 
 def match_indicators(
@@ -232,17 +242,33 @@ def match_indicators(
         )
     matched: list[dict[str, Any]] = []
     score = 0
+    errors = 0
+    seen_observables: set[str] = set()
     for observable in observables:
-        hits = match_ioc(observable, rules)
+        key = observable.strip().lower()
+        if key in seen_observables:
+            continue
+        seen_observables.add(key)
+        try:
+            hits = match_ioc(observable, rules)
+        except ValueError:
+            errors += 1
+            continue
         if hits:
             matched.append({"observable": observable, "matches": hits})
             for hit in hits:
                 score += 30 if hit["severity"] == "high" else 10
     score = max(0, min(100, score))
+    incomplete = bool(errors) or not seen_observables
     result = {
         "total": len(observables),
+        "unique_total": len(seen_observables),
         "matched": len(matched),
+        "errors": errors,
         "score": score,
+        "grade": INCONCLUSIVE if incomplete else grade_risk(score),
+        "verdict": INCONCLUSIVE if incomplete else verdict_for_score(score),
+        "incomplete": incomplete,
         "matches": matched,
     }
     logger.info("IOC match: %s/%s observables matched, score %s",

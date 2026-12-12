@@ -9,10 +9,8 @@ and the stricter header/SPF grading. All network access is mocked.
 import errno
 import io
 import json
-import socket
 import subprocess
 
-import pytest
 from rich.console import Console
 
 from isf.core.report import save_report
@@ -569,7 +567,8 @@ def test_header_analyzer_http_target_hsts_not_applicable(monkeypatch):
     monkeypatch.setattr("isf.plugins.network.safe_fetch", fake_fetch)
     ctx = make_ctx(target="http://example.com")
     result = run_header_analyzer(ctx)
-    assert result.extra["score"] == 75  # HSTS 25 not scored on HTTP
+    # HSTS is n/a on HTTP: excluded and scaled, perfect set = 100.
+    assert result.extra["score"] == 100
     assert result.extra["is_https"] is False
     rows = {r["label"]: r["value"] for r in result.rows}
     assert rows["HSTS"].startswith("NOT APPLICABLE")

@@ -75,8 +75,8 @@ def test_subdomain_dns_validation_scope_blocked_before_resolver(monkeypatch):
 
     resolved = []
     monkeypatch.setattr(
-        web, "resolve_hostname",
-        lambda host, timeout=5.0: resolved.append(host) or [PUBLIC])
+        web, "_query_dns",
+        lambda host, rtype, timeout=5.0: resolved.append(host))
     scope = Scope(allowed_hosts=("example.com",))
     with active_scope(scope):
         with pytest.raises(ScopeBlockedError):
@@ -95,8 +95,8 @@ def test_subdomain_finder_counts_scope_blocked(monkeypatch):
         (["www.example.com"], "ok", "1 names"))
     resolved = []
     monkeypatch.setattr(
-        web, "resolve_hostname",
-        lambda host, timeout=5.0: resolved.append(host) or [PUBLIC])
+        web, "_query_dns",
+        lambda host, rtype, timeout=5.0: resolved.append(host))
     scope = Scope(allowed_hosts=("example.com",))
     with active_scope(scope):
         result = web.run_subdomain_finder(
@@ -157,8 +157,8 @@ def test_ip_version_scope_blocked_before_resolver(monkeypatch):
 
     resolved = []
     monkeypatch.setattr(
-        network, "resolve_hostname",
-        lambda host, timeout=5.0: resolved.append(host) or [PUBLIC])
+        network, "query_dns",
+        lambda host, rtype, timeout=5.0: resolved.append(host))
     scope = Scope(allowed_hosts=("other.example",))
     with active_scope(scope):
         result = network.run_ip_version(make_ctx(target="example.com"))
@@ -226,9 +226,13 @@ def test_plugin_hash_skips_symlinks(tmp_path):
     except OSError:
         pytest.skip("symlinks unavailable")
     infos = ext.discover_plugins(tmp_path, tmp_path / "state.json")
-    paths = {entry["path"] for entry in infos[0].files}
-    assert "link.txt" not in paths
-    assert paths == {"plugin.json", "demo.py"}
+    entries = {entry["path"]: entry for entry in infos[0].files}
+    # The symlink target content is never read or hashed; the
+    # link itself is recorded by target text so adding or
+    # retargeting it changes the approved hash (Batch 6).
+    assert entries["link.txt"]["size"] == 0
+    assert entries["link.txt"]["symlink"] == str(secret)
+    assert set(entries) == {"plugin.json", "demo.py", "link.txt"}
 
 
 def test_api_job_store_bounded():

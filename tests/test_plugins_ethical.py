@@ -5,7 +5,6 @@ all mocked. The EXIF tests build real JPEG/PNG bytes with Pillow.
 """
 
 import hashlib
-import io
 from fractions import Fraction
 
 import pytest

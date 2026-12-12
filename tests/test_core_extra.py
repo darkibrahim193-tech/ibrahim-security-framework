@@ -31,7 +31,6 @@ def test_save_config_atomic_leaves_no_temp_files(tmp_path):
 
 
 def test_save_config_unwritable_directory_returns_false(tmp_path):
-    missing = tmp_path / "no-such-dir" / "config.yaml"
     # Make the parent a file so mkdir fails.
     blocker = tmp_path / "blocker"
     blocker.write_text("x")
@@ -93,7 +92,6 @@ def test_save_report_rejects_bad_format(tmp_path):
 
 
 def test_logger_writes_history_entry(home_dir, monkeypatch):
-    import pathlib
 
     monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: home_dir))
     log = logger_mod.setup_logger()

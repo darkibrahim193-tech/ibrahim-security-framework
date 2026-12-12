@@ -31,6 +31,9 @@ Safety rules enforced here:
   plugin is never imported or executed.
 * Enable/disable state persists in ``~/.isf/plugin-state.json``
   (atomic write, owner-only permissions where the OS allows).
+  Enablement is bound to the plugin files' combined SHA-256:
+  if any file changes after approval, the plugin is disabled
+  until the user re-enables (re-approves) the new hash.
 * An incompatible ISF version is refused with a clear message.
 * One broken plugin (bad manifest, import error, bad register())
   is isolated: it is reported and skipped, ISF keeps working.
@@ -75,6 +78,8 @@ class PluginInfo:
     requires_authorization: bool
     directory: Path
     enabled: bool = False
+    approval_required: bool = False
+    approved_sha256: str = ""
     compatible: bool = True
     error: str = ""
     sha256: str = ""
@@ -91,6 +96,8 @@ class PluginInfo:
             "requires_authorization": self.requires_authorization,
             "directory": str(self.directory),
             "enabled": self.enabled,
+            "approval_required": self.approval_required,
+            "approved_sha256": self.approved_sha256,
             "compatible": self.compatible,
             "error": self.error,
             "sha256": self.sha256,
@@ -165,7 +172,20 @@ def _hash_plugin_files(directory: Path) -> tuple[str, list[dict[str, Any]]]:
             continue
         if path.is_symlink():
             # Never hash through a symlink: it could point outside
-            # the plugin folder at an arbitrary local file.
+            # the plugin folder at an arbitrary local file. The
+            # link itself is hashed by target text, so adding or
+            # retargeting a symlink changes the combined digest
+            # and needs re-approval like any other file change.
+            try:
+                target = os.readlink(path)
+            except OSError:
+                target = ""
+            digest = hashlib.sha256(
+                ("symlink:" + target).encode("utf-8")).hexdigest()
+            files.append({"path": relative, "sha256": digest,
+                          "size": 0, "symlink": target})
+            combined.update(relative.encode("utf-8"))
+            combined.update(bytes.fromhex(digest))
             continue
         hasher = hashlib.sha256()
         with open(path, "rb") as handle:
@@ -179,8 +199,34 @@ def _hash_plugin_files(directory: Path) -> tuple[str, list[dict[str, Any]]]:
     return combined.hexdigest(), files
 
 
-def load_state(state_path: Optional[Path] = None) -> dict[str, bool]:
-    """Enabled map from the state file; {} on any problem."""
+def _strict_bool(value, default=False) -> bool:
+    """Parse a boolean strictly: the string "false" is False.
+
+    ``bool("false")`` is True, which would silently enable a
+    plugin (or record an authorization requirement backwards)
+    from a hand-edited state/manifest file. Only real booleans
+    and recognised true/false words count; anything else falls
+    back to ``default``.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in ("true", "yes", "on", "1"):
+            return True
+        if word in ("false", "no", "off", "0", ""):
+            return False
+    return default
+
+
+def load_state_records(state_path: Optional[Path] = None) -> dict:
+    """Enablement records ``{name: {"enabled", "sha256"}}``.
+
+    Legacy state files stored a bare boolean per plugin. A legacy
+    ``true`` carries no approved hash, so it is returned with an
+    empty ``sha256`` and discovery treats it as needing
+    re-approval — enablement is bound to the approved hash.
+    """
     path = Path(state_path) if state_path else default_state_path()
     try:
         if path.stat().st_size > 1024 * 1024:
@@ -191,15 +237,50 @@ def load_state(state_path: Optional[Path] = None) -> dict[str, bool]:
     enabled = data.get("enabled") if isinstance(data, dict) else None
     if not isinstance(enabled, dict):
         return {}
-    return {str(k): bool(v) for k, v in enabled.items()}
+    records = {}
+    for name, value in enabled.items():
+        if isinstance(value, dict):
+            records[str(name)] = {
+                "enabled": _strict_bool(value.get("enabled"), False),
+                "sha256": str(value.get("sha256") or ""),
+            }
+        else:
+            records[str(name)] = {
+                "enabled": _strict_bool(value, False),
+                "sha256": "",
+            }
+    return records
 
 
-def save_state(state: dict[str, bool],
-               state_path: Optional[Path] = None) -> Path:
-    """Persist enable/disable state atomically, owner-only (0600)."""
+def load_state(state_path: Optional[Path] = None) -> dict[str, bool]:
+    """Enabled map from the state file; {} on any problem.
+
+    This is the raw recorded choice; ``discover_plugins`` applies
+    the hash binding before anything is actually enabled.
+    """
+    return {name: record["enabled"]
+            for name, record in load_state_records(state_path).items()}
+
+
+def save_state(state, state_path: Optional[Path] = None) -> Path:
+    """Persist enable/disable state atomically, owner-only (0600).
+
+    ``state`` may be the records mapping from
+    ``load_state_records`` or a plain ``{name: bool}`` map.
+    """
     path = Path(state_path) if state_path else default_state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps({"enabled": dict(sorted(state.items()))},
+    records = {}
+    for name, value in dict(state).items():
+        if isinstance(value, dict):
+            records[str(name)] = {
+                "enabled": _strict_bool(value.get("enabled"), False),
+                "sha256": str(value.get("sha256") or ""),
+            }
+        else:
+            records[str(name)] = {
+                "enabled": _strict_bool(value, False), "sha256": ""}
+    text = json.dumps({"enabled": dict(sorted(records.items()))},
                       indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".",
                                     dir=str(path.parent))
@@ -232,7 +313,7 @@ def discover_plugins(plugins_dir: Optional[Path | str] = None,
                      ) -> list[PluginInfo]:
     """Read every plugin manifest. Imports NO plugin code."""
     directory = Path(plugins_dir) if plugins_dir else default_plugins_dir()
-    state = load_state(Path(state_path) if state_path else None)
+    state = load_state_records(Path(state_path) if state_path else None)
     infos: list[PluginInfo] = []
     if not directory.is_dir():
         return infos
@@ -276,8 +357,8 @@ def discover_plugins(plugins_dir: Optional[Path | str] = None,
             info.description = str(data.get("description") or "")[:500]
             info.entry_point = entry_point
             info.isf_version = str(data.get("isf_version") or "*")
-            info.requires_authorization = bool(
-                data.get("requires_authorization", False))
+            info.requires_authorization = _strict_bool(
+                data.get("requires_authorization", False), True)
             info.compatible = version_compatible(info.isf_version)
             if not info.compatible:
                 info.error = (
@@ -290,8 +371,19 @@ def discover_plugins(plugins_dir: Optional[Path | str] = None,
             info.sha256, info.files = _hash_plugin_files(child)
         except OSError as exc:
             info.error = info.error or "Could not hash files: {}".format(exc)
-        info.enabled = bool(state.get(info.name, False)) \
-            and info.compatible and not info.error
+        record = state.get(info.name) or {}
+        info.approved_sha256 = str(record.get("sha256") or "")
+        recorded_enabled = _strict_bool(record.get("enabled"), False)
+        # Enablement is bound to the approved file hash: changed
+        # files (or a legacy record with no hash) stay disabled
+        # until the user re-enables and approves the new hash.
+        hash_approved = bool(info.sha256) and \
+            info.approved_sha256 == info.sha256
+        info.approval_required = bool(
+            recorded_enabled and not hash_approved)
+        info.enabled = bool(
+            recorded_enabled and hash_approved
+            and info.compatible and not info.error)
         infos.append(info)
     return infos
 
@@ -320,15 +412,30 @@ def set_plugin_enabled(name: str, enabled: bool, plugins_dir=None,
         raise EngineError(
             "Plugin {!r} cannot be enabled: {}".format(
                 info.name, info.error or "incompatible with this ISF"))
-    state = load_state(Path(state_path) if state_path else None)
-    state[info.name] = bool(enabled)
+    state = load_state_records(Path(state_path) if state_path else None)
+    # Enabling approves the CURRENT file hash; disabling keeps
+    # the record so a later change is still visible.
+    state[info.name] = {
+        "enabled": bool(enabled),
+        "sha256": info.sha256 if enabled else info.approved_sha256,
+    }
     save_state(state, Path(state_path) if state_path else None)
     info.enabled = bool(enabled)
+    info.approval_required = False
+    if enabled:
+        info.approved_sha256 = info.sha256
     return info
 
 
 def _load_plugin_tools(info: PluginInfo) -> list[dict[str, Any]]:
     """Import ONE enabled, compatible plugin and collect its tools."""
+    # Re-hash at load time: files changed between discovery and
+    # import must not run under the old approval.
+    current_sha, _files = _hash_plugin_files(info.directory)
+    if info.sha256 and current_sha != info.sha256:
+        raise EngineError(
+            "Plugin {!r} files changed since approval; "
+            "re-enable it to approve the new hash.".format(info.name))
     module_name, _, function_name = info.entry_point.partition(":")
     module_path = (info.directory / (module_name + ".py")).resolve()
     if info.directory.resolve() not in module_path.parents or \

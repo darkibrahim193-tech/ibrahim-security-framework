@@ -50,6 +50,7 @@ from isf.core.utils import (
     normalize_domain,
     normalize_url,
     safe_fetch,
+    safe_post,
     validate_domain,
 )
 from isf.plugins import Plugin, ToolContext
@@ -228,6 +229,19 @@ def parse_nvd(data):
                 cvss = (entries[0] or {}).get("cvssData", {}) or {}
                 score = cvss.get("baseScore")
                 severity = cvss.get("baseSeverity", "UNKNOWN") or "UNKNOWN"
+                # A non-finite / out-of-range score (NaN, Inf) is
+                # not a real CVSS score: never report it as
+                # CRITICAL and never emit invalid JSON for it.
+                try:
+                    numeric = float(score)
+                except (TypeError, ValueError):
+                    numeric = None
+                if numeric is None or not math.isfinite(numeric) \
+                        or not 0.0 <= numeric <= 10.0:
+                    score = None
+                    severity = "UNKNOWN"
+                else:
+                    score = numeric
                 break
         cves.append({
             "id": cve_id,
@@ -467,6 +481,8 @@ def scan_vuln(url, session=None, nvd_delay=NVD_DELAY, allow_private=False):
         "verdict": "CRITICAL",
         "deductions": [],
         "outdated_count": 0,
+        "unverified": [],
+        "verification": "complete",
     }
     if not target:
         result["status"] = "error"
@@ -503,17 +519,27 @@ def scan_vuln(url, session=None, nvd_delay=NVD_DELAY, allow_private=False):
     result["headers"] = check_headers(headers)
     all_cves = []
     cve_status = {}
+    unverified = []
     first = True
     nvd_session = get_session(retries=0)
     try:
         for tech in technologies:
             if not tech.get("version"):
+                # No version means no NVD check and no currency
+                # check happened for this technology.
+                unverified.append(
+                    "{} (version unknown)".format(tech["name"]))
+                cve_status["{} (version unknown)".format(
+                    tech["name"])] = "not checked"
                 continue
             if not first and nvd_delay:
                 time.sleep(nvd_delay)
             first = False
             cves, status = query_nvd(nvd_session, tech["name"], tech["version"])
             cve_status["{} {}".format(tech["name"], tech["version"])] = status
+            if status == "unavailable":
+                unverified.append("{} {} (NVD unavailable)".format(
+                    tech["name"], tech["version"]))
             for cve in cves:
                 cve["technology"] = "{} {}".format(tech["name"], tech["version"])
                 all_cves.append(cve)
@@ -527,6 +553,19 @@ def scan_vuln(url, session=None, nvd_delay=NVD_DELAY, allow_private=False):
     outdated = sum(1 for tech in technologies if is_outdated(tech))
     missing = [h for h in result["headers"] if not h["present"]]
     score, grade, verdict, deductions = calculate_score(all_cves, outdated, missing)
+    if unverified:
+        # An incomplete check can never present as 100 / SAFE:
+        # cap the score below the SAFE band and say why.
+        if score > 89:
+            score = 89
+            grade = grade_for(score)
+            verdict = verdict_for(score)
+        deductions = deductions + [
+            "Incomplete verification: {} could not be checked, "
+            "so the score is capped below SAFE".format(
+                ", ".join(unverified))]
+    result["unverified"] = unverified
+    result["verification"] = "incomplete" if unverified else "complete"
     result["score"] = score
     result["grade"] = grade
     result["verdict"] = verdict
@@ -598,10 +637,18 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
         {"label": "Verdict", "value": result["verdict"]},
     ]
     for tech in result["technologies"]:
+        if not tech.get("version"):
+            currency = "version unknown - not checked"
+        elif tech["name"] not in KNOWN_LATEST:
+            currency = "currency not checked"
+        elif is_outdated(tech):
+            currency = "OUTDATED"
+        else:
+            currency = "current"
         rows.append({"label": "Technology",
                      "value": "{} {} ({})".format(
                          tech["name"], tech["version"] or "version unknown",
-                         "OUTDATED" if is_outdated(tech) else "current",
+                         currency,
                      )})
     if not result["technologies"]:
         rows.append({"label": "Technology", "value": "None detected."})
@@ -613,8 +660,15 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
                          cve.get("technology", ""), (cve["description"] or "")[:100],
                      )})
     if not result["cves"]:
-        rows.append({"label": "CVE candidate",
-                     "value": "No CVE candidates found for the detected versions."})
+        if result.get("unverified"):
+            rows.append({"label": "CVE candidate",
+                         "value": "Not checked for: {} - no CVE "
+                                  "conclusion can be drawn for "
+                                  "these.".format(
+                                      ", ".join(result["unverified"]))})
+        else:
+            rows.append({"label": "CVE candidate",
+                         "value": "No CVE candidates found for the detected versions."})
     for item in result["headers"]:
         rows.append({"label": "Header: " + item["header"],
                      "value": item["value"] if item["present"] else "MISSING - " + item["note"]})
@@ -652,9 +706,14 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
     merged = merge_advanced_results(advanced_results)
     rows.extend(merged["rows"])
     extra = {"score": result["score"], "grade": result["grade"],
-             "cves": len(result["cves"])}
+             "cves": len(result["cves"]),
+             "unverified": result.get("unverified", []),
+             "verification": result.get("verification", "complete")}
     summary = "Score {}/100 Grade {} Verdict {}. {} CVE candidate(s) found.".format(
         result["score"], result["grade"], result["verdict"], len(result["cves"]))
+    if result.get("unverified"):
+        summary += (" Verification incomplete: {} not checked."
+                    .format(", ".join(result["unverified"])))
     if advanced_results:
         extra["advanced_web"] = merged["extra"]
         extra["advanced_requests"] = merged["requests_made"]
@@ -688,6 +747,8 @@ def run_vuln_scan(ctx: ToolContext) -> Optional[ToolResult]:
 DORK_TEMPLATES = [
     ("Exposed documents on the site",
      "site:{domain} filetype:pdf"),
+    ("Office documents on the site",
+     "site:{domain} filetype:doc OR filetype:docx OR filetype:odt"),
     ("Spreadsheets on the site",
      "site:{domain} filetype:xls OR filetype:xlsx OR filetype:csv"),
     ("Admin / login pages",
@@ -695,44 +756,97 @@ DORK_TEMPLATES = [
     ("Directory listings",
      "site:{domain} intitle:\"index of\""),
     ("Backup / archive files",
-     "site:{domain} filetype:zip OR filetype:bak OR filetype:tar.gz"),
+     "site:{domain} filetype:zip OR filetype:bak OR ext:tar.gz "
+     "OR filetype:sql"),
     ("Log files",
      "site:{domain} filetype:log"),
     ("Configuration files",
-     "site:{domain} filetype:env OR filetype:ini OR filetype:cfg"),
+     "site:{domain} ext:env OR filetype:ini OR filetype:cfg "
+     "OR ext:conf"),
     ("Keyword on the site",
      "site:{domain} \"{keyword}\""),
     ("Keyword in page titles",
      "site:{domain} intitle:\"{keyword}\""),
     ("Keyword in URLs",
-     "site:{domain} inurl:{keyword}"),
+     "site:{domain} inurl:{keyword_url}"),
 ]
+
+
+def _clean_dork_keyword(keyword: str) -> str:
+    """Normalise a custom dork keyword (pure).
+
+    Quotes/newlines are removed, whitespace is collapsed, and
+    search-operator tokens (``site:``, ``filetype:`` ...) typed
+    into the keyword cannot smuggle extra operators into the
+    generated query — the keyword stays a plain search phrase.
+    """
+    text = re.sub(r"[\"\r\n]+", " ", str(keyword or ""))
+    tokens = []
+    for token in text.split():
+        if re.match(r"^(site|filetype|ext|inurl|intitle|intext|"
+                    r"cache|link|related):", token, re.IGNORECASE):
+            continue
+        tokens.append(token)
+    return " ".join(tokens)[:100].strip()
+
+
+def _valid_search_url(url: str, query: str) -> bool:
+    """True when ``url`` is exactly the Google search URL for ``query``."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or parsed.hostname != "www.google.com":
+        return False
+    if parsed.path != "/search":
+        return False
+    values = parse_qsl(parsed.query)
+    return values == [("q", query)]
 
 
 def build_dorks(domain: str, keyword: str = "") -> list[dict[str, str]]:
     """Build Google dork queries for a domain (pure function).
 
-    Returns a list of {"purpose", "query", "url"} dicts. The keyword
+    Returns a list of ``{"purpose", "query", "url", "evidence",
+    "verified"}`` dicts, de-duplicated by query. The keyword
     dorks are only included when a keyword is given. Nothing is
-    fetched here — the user opens the search links themselves.
+    fetched here — a generated query is a search to run, never
+    evidence that a file or page exists; ``verified`` stays False
+    and ``evidence`` records exactly that.
     """
     domain = normalize_domain(domain)
-    keyword = (keyword or "").strip()
+    keyword = _clean_dork_keyword(keyword)
+    # inurl: takes one token; a multi-word phrase becomes its
+    # first token there and stays a quoted phrase elsewhere.
+    keyword_url = keyword.split()[0] if keyword else ""
     dorks = []
+    seen = set()
     for purpose, template in DORK_TEMPLATES:
-        if "{keyword}" in template and not keyword:
+        if "{keyword}" in template or "{keyword_url}" in template:
+            if not keyword:
+                continue
+        query = template.format(domain=domain, keyword=keyword,
+                                keyword_url=keyword_url)
+        key = query.lower()
+        if key in seen:
             continue
-        query = template.format(domain=domain, keyword=keyword)
+        seen.add(key)
+        url = "https://www.google.com/search?q=" + quote_plus(query)
+        if not _valid_search_url(url, query):
+            continue
         dorks.append({
             "purpose": purpose,
             "query": query,
-            "url": "https://www.google.com/search?q=" + quote_plus(query),
+            "url": url,
+            "evidence": "generated query - not run, not verified; "
+                        "a query alone never proves a file exists",
+            "verified": False,
         })
     return dorks
 
 
 def run_dorking(ctx: ToolContext) -> Optional[ToolResult]:
-    """[34] Build Google dork queries for a domain (no scraping)."""
+    """[13] Build Google dork queries for a domain (no scraping)."""
     raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
     try:
         domain = validate_domain(raw)
@@ -746,6 +860,7 @@ def run_dorking(ctx: ToolContext) -> Optional[ToolResult]:
     if '"' in keyword or "\n" in keyword:
         ctx.console.print("[red][!] Keyword may not contain quotes or newlines.[/red]")
         return None
+    keyword = _clean_dork_keyword(keyword)
     dorks = build_dorks(domain, keyword)
     rows = [{"label": "Domain", "value": domain}]
     if keyword:
@@ -753,15 +868,25 @@ def run_dorking(ctx: ToolContext) -> Optional[ToolResult]:
     for dork in dorks:
         rows.append({"label": dork["purpose"], "value": dork["query"]})
         rows.append({"label": "Search link", "value": dork["url"]})
+    rows.append({"label": "Evidence",
+                 "value": "Generated queries only - none of these "
+                          "searches was run, and a generated query "
+                          "never proves a sensitive file exists. "
+                          "Open a search link and check the actual "
+                          "results yourself."})
     rows.append({"label": "Note",
                  "value": "Only use these dorks on domains you own or are "
                           "authorized to test. Google may show a captcha for "
                           "automated-looking searches."})
     return ToolResult(
         "dorking", "Google Dorking Query Builder", domain, rows,
-        "Built {} Google dork queries for {}. Open the search links to run them.".format(
+        "Built {} Google dork queries for {} (generated only, "
+        "not verified). Open the search links to run them.".format(
             len(dorks), domain),
-        {"dorks": len(dorks)},
+        {"dorks": len(dorks),
+         "queries": [{"purpose": d["purpose"], "query": d["query"],
+                      "url": d["url"], "evidence": d["evidence"],
+                      "verified": d["verified"]} for d in dorks]},
     )
 
 
@@ -892,11 +1017,20 @@ def parse_tiff(data, base=0):
     return _parse_ifd(data, endian, ifd_offset, base)
 
 
-def _parse_ifd(data, endian, offset, base):
+def _parse_ifd(data, endian, offset, base, _depth=0, _visited=None):
     """Parse one TIFF IFD at ``offset`` (offset is relative to the
-    TIFF header start). Returns ({tag: value}, {gps_tag: value})."""
+    TIFF header start). Returns ({tag: value}, {gps_tag: value}).
+
+    Crafted files can point the GPS / Exif sub-IFD offset back at
+    an IFD already being parsed; visited offsets and a depth cap
+    make that a clean stop instead of a RecursionError.
+    """
     tags: dict[int, object] = {}
     gps: dict[int, object] = {}
+    visited = set(_visited or ())
+    if offset in visited or _depth > 4:
+        return tags, gps
+    visited.add(offset)
     if offset < 0 or offset + 2 > len(data):
         return tags, gps
     try:
@@ -930,8 +1064,21 @@ def _parse_ifd(data, endian, offset, base):
         tags[tag_id] = value
     gps_offset = tags.get(0x8825)
     if isinstance(gps_offset, int):
-        gps_tags, _ = _parse_ifd(data, endian, gps_offset, base)
+        gps_tags, _ = _parse_ifd(
+            data, endian, gps_offset, base, _depth + 1, visited)
         gps = gps_tags
+    # Exif sub-IFD (0x8769) holds DateTimeOriginal, exposure, ISO
+    # and friends; Interop sub-IFD (0xA005) may nest inside it.
+    # Merge sub-IFD tags without overwriting IFD0 values.
+    for pointer in (0x8769, 0xA005):
+        sub_offset = tags.get(pointer)
+        if isinstance(sub_offset, int):
+            sub_tags, sub_gps = _parse_ifd(
+                data, endian, sub_offset, base, _depth + 1, visited)
+            for tag_id, value in sub_tags.items():
+                tags.setdefault(tag_id, value)
+            if sub_gps and not gps:
+                gps = sub_gps
     return tags, gps
 
 
@@ -965,7 +1112,8 @@ def parse_exif_bytes(data):
                 tags, gps = parse_tiff(segment[6:])
                 result["exif"] = {
                     EXIF_TAGS.get(t, "Tag {}".format(t)): v
-                    for t, v in tags.items() if t != 0x8825
+                    for t, v in tags.items()
+                    if t not in (0x8825, 0x8769, 0xA005)
                 }
                 result["gps"] = {
                     GPS_TAGS.get(t, "GPS Tag {}".format(t)): v
@@ -989,7 +1137,8 @@ def parse_exif_bytes(data):
                 tags, gps = parse_tiff(chunk)
                 result["exif"] = {
                     EXIF_TAGS.get(t, "Tag {}".format(t)): v
-                    for t, v in tags.items() if t != 0x8825
+                    for t, v in tags.items()
+                    if t not in (0x8825, 0x8769, 0xA005)
                 }
                 result["gps"] = {
                     GPS_TAGS.get(t, "GPS Tag {}".format(t)): v
@@ -1220,12 +1369,14 @@ from isf.plugins.sqli_engine import (  # noqa: E402
     XSS_TOKEN,
     assess_url,
     detect_sqli_errors,
+    form_skip_reason,
     reflection_context,
     reflection_found,
 )
 
 __all__ = [
     "detect_sqli_errors", "reflection_found", "reflection_context",
+    "form_skip_reason",
     "probe_sqli_xss",
     "run_sqli_xss", "SQLI_ERROR_PATTERNS", "SQLI_PROBES",
     "XSS_TOKEN", "XSS_PAYLOAD", "MAX_TEST_PARAMS",
@@ -1270,6 +1421,16 @@ def _ethical_get(session, url, timeout, allow_private):
     return safe_fetch(session, url, timeout=timeout, allow_private=allow_private)
 
 
+def _ethical_post(session, url, data, json_body, timeout, allow_private):
+    """POST transport for the engine, using this module's ``safe_post``.
+
+    Same SSRF validation and connection pinning as the GET path;
+    only ever called for an opted-in, non-state-changing form.
+    """
+    return safe_post(session, url, data=data, json_body=json_body,
+                     timeout=timeout, allow_private=allow_private)
+
+
 def _int_option(value, default, low, high):
     """Parse an integer option, clamped to [low, high]."""
     try:
@@ -1280,7 +1441,7 @@ def _int_option(value, default, low, high):
 
 def probe_sqli_xss(url, session=None, mode="both", timeout=10, allow_private=False,
                    max_params=MAX_TEST_PARAMS, max_requests=DEFAULT_MAX_REQUESTS,
-                   min_delay=0.0):
+                   min_delay=0.0, probe_post_forms=False):
     """Probe a URL for SQLi / XSS candidates. Returns a findings dict.
 
     Thin wrapper over :func:`isf.plugins.sqli_engine.assess_url`.
@@ -1291,7 +1452,10 @@ def probe_sqli_xss(url, session=None, mode="both", timeout=10, allow_private=Fal
     exfiltrated or deleted. Findings are candidates with evidence,
     confidence and severity, never proof of exploitability — this
     scanner can only report POTENTIAL CANDIDATE findings, never a
-    confirmed vulnerability.
+    confirmed vulnerability. Probing is GET / query-parameter only
+    by default; discovered POST forms and JSON inputs are submitted
+    only with ``probe_post_forms=True``, and state-changing or
+    hidden-field-heavy forms are skipped and reported even then.
 
     Coverage reporting (all keys are always present):
 
@@ -1335,7 +1499,8 @@ def probe_sqli_xss(url, session=None, mode="both", timeout=10, allow_private=Fal
         url, session=session, mode=mode, timeout=timeout,
         allow_private=allow_private, max_params=max_params,
         max_requests=max_requests, min_delay=min_delay,
-        get_fn=_ethical_get,
+        get_fn=_ethical_get, post_fn=_ethical_post,
+        probe_post_forms=bool(probe_post_forms),
     )
 
 
@@ -1368,6 +1533,14 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
             "[red][!] Invalid --mode {!r}: use sqli, xss or both.[/red]".format(
                 escape_markup(mode)))
         return None
+    probe_post_forms = bool(ctx.options.get("probe_post_forms", False))
+    if ctx.interactive and not probe_post_forms:
+        choice = ctx.ask(
+            "[?] Also probe POST forms (search/filter forms only; "
+            "login, payment, delete and similar forms are always "
+            "skipped)? (y/n, default n): ",
+            key="probe_post_forms", default="n")
+        probe_post_forms = str(choice).strip().lower() in ("y", "yes")
     advanced = bool(ctx.options.get("advanced_web", False))
     if ctx.interactive and not advanced:
         choice = ctx.ask(
@@ -1385,6 +1558,7 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
         url, mode=mode, timeout=ctx.timeout,
         allow_private=bool(ctx.options.get("allow_private", False)),
         max_params=max_params, max_requests=max_requests, min_delay=min_delay,
+        probe_post_forms=probe_post_forms,
     )
     verdict_label = {
         "no_candidates": "no candidates detected",
@@ -1417,7 +1591,12 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
         "potential_candidate": "Potential candidate(s) — manual verification required",
         "inconclusive": "Inconclusive — {} ".format(
             "; ".join(result["inconclusive_reasons"]) or "the assessment could not decide"),
-        "scan_incomplete": "Scan incomplete — {} probe(s) failed, results partial".format(result["probes_failed"]),
+        "scan_incomplete": (
+            "Scan incomplete — {} probe(s) failed, results partial".format(
+                result["probes_failed"])
+            if result["probes_failed"] else
+            "Scan incomplete — no inputs were probed ({} skipped; "
+            "see Skipped inputs)".format(len(result["skipped_inputs"]))),
     }[result["verdict"]]
     coverage = result["coverage"]
     rows = [
@@ -1442,6 +1621,22 @@ def run_sqli_xss(ctx: ToolContext) -> Optional[ToolResult]:
                          len(result["params_from_url"]))})
     if result["forms_found"]:
         rows.append({"label": "Forms found", "value": str(result["forms_found"])})
+    rows.append({"label": "POST form probing",
+                 "value": ("Enabled (--probe-post-forms): search/filter "
+                           "POST forms probed; state-changing and "
+                           "hidden-field-heavy forms skipped"
+                           if result.get("probe_post_forms") else
+                           "Off (default): GET / query-parameter probing "
+                           "only; POST forms were not submitted. "
+                           "Use --probe-post-forms to opt in")})
+    if result.get("skipped_forms"):
+        rows.append({"label": "Skipped forms",
+                     "value": "; ".join(
+                         "{} {} (fields: {}): {}".format(
+                             item["method"], item["endpoint"],
+                             ", ".join(item["fields"]) or "none",
+                             item["reason"])
+                         for item in result["skipped_forms"])})
     if result["json_keys"]:
         rows.append({"label": "JSON inputs", "value": ", ".join(result["json_keys"])})
     if result["duplicate_params"]:
@@ -1772,11 +1967,12 @@ PLUGINS = [
            "Check a username on public profiles (no login).",
            run_username_osint, ["-t/--target"], requires_authorization=True),
     Plugin("sqli-xss", "SQLi / XSS Checker", "Web Utilities",
-           "Non-destructive SQLi/XSS probes; --advanced-web adds SSTI + "
-           "advanced XSS analysis.",
+           "Non-destructive SQLi/XSS probes (GET by default; "
+           "--probe-post-forms opts in to search/filter POST forms); "
+           "--advanced-web adds SSTI + advanced XSS analysis.",
            run_sqli_xss, ["-t/--target", "--mode", "--max-params",
                            "--max-requests", "--allow-private",
-                           "--advanced-web"],
+                           "--advanced-web", "--probe-post-forms"],
            requires_authorization=True),
     Plugin("pass-audit", "Password Strength & Hash Audit", "Security Utilities",
            "Offline password strength and hash audit (your own hash).",

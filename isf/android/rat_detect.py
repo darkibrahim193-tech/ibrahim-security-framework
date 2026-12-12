@@ -140,8 +140,15 @@ def analyze_rat_indicators(
         raise TypeError("components must be a list of strings")
     if not isinstance(network_indicators, list):
         raise TypeError("network_indicators must be a list")
+    if not isinstance(package_name, str):
+        raise TypeError("package_name must be a string")
     if package_name and not _PACKAGE_RE.match(package_name):
         raise ValueError("Invalid package name: {!r}".format(package_name))
+    # Duplicate indicators count once: repeating one permission,
+    # component or network indicator must not inflate the score.
+    permissions = list(dict.fromkeys(p.strip() for p in permissions if p.strip()))
+    components = list({c.strip().lower(): c.strip()
+                       for c in components if c.strip()}.values())
 
     findings: list[dict[str, Any]] = []
     score = 0
@@ -210,10 +217,18 @@ def analyze_rat_indicators(
             break
 
     # --- Network indicators -------------------------------------------
+    seen_indicators: set[tuple[str, object]] = set()
     for indicator in network_indicators:
         if not isinstance(indicator, dict):
             continue
+        host_key = str(indicator.get("host") or indicator.get("domain") or "").lower()
+        indicator_key = (host_key, indicator.get("port"))
+        if indicator_key in seen_indicators:
+            continue
+        seen_indicators.add(indicator_key)
         port = indicator.get("port")
+        if isinstance(port, bool):
+            port = None
         try:
             port_int = int(port) if port is not None else None
         except (TypeError, ValueError):

@@ -31,13 +31,16 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
+import select
+import time
 import re
 import shutil
 import subprocess
 from datetime import date, datetime
 from typing import Any, Callable, Optional
 
-from isf.android import grade_risk, verdict_for_score
+from isf.android import INCONCLUSIVE, grade_risk, parse_bool_strict, verdict_for_score
 from isf.core.report import make_finding
 
 logger = logging.getLogger("isf")
@@ -133,12 +136,60 @@ def validate_tcp_target(target: str) -> str:
 
 
 def _default_runner(argv: list[str], timeout: int) -> tuple[int, str]:
-    """Run one adb command (argument list, no shell) and cap output."""
-    completed = subprocess.run(
-        argv, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", timeout=timeout, check=False)
-    output = (completed.stdout or "") + (completed.stderr or "")
-    return completed.returncode, output[:MAX_PACKAGE_OUTPUT_BYTES]
+    """Run one adb command (argument list, no shell), bounded capture.
+
+    Output is streamed and the process is stopped as soon as the
+    cap is reached, so a device (or a misbehaving binary) printing
+    without bound is never captured unbounded first and truncated
+    afterwards.  Raises subprocess.TimeoutExpired on timeout, as
+    subprocess.run did.
+    """
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + timeout
+    capped = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            if total + len(chunk) > MAX_PACKAGE_OUTPUT_BYTES:
+                chunks.append(chunk[:MAX_PACKAGE_OUTPUT_BYTES - total])
+                total = MAX_PACKAGE_OUTPUT_BYTES
+                capped = True
+                proc.kill()
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    try:
+        returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise subprocess.TimeoutExpired(argv, timeout) from None
+    output = b"".join(chunks).decode("utf-8", "replace")
+    if capped:
+        returncode = returncode or 1
+    return returncode, output
 
 
 class _Adb:
@@ -185,12 +236,9 @@ def list_devices(runner: Optional[Callable] = None,
 
 
 def _truthy(value: str) -> Optional[bool]:
-    text = str(value or "").strip().lower()
-    if text in ("1", "true", "yes", "on"):
-        return True
-    if text in ("0", "false", "no", "off", "null", ""):
-        return False if text else None
-    return None
+    if str(value or "").strip().lower() in ("null", ""):
+        return None
+    return parse_bool_strict(value)
 
 
 def audit_own_device(ownership_confirmed: bool,
@@ -212,10 +260,11 @@ def audit_own_device(ownership_confirmed: bool,
     base: dict[str, Any] = {
         "status": "unavailable", "reason": "", "device": {},
         "properties": {}, "settings": {}, "checks": [],
-        "findings": [], "score": 0, "grade": grade_risk(0),
-        "verdict": verdict_for_score(0), "package_count": None,
+        "findings": [], "score": 0, "grade": INCONCLUSIVE,
+        "verdict": INCONCLUSIVE, "package_count": None,
+        "unknown_count": 0, "incomplete": True,
     }
-    if not ownership_confirmed:
+    if parse_bool_strict(ownership_confirmed) is not True:
         base.update(status="declined",
                     reason="Ownership was not confirmed; no ADB command ran.")
         return base
@@ -491,9 +540,18 @@ def audit_own_device(ownership_confirmed: bool,
                        "weight": 0})
 
     score = max(0, min(100, score))
+    unknown_count = sum(1 for c in checks if c["status"] == "UNKNOWN")
+    if unknown_count:
+        # Incomplete evidence is never a clean bill of health:
+        # the score and findings stand, the grade does not.
+        grade = verdict = INCONCLUSIVE
+    else:
+        grade = grade_risk(score)
+        verdict = verdict_for_score(score)
     base.update(status="ok", checks=checks, findings=findings,
-                score=score, grade=grade_risk(score),
-                verdict=verdict_for_score(score))
+                score=score, grade=grade, verdict=verdict,
+                unknown_count=unknown_count,
+                incomplete=bool(unknown_count))
     logger.info("ADB audit for device %s: score %s",
                 mask_serial(chosen_serial), score)
     return base

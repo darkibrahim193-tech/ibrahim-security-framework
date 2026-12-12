@@ -25,7 +25,6 @@ from isf.core.report import (
 )
 from isf.core.utils import (
     DNSResolutionError,
-    MalformedURLError,
     SSRFBlockedError,
     escape_markup,
     is_valid_host,
@@ -387,15 +386,15 @@ def test_sqli_finding_carries_schema():
 # False-positive reduction
 # ---------------------------------------------------------------------------
 
-def test_cors_null_origin_with_credentials_is_vulnerable():
+def test_cors_null_origin_with_credentials_is_credentials_risk():
     verdict, _ = check_cors("null", "true", "https://evil.example.com")
-    assert verdict == "VULNERABLE"
+    assert verdict == "CREDENTIALS CONFIGURATION RISK"
 
 
-def test_cors_wildcard_with_credentials_is_risky():
+def test_cors_wildcard_with_credentials_is_credentials_risk():
     verdict, explanation = check_cors("*", "true", "https://evil.example.com")
-    assert verdict == "RISKY"
-    assert "browsers block" in explanation
+    assert verdict == "CREDENTIALS CONFIGURATION RISK"
+    assert "Browsers refuse credentialed reads" in explanation
 
 
 def test_detect_tech_confidence_reflects_evidence_strength():

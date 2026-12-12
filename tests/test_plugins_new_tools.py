@@ -157,8 +157,10 @@ def test_tech_detect_success(monkeypatch):
     ctx = make_ctx(target="https://example.com")
     result = run_tech_detect(ctx)
     assert result is not None
-    assert any(row["label"] == "WordPress" for row in result.rows)
-    assert any(row["label"] == "Nginx" for row in result.rows)
+    # Output is the Technology|Category|Version|Confidence|Evidence
+    # table (Batch 7); label/value rows are gone on success.
+    assert any(row["Technology"] == "WordPress" for row in result.rows)
+    assert any(row["Technology"] == "Nginx" for row in result.rows)
 
 
 def test_tech_detect_blocked_by_ssrf(monkeypatch):
@@ -176,39 +178,43 @@ def test_tech_detect_blocked_by_ssrf(monkeypatch):
 
 
 @pytest.mark.parametrize("acao,acac,expected", [
-    ("*", "true", "RISKY"),                 # wildcard + credentials (browsers block credentialed reads)
-    ("https://evil.example.com", "true", "VULNERABLE"),  # reflected + creds
-    ("HTTPS://EVIL.EXAMPLE.COM", "True", "VULNERABLE"),  # case-insensitive
-    ("https://evil.example.com", None, "RISKY"),         # reflected, no creds
-    ("null", None, "RISKY"),               # null origin
-    ("NULL", "false", "RISKY"),             # null origin, any case
-    ("*", None, "RISKY"),                   # wildcard, no credentials
-    ("https://other.example.com", None, "SAFE"),         # different origin
-    (None, None, "SAFE"),                   # no header at all
-    ("", None, "SAFE"),
+    ("*", "true", "CREDENTIALS CONFIGURATION RISK"),
+    ("https://evil.example.com", "true", "CREDENTIALS CONFIGURATION RISK"),
+    ("HTTPS://EVIL.EXAMPLE.COM", "True", "CREDENTIALS CONFIGURATION RISK"),
+    ("https://evil.example.com", None, "REFLECTED ORIGIN DETECTED"),
+    ("null", None, "POTENTIAL MISCONFIGURATION"),
+    ("NULL", "false", "POTENTIAL MISCONFIGURATION"),
+    ("*", None, "WILDCARD ORIGIN DETECTED"),
+    ("https://other.example.com", None, "CONFIGURATION APPEARS RESTRICTIVE"),
+    (None, None, "NO CORS PERMISSION OBSERVED"),
+    ("", None, "NO CORS PERMISSION OBSERVED"),
 ])
 def test_check_cors_verdicts(acao, acac, expected):
     verdict, _explanation = check_cors(acao, acac, "https://evil.example.com")
     assert verdict == expected
 
 
-def test_cors_check_reflected_origin_is_vulnerable(monkeypatch):
+def test_cors_check_reflected_origin_with_credentials(monkeypatch):
     def fake_fetch(session, url, **kwargs):
-        assert kwargs.get("headers", {}).get("Origin") == "https://evil.example.com"
+        origin = kwargs.get("headers", {}).get("Origin")
         return FakeResponse(
             status_code=200,
             headers={
-                "Access-Control-Allow-Origin": "https://evil.example.com",
+                "Access-Control-Allow-Origin": origin,
                 "Access-Control-Allow-Credentials": "true",
+                "Vary": "Origin",
             },
             url=url,
         )
 
     monkeypatch.setattr("isf.plugins.new_tools.safe_fetch", fake_fetch)
+    monkeypatch.setattr("isf.plugins.new_tools.safe_options", fake_fetch)
     ctx = make_ctx(target="https://example.com")
     result = run_cors_check(ctx)
     assert result is not None
-    assert any(row["label"] == "Verdict" and row["value"] == "VULNERABLE"
+    assert result.extra["verdict"] == "CREDENTIALS CONFIGURATION RISK"
+    assert any(row["Field"] == "Overall Verdict"
+               and row["Value"] == "CREDENTIALS CONFIGURATION RISK"
                for row in result.rows)
 
 
@@ -217,10 +223,12 @@ def test_cors_check_blocked_by_ssrf(monkeypatch):
         raise SSRFBlockedError("IP address 10.0.0.5 is not a public address.")
 
     monkeypatch.setattr("isf.plugins.new_tools.safe_fetch", fake_fetch)
+    monkeypatch.setattr("isf.plugins.new_tools.safe_options", fake_fetch)
     ctx = make_ctx(target="http://10.0.0.5/")
     result = run_cors_check(ctx)
     assert result is not None
-    assert "BLOCKED" in result.rows[1]["value"]
+    assert result.extra["verdict"] == "ERROR"
+    assert result.extra["probes"][0]["error_class"] == "BLOCKED"
 
 
 # --- Open Redirect -------------------------------------------------------------

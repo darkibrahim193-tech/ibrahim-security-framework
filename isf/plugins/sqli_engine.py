@@ -19,7 +19,15 @@ It keeps the original non-destructive approach and adds:
   enforced by the caller (``ToolContext.require_authorization``),
   conservative rate limiting, a request limit, fail-fast transport
   (no retries on 429 / 5xx) and a stop when the scope cannot be
-  verified.
+  verified. Probing is GET / query-parameter only by default:
+  discovered POST forms (and JSON inputs, which are probed with a
+  POST) are submitted only when the operator explicitly opts in
+  (``probe_post_forms`` / ``--probe-post-forms``), and even then
+  state-changing forms (login, password, transfer/payment,
+  delete/remove, logout, register, checkout) and
+  hidden-field-heavy forms are skipped and reported, never
+  submitted. Target authorization is not permission to submit
+  every form on a page.
 * Coverage: discovered / assessed / skipped / failed counts, a
   coverage percentage, and inconclusive results with reasons.
   Coverage is never reported as complete while inputs remain
@@ -107,6 +115,119 @@ FORBIDDEN_PAYLOAD_FRAGMENTS = (
 # Input types that are discovered but never probed.
 _SKIPPED_INPUT_TYPES = {"submit", "button", "reset", "image", "file"}
 
+# ---------------------------------------------------------------------------
+# Form safety classification (H-4)
+#
+# Authorization to test a target is not permission to submit every
+# form on the page. POST forms are probed only on explicit opt-in,
+# and state-changing / hidden-field-heavy forms are never submitted
+# at all. A clearly search/filter form is the safe shape that the
+# opt-in exists for.
+# ---------------------------------------------------------------------------
+
+# Keywords that always mark a form as state-changing, wherever they
+# appear in the action or a field name (separators removed before
+# matching, so "delete_account" and "sign-in" match). A search
+# shape never rescues these, and a password-type field always
+# counts.
+_HARD_STATE_CHANGING_KEYWORDS = (
+    "login", "logout", "signin", "signup", "register", "password",
+    "passwd", "transfer", "payment", "checkout", "delete",
+)
+# Softer state-changing keywords: skipped unless the form is
+# clearly a search/filter form (e.g. a "sort_order" filter field).
+_SOFT_STATE_CHANGING_KEYWORDS = (
+    "remove", "purchase", "withdraw", "deposit", "refund",
+    "cancel", "unsubscribe", "update", "create", "order",
+)
+_SEARCH_FIELD_NAMES = {
+    "q", "query", "search", "keyword", "keywords", "filter",
+    "term", "searchterm", "searchquery",
+}
+
+
+def _normalise_keyword_text(text: Any) -> str:
+    """Lowercase alphanumerics only, for keyword matching."""
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def _is_search_filter_form(action: str, fields: list[dict[str, Any]]) -> bool:
+    """True when a form is clearly a search/filter form."""
+    parsed = urlparse(action or "")
+    action_text = _normalise_keyword_text(parsed.path + " " + parsed.query)
+    if any(word in action_text for word in ("search", "filter", "find", "query")):
+        return True
+    for field in fields or []:
+        name = _normalise_keyword_text(field.get("name", ""))
+        if name in _SEARCH_FIELD_NAMES or "search" in name or "filter" in name:
+            return True
+    return False
+
+
+def form_skip_reason(action: str, fields: list[dict[str, Any]],
+                     method: str = "POST") -> Optional[str]:
+    """Why a discovered form must never be submitted, or None (pure).
+
+    ``fields`` are the form's field dicts (``name`` / ``type`` /
+    ``value``). State-changing forms (login, password,
+    transfer/payment, delete/remove, logout, register, checkout
+    keywords in the action or field names, or a password-type
+    field) and — for POST — hidden-field-heavy forms (3+ hidden
+    fields, or hidden fields outnumbering visible fields) are
+    skipped. A clearly search/filter form is not skipped for a
+    soft keyword alone; hard keywords and password fields are
+    never rescued by a search shape.
+    """
+    fields = list(fields or [])
+    parsed = urlparse(action or "")
+    haystacks = [_normalise_keyword_text(parsed.path + " " + parsed.query)]
+    haystacks.extend(_normalise_keyword_text(f.get("name", "")) for f in fields)
+    if any(str(f.get("type", "")).lower() == "password" for f in fields):
+        return ("state-changing form skipped: it contains a password "
+                "field, so it is never submitted")
+    for keyword in _HARD_STATE_CHANGING_KEYWORDS:
+        if any(keyword in text for text in haystacks):
+            return ("state-changing form skipped: {!r} in the form "
+                    "action or a field name, so it is never "
+                    "submitted".format(keyword))
+    if (method or "POST").upper() == "POST":
+        hidden = sum(1 for f in fields
+                     if str(f.get("type", "")).lower() == "hidden")
+        visible = sum(1 for f in fields
+                      if str(f.get("type", "")).lower() not in
+                      ("hidden", "submit", "button", "reset", "image", "file"))
+        if hidden >= 3 or (hidden >= 2 and hidden > visible):
+            return ("hidden-field-heavy form skipped: {} hidden "
+                    "field(s), so it is never submitted".format(hidden))
+    if not _is_search_filter_form(action, fields):
+        for keyword in _SOFT_STATE_CHANGING_KEYWORDS:
+            if any(keyword in text for text in haystacks):
+                return ("state-changing form skipped: {!r} in the form "
+                        "action or a field name, so it is never "
+                        "submitted".format(keyword))
+    return None
+
+
+def _endpoint_of(action: Any) -> str:
+    """Scheme://host/path endpoint identity for an action URL."""
+    parsed = urlparse(str(action or ""))
+    if parsed.scheme and parsed.netloc:
+        return "{}://{}{}".format(parsed.scheme, parsed.netloc, parsed.path or "/")
+    return str(action or "")
+
+
+def _input_key(item: dict[str, Any]) -> tuple:
+    """Coverage identity of one input: endpoint + parameter.
+
+    The same parameter name on different endpoints (or from a
+    different source / form) is a different input, so coverage,
+    completion and failure tracking never collide on the bare
+    parameter name.
+    """
+    return (item.get("method", ""), _endpoint_of(item.get("action", "")),
+            item.get("name", ""), item.get("source", ""),
+            item.get("form_index"))
+
 
 def _sleep_func(seconds: float) -> None:
     """Sleep helper (a module attribute so tests can patch it)."""
@@ -134,16 +255,19 @@ def reflection_context(body: Any, token: str = XSS_TOKEN,
     """Analyse how ``token`` is reflected in ``body`` (pure).
 
     Returns ``{"reflected", "context", "payload_reflected"}``.
-    ``reflected`` is True only when the exact payload is reflected
-    OR the token is followed within 64 characters by an unencoded
-    ``<script`` tag — i.e. the token and the payload tag are part
-    of the same reflection. A token echoed as plain text on a page
-    that merely *contains* an unrelated ``<script>`` tag elsewhere
-    (the old false positive, B1) is NOT a reflection: ``reflected``
-    is False and ``context`` is ``"escaped_or_unrelated"``.
+    ``reflected`` is True only when the marker is reflected
+    *unescaped in an executable context*: the exact payload
+    (token + ``<script>alert(1)</script>``) appears verbatim, or
+    the token is immediately followed (whitespace only) by that
+    same unescaped script element. This mirrors the Advanced Web
+    Security pack XSS discipline: an escaped reflection
+    (``token&lt;script&gt;...``) is correctly encoded output, and
+    a page's own ``<script>`` tag that merely sits near an escaped
+    or plain-text token echo is not a reflection of our payload.
     ``context`` is ``"html"`` when the token sits in element text,
-    ``"tag_attribute"`` when it sits inside a tag/attribute, and
-    ``"not_reflected"`` when the token is absent.
+    ``"tag_attribute"`` when it sits inside a tag/attribute,
+    ``"script"`` inside a script block, and ``"not_reflected"``
+    when the token is absent.
     """
     text = body or ""
     if not isinstance(text, str):
@@ -151,29 +275,35 @@ def reflection_context(body: Any, token: str = XSS_TOKEN,
     if token not in text:
         return {"reflected": False, "context": "not_reflected",
                 "payload_reflected": False}
-    if payload and payload in text:
-        return {"reflected": True, "context": "html",
-                "payload_reflected": True}
-    for match in re.finditer(re.escape(token), text):
-        window = text[match.end():match.end() + 64]
-        if re.search(r"<script[\s>]", window, re.IGNORECASE):
-            prefix = text[:match.start()]
-            last_gt = prefix.rfind(">")
-            last_lt = prefix.rfind("<")
-            context = "tag_attribute" if last_lt > last_gt else "html"
-            return {"reflected": True, "context": context,
-                    "payload_reflected": False}
-    return {"reflected": False, "context": "escaped_or_unrelated",
-            "payload_reflected": False}
+    # The executable part of the payload, unescaped, directly after
+    # the token canary. Attributes on the reflected script tag are
+    # tolerated; a different script body (the page's own code) is
+    # not our payload and never counts.
+    pattern = re.compile(
+        re.escape(token) + r"\s*<script\b[^>]*>\s*alert\(1\)\s*</script\s*>",
+        re.IGNORECASE)
+    match = pattern.search(text)
+    if match is None:
+        return {"reflected": False, "context": "escaped_or_unrelated",
+                "payload_reflected": False}
+    prefix = text[:match.start()]
+    lowered = prefix.lower()
+    if lowered.rfind("<script") > lowered.rfind("</script"):
+        context = "script"
+    elif prefix.rfind("<") > prefix.rfind(">"):
+        context = "tag_attribute"
+    else:
+        context = "html"
+    return {"reflected": True, "context": context,
+            "payload_reflected": bool(payload and payload in text)}
 
 
 def reflection_found(body: Any, token: str = XSS_TOKEN,
                      payload: str = XSS_PAYLOAD) -> bool:
-    """True when the token AND an unencoded <script> tag are reflected.
+    """True only for an unescaped executable reflection of the payload.
 
-    The tag must belong to the same reflection as the token (exact
-    payload, or a ``<script`` tag within 64 characters after the
-    token). A bare ``<script>`` elsewhere on the page does not count.
+    An escaped payload, a plain-text token echo, or the page's own
+    ``<script>`` tag near the token does not count.
     """
     return bool(reflection_context(body, token, payload)["reflected"])
 
@@ -337,6 +467,14 @@ def discover_forms(html: str, base_url: str):
         for field in form["fields"]:
             name = field["name"]
             seen[name] = seen.get(name, 0) + 1
+            if field["type"] == "hidden":
+                # Hidden fields ride along with a form submission
+                # but are never probed directly.
+                skipped.append({
+                    "name": name, "source": "form",
+                    "reason": "hidden field is not probed directly",
+                })
+                continue
             if field["type"] in _SKIPPED_INPUT_TYPES:
                 skipped.append({
                     "name": name, "source": "form",
@@ -355,7 +493,8 @@ def discover_forms(html: str, base_url: str):
                 "form_index": index,
                 # All fields of the form, so a probe sends the whole
                 # form with only the target field replaced.
-                "fields": [{"name": f["name"], "value": f["value"]}
+                "fields": [{"name": f["name"], "value": f["value"],
+                            "type": f["type"]}
                            for f in form["fields"]],
             })
     return inputs, skipped, coverage_notes
@@ -637,7 +776,9 @@ class _Assessor:
             else:
                 response = self.get_fn(
                     self.session, url, self.timeout, self.allow_private)
-        except BaseException as exc:  # classified, never swallowed silently
+        except Exception as exc:  # classified, never swallowed silently
+            # KeyboardInterrupt / SystemExit are BaseExceptions and
+            # deliberately propagate: Ctrl-C is not a probe failure.
             reason, detail = classify_fetch_error(exc)
             return {
                 "status": None, "body": "", "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
@@ -724,12 +865,19 @@ def assess_url(
     min_delay: float = 0.0,
     get_fn: Optional[Callable[..., Any]] = None,
     post_fn: Optional[Callable[..., Any]] = None,
+    probe_post_forms: bool = False,
 ) -> dict[str, Any]:
     """Assess one URL for SQLi / XSS candidates. Returns a result dict.
 
     ``mode`` is ``"sqli"``, ``"xss"`` or ``"both"``. Only
     non-destructive probes are sent (see the module docstring).
     Findings are always ``POTENTIAL CANDIDATE`` — never verified.
+
+    Probing is GET / query-parameter only by default. Discovered
+    POST forms and JSON inputs are submitted only when
+    ``probe_post_forms`` is explicitly True, and even then
+    state-changing and hidden-field-heavy forms are skipped and
+    reported in ``skipped_inputs`` / ``skipped_forms``.
 
     The result always carries the legacy keys (``params``,
     ``params_from_url``, ``params_skipped``, ``param_source``,
@@ -772,6 +920,8 @@ def assess_url(
         "requests_made": 0, "requests_limit": max(1, int(max_requests)),
         "rate_limit_delay": min_delay,
         "forms_found": 0, "json_keys": [], "duplicate_params": [],
+        "probe_post_forms": bool(probe_post_forms),
+        "skipped_forms": [],
     }
     target = normalize_url(url)
     if not target:
@@ -795,7 +945,8 @@ def assess_url(
     assessor = _Assessor(session, timeout, allow_private, max_requests,
                          min_delay, get_fn, post_fn)
     try:
-        return _assess_with_session(result, target, host, mode, assessor)
+        return _assess_with_session(result, target, host, mode, assessor,
+                                    bool(probe_post_forms))
     finally:
         result["requests_made"] = assessor.requests_made
         result.pop("_max_params", None)
@@ -807,7 +958,8 @@ def assess_url(
 
 
 def _assess_with_session(
-    result: dict[str, Any], target: str, host: str, mode: str, assessor: _Assessor
+    result: dict[str, Any], target: str, host: str, mode: str,
+    assessor: _Assessor, probe_post_forms: bool = False
 ) -> dict[str, Any]:
     """Run the baseline, discovery and probes for one target."""
     # --- Baseline GET -------------------------------------------------
@@ -872,7 +1024,7 @@ def _assess_with_session(
             "The target redirected {} time(s) before the final response.".format(len(redirect_chain) - 1))
 
     # Baseline bodies for POST / JSON inputs (one per action).
-    baseline_by_action: dict[tuple[str, str], dict[str, Any]] = {}
+    baseline_by_action: dict[tuple, dict[str, Any]] = {}
     baseline_json_by_action: dict[str, Any] = {}
     if "application/json" in content_type.lower():
         try:
@@ -907,30 +1059,109 @@ def _assess_with_session(
     else:
         result["param_source"] = "default"
 
-    # --- Cap: which inputs are tested ---------------------------------
-    tested = discovered[:_max_params_for(result)]
-    for item in discovered[len(tested):]:
+    # --- Gate: which discovered inputs may be submitted at all -------
+    # H-4: default probing is GET / query-parameter only. POST form
+    # and JSON inputs need the explicit probe_post_forms opt-in, and
+    # state-changing / hidden-field-heavy forms are never submitted
+    # even with the opt-in. Every gated input is reported skipped
+    # with its reason, so coverage stays honest.
+    eligible: list[dict[str, Any]] = []
+    skipped_forms: dict[tuple, dict[str, Any]] = {}
+
+    def _gate(item: dict[str, Any], reason: str) -> None:
         skipped_inputs.append({
             "name": item["name"], "source": item["source"],
+            "method": item["method"],
+            "endpoint": _endpoint_of(item["action"]),
+            "reason": reason,
+        })
+        if item["source"] in ("form-post", "form-get"):
+            form_key = (item["method"], item["action"], item["form_index"])
+            entry = skipped_forms.setdefault(form_key, {
+                "method": item["method"], "action": item["action"],
+                "endpoint": _endpoint_of(item["action"]),
+                "form_index": item["form_index"],
+                "fields": [], "reason": reason,
+            })
+            if item["name"] not in entry["fields"]:
+                entry["fields"].append(item["name"])
+
+    for item in discovered:
+        if item["source"] == "form-post":
+            reason = form_skip_reason(item["action"], item.get("fields") or [],
+                                      method="POST")
+            if reason is not None:
+                _gate(item, reason)
+            elif not probe_post_forms:
+                _gate(item, "POST form probing is opt-in only "
+                            "(--probe-post-forms); the form was not submitted")
+            else:
+                eligible.append(item)
+        elif item["source"] == "form-get":
+            # A discovered GET form can still be a state-changing
+            # action (e.g. /delete?id=...); never auto-submit it.
+            reason = form_skip_reason(item["action"], item.get("fields") or [],
+                                      method="GET")
+            if reason is not None:
+                _gate(item, reason)
+            else:
+                eligible.append(item)
+        elif item["source"] == "json":
+            key_text = _normalise_keyword_text(item["name"])
+            hard = next((kw for kw in _HARD_STATE_CHANGING_KEYWORDS
+                         if kw in key_text), None)
+            if hard is not None:
+                _gate(item, "state-changing JSON input skipped: {!r} in "
+                            "the key name, so it is never submitted".format(hard))
+            elif not probe_post_forms:
+                _gate(item, "JSON input probing sends a POST and is opt-in "
+                            "only (--probe-post-forms); it was not submitted")
+            else:
+                eligible.append(item)
+        else:
+            eligible.append(item)
+    result["skipped_forms"] = list(skipped_forms.values())
+    for entry in result["skipped_forms"]:
+        result["coverage_notes"].append(
+            "{} form at {} was skipped: {}.".format(
+                entry["method"], entry["endpoint"], entry["reason"]))
+    if not probe_post_forms and any(
+            item["method"] == "POST" for item in discovered):
+        result["coverage_notes"].append(
+            "POST inputs were not probed: probing is GET / "
+            "query-parameter only unless --probe-post-forms is given.")
+
+    # --- Cap: which eligible inputs are tested ------------------------
+    tested = eligible[:_max_params_for(result)]
+    over_cap = eligible[len(tested):]
+    for item in over_cap:
+        skipped_inputs.append({
+            "name": item["name"], "source": item["source"],
+            "method": item["method"],
+            "endpoint": _endpoint_of(item["action"]),
             "reason": "over max-params limit ({})".format(_max_params_for(result)),
         })
     result["params"] = [item["name"] for item in tested]
-    result["params_skipped"] = [item["name"] for item in discovered[len(tested):]
+    result["params_skipped"] = [item["name"] for item in over_cap
                                 if item["source"] == "url-query"]
     result["skipped_inputs"] = skipped_inputs
 
-    points: dict[tuple[str, str], int] = {}
+    points: dict[tuple, int] = {}
     probes_attempted = 0
     probes_completed = 0
     failed_probes: list[dict[str, str]] = []
     failed_checks: list[dict[str, Any]] = list(result["failed_checks"])
     assessed_names: list[str] = []
+    assessed_keys: list[tuple] = []
     inconclusive = list(result["inconclusive_reasons"])
     # B2/B3: per-input verified tracking. An input is "verified"
     # only when at least one probe completed with HTTP 2xx and no
     # check for that input failed.
-    input_completed: set[str] = set()
-    input_failed: set[str] = set()
+    # Keyed by endpoint + parameter (see _input_key), never by the
+    # bare parameter name: the same name on two endpoints is two
+    # inputs and must not share completion/failure state.
+    input_completed: set[tuple] = set()
+    input_failed: set[tuple] = set()
     # Inputs skipped at discovery (submit/file, out-of-scope forms)
     # are not in ``discovered``; they still count against coverage.
     discovery_skipped_count = len(discovery["skipped"])
@@ -941,21 +1172,27 @@ def _assess_with_session(
             ref = baseline_json_by_action.get(target_input["action"], {})
             return baseline_body, baseline["status"], baseline_errors, ref
         if target_input["method"] == "POST":
-            key = (target_input["method"], target_input["action"])
+            # Only reachable for an opted-in, non-state-changing
+            # form: gated forms never reach the probe loop, so no
+            # baseline POST is ever sent to them either.
+            key = (target_input["method"], target_input["action"],
+                   target_input.get("form_index"))
             if key not in baseline_by_action:
                 fields = {}
-                for other in discovered:
-                    if (other["method"] == "POST" and other["action"] == target_input["action"]
-                            and other["source"].startswith("form")):
-                        fields[other["name"]] = other["value"]
+                for field in target_input.get("fields") or []:
+                    fields[field["name"]] = field["value"]
+                if not fields:
+                    fields[target_input["name"]] = target_input["value"]
                 ref = assessor.request("POST", target_input["action"], data=fields)
                 baseline_by_action[key] = ref
                 if ref["error_reason"]:
-                    input_failed.add(target_input["name"])
                     failed_checks.append({
                         "parameter": target_input["name"], "test": "baseline",
+                        "endpoint": _endpoint_of(target_input["action"]),
                         "probe": "", "reason": ref["error_reason"], "detail": ref["error_detail"],
                     })
+            if baseline_by_action[key]["error_reason"]:
+                input_failed.add(_input_key(target_input))
             ref = baseline_by_action[key]
             if ref["error_reason"]:
                 return "", None, [], None
@@ -984,21 +1221,26 @@ def _assess_with_session(
             target_input, effective_probe,
             baseline_json_by_action.get(target_input["action"]))
         probes_attempted += 1
-        points[(target_input["name"], test)] = points.get((target_input["name"], test), 0) + 1
+        point_key = _input_key(target_input) + (test,)
+        points[point_key] = points.get(point_key, 0) + 1
         fetched = assessor.request(method, probe_url, data=data, json_body=json_body)
         if fetched["limited"]:
-            input_failed.add(target_input["name"])
-            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe})
+            input_failed.add(_input_key(target_input))
+            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe,
+                                  "endpoint": _endpoint_of(target_input["action"])})
             failed_checks.append({
                 "parameter": target_input["name"], "test": test, "probe": probe,
+                "endpoint": _endpoint_of(target_input["action"]),
                 "reason": "request_limit", "detail": fetched["error_detail"],
             })
             return None
         if fetched["error_reason"]:
-            input_failed.add(target_input["name"])
-            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe})
+            input_failed.add(_input_key(target_input))
+            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe,
+                                  "endpoint": _endpoint_of(target_input["action"])})
             failed_checks.append({
                 "parameter": target_input["name"], "test": test, "probe": probe,
+                "endpoint": _endpoint_of(target_input["action"]),
                 "reason": fetched["error_reason"], "detail": fetched["error_detail"],
             })
             return None
@@ -1007,29 +1249,34 @@ def _assess_with_session(
         # tested nothing, so it must not count towards coverage or
         # towards a "complete" scan.
         if fetched["status"] is not None and fetched["status"] >= 400:
-            input_failed.add(target_input["name"])
-            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe})
+            input_failed.add(_input_key(target_input))
+            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe,
+                                  "endpoint": _endpoint_of(target_input["action"])})
             failed_checks.append({
                 "parameter": target_input["name"], "test": test, "probe": probe,
+                "endpoint": _endpoint_of(target_input["action"]),
                 "reason": "http_{}".format(fetched["status"]),
                 "detail": "Probe returned HTTP {}.".format(fetched["status"]),
             })
             return None
         if fetched["status"] is not None and 300 <= fetched["status"] < 400:
-            input_failed.add(target_input["name"])
-            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe})
+            input_failed.add(_input_key(target_input))
+            failed_probes.append({"parameter": target_input["name"], "test": test, "probe": probe,
+                                  "endpoint": _endpoint_of(target_input["action"])})
             failed_checks.append({
                 "parameter": target_input["name"], "test": test, "probe": probe,
+                "endpoint": _endpoint_of(target_input["action"]),
                 "reason": "redirect",
                 "detail": "Probe returned HTTP {} (redirect not followed).".format(fetched["status"]),
             })
             return None
         probes_completed += 1
-        input_completed.add(target_input["name"])
+        input_completed.add(_input_key(target_input))
         baseline_ms = result["timing"]["baseline_ms"] or 0.0
         if (baseline_ms and fetched["elapsed_ms"] > max(baseline_ms * TIMING_RATIO, baseline_ms + TIMING_MIN_EXTRA_MS)):
             result["timing"]["anomalies"].append({
                 "parameter": target_input["name"], "test": test, "probe": probe,
+                "endpoint": _endpoint_of(target_input["action"]),
                 "elapsed_ms": fetched["elapsed_ms"], "baseline_ms": baseline_ms,
             })
             if not any("slower than the baseline" in item for item in inconclusive):
@@ -1061,6 +1308,7 @@ def _assess_with_session(
             })
             continue
         assessed_names.append(target_input["name"])
+        assessed_keys.append(_input_key(target_input))
         input_had_probe = False
         if mode in ("sqli", "both"):
             sqli_found = False
@@ -1080,6 +1328,7 @@ def _assess_with_session(
                         "method": "db_error", "detection_method": "db_error",
                         "confidence": _confidence_for("db_error"),
                         "severity": "Medium", "input_source": target_input["source"],
+                        "endpoint": _endpoint_of(target_input["action"]),
                         "title": "Possible SQL injection in parameter {!r}".format(
                             target_input["name"]),
                         "status": "potential_candidate", "cwe": "CWE-89",
@@ -1117,6 +1366,7 @@ def _assess_with_session(
                             "detection_method": "boolean_differential",
                             "confidence": _confidence_for("boolean_differential"),
                             "severity": "Medium", "input_source": target_input["source"],
+                            "endpoint": _endpoint_of(target_input["action"]),
                             "title": "Possible SQL injection in parameter {!r}".format(
                                 target_input["name"]),
                             "status": "potential_candidate", "cwe": "CWE-89",
@@ -1145,15 +1395,26 @@ def _assess_with_session(
             input_had_probe = True
             if fetched is not None:
                 context = reflection_context(fetched["body"])
-                if context["reflected"]:
+                if context["reflected"] and XSS_PAYLOAD in (ref_body or ""):
+                    # The payload was already on the baseline page,
+                    # so the reflection cannot be attributed to
+                    # this input (control/canary discipline).
+                    inconclusive.append(
+                        "The XSS marker was already present in the "
+                        "baseline response for {!r}, so reflection "
+                        "could not be attributed to the input.".format(
+                            target_input["name"]))
+                elif context["reflected"]:
                     result["findings"].append({
                         "parameter": target_input["name"], "test": "XSS",
                         "result": "POTENTIAL CANDIDATE",
-                        "evidence": "Token '{}' and an unencoded <script> tag were reflected in the response "
+                        "evidence": "Token '{}' was reflected unescaped in an executable "
+                                      "script context in the response "
                                       "(reflection context: {}).".format(XSS_TOKEN, context["context"]),
                         "method": "reflected_token", "detection_method": "reflected_token",
                         "confidence": _confidence_for("reflected_token"),
                         "severity": "Medium", "input_source": target_input["source"],
+                        "endpoint": _endpoint_of(target_input["action"]),
                         "reflection_context": context["context"],
                         "title": "Possible reflected XSS in parameter {!r}".format(
                             target_input["name"]),
@@ -1169,8 +1430,10 @@ def _assess_with_session(
 
     # --- Coverage -----------------------------------------------------
     result["injection_points"] = [
-        {"parameter": param, "test": test, "probes": count}
-        for (param, test), count in points.items()
+        {"parameter": param, "test": test, "probes": count,
+         "method": method, "endpoint": endpoint, "source": source}
+        for (method, endpoint, param, source, _form_index, test), count
+        in points.items()
     ]
     result["probes_attempted"] = probes_attempted
     result["probes_completed"] = probes_completed
@@ -1178,12 +1441,15 @@ def _assess_with_session(
     result["failed_probes"] = failed_probes
     result["failed_checks"] = failed_checks
     result["skipped_inputs"] = skipped_inputs
-    result["assessed_inputs"] = sorted(set(assessed_names))
+    # One entry per assessed input (endpoint + parameter), so the
+    # same name assessed on two endpoints appears twice and the
+    # list length matches the assessed coverage count.
+    result["assessed_inputs"] = sorted(assessed_names)
     result["inconclusive_reasons"] = inconclusive
     result["scope"]["out_of_scope_skipped"] = sum(
         1 for item in skipped_inputs if "out of scope" in item.get("reason", ""))
     discovered_count = len(discovered)
-    assessed_count = len(result["assessed_inputs"])
+    assessed_count = len(set(assessed_keys))
     # B3: coverage % is VERIFIED coverage, not "attempted" coverage.
     # Verified = assessed, at least one probe completed with HTTP
     # 2xx, and no check for that input failed. The denominator is
@@ -1192,8 +1458,8 @@ def _assess_with_session(
     # in ``discovered``. Over-cap / request-limit skips are already
     # in ``discovered``, so they are not counted twice.
     verified_count = len([
-        name for name in result["assessed_inputs"]
-        if name in input_completed and name not in input_failed
+        key for key in set(assessed_keys)
+        if key in input_completed and key not in input_failed
     ])
     total_inputs = discovered_count + discovery_skipped_count
     coverage_percent = round(
@@ -1201,7 +1467,8 @@ def _assess_with_session(
     # B2: any failed check (transport, HTTP error, redirect, baseline
     # failure, request limit) means the scan is NOT complete.
     complete = (not failed_probes and not failed_checks
-                and not assessor.request_limit_hit)
+                and not assessor.request_limit_hit
+                and bool(assessed_keys))
     coverage_complete = (complete and not skipped_inputs
                          and verified_count == total_inputs)
     result["complete"] = complete
@@ -1228,7 +1495,14 @@ def _assess_with_session(
             "{} check(s) failed; coverage is not complete.".format(len(failed_checks)))
     baseline_bad = (result["baseline_status"] is not None
                     and result["baseline_status"] >= 400)
-    if failed_probes or assessor.request_limit_hit or failed_checks or baseline_bad:
+    nothing_assessed = bool(discovered) and not assessed_keys
+    if nothing_assessed and not result["findings"]:
+        inconclusive.append(
+            "No discovered input was probed (see the skipped inputs "
+            "and their reasons), so the scan is incomplete.")
+        result["inconclusive_reasons"] = inconclusive
+    if (failed_probes or assessor.request_limit_hit or failed_checks
+            or baseline_bad or nothing_assessed):
         result["verdict"] = "scan_incomplete"
     elif result["findings"]:
         result["verdict"] = "potential_candidate"

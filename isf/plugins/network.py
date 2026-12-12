@@ -29,6 +29,11 @@ try:
 except ImportError:  # dnspython is optional at runtime
     dns = None
 
+from isf.core.dns_engine import (
+    overall_status as dns_overall_status,
+    query_dns,
+    reverse_name,
+)
 from isf.core.report import ToolResult, make_finding
 from isf.core.utils import (
     escape_markup,
@@ -41,7 +46,6 @@ from isf.core.utils import (
     normalize_url,
     parse_port_range,
     resolve_host,
-    resolve_hostname,
     safe_fetch,
     service_name,
     validate_domain,
@@ -149,7 +153,9 @@ SCORING_MODEL_TEXT = (
     "Grades: A >= 90, B >= 80, C >= 70, D >= 60, F < 60. "
     "HSTS preload is a separate informational finding worth 0 points. "
     "Missing optional headers alone cannot produce Grade F: a site with "
-    "HSTS, CSP and X-Frame-Options all good still scores 70 (Grade C)."
+    "HSTS, CSP and X-Frame-Options all good still scores 70 (Grade C). "
+    "Not-applicable headers are excluded and the score is scaled to "
+    "100, so a perfect applicable set scores 100."
 )
 
 COVERAGE_NOTES_TEXT = (
@@ -309,8 +315,8 @@ def _preload_finding(
         )
     if not hsts_present:
         return _finding(
-            "HSTS Preload", "missing",
-            "No HSTS header, so preload cannot be set", PRELOAD_FIX,
+            "HSTS Preload", "n/a",
+            "No HSTS header, so preload cannot be set", "",
             0, 0, "0 points — preload is informational only",
         )
     if has_preload:
@@ -321,7 +327,7 @@ def _preload_finding(
             "", 0, 0, "",
         )
     return _finding(
-        "HSTS Preload", "missing",
+        "HSTS Preload", "optional",
         "preload directive not set (optional; the domain is not in the "
         "preload list)",
         PRELOAD_FIX, 0, 0, "0 points — preload is informational only",
@@ -333,7 +339,8 @@ def _parse_csp_directives(value: str) -> dict[str, list[str]]:
     directives: dict[str, list[str]] = {}
     for part in value.split(";"):
         tokens = part.strip().split()
-        if tokens:
+        if tokens and tokens[0].lower() not in directives:
+            # Browsers honour the first occurrence of a directive.
             directives[tokens[0].lower()] = tokens[1:]
     return directives
 
@@ -367,8 +374,12 @@ def _grade_csp(value: Optional[str], max_points: int) -> dict[str, object]:
     if any(s in script_sources for s in ("*", "https:", "http:", "data:")):
         tier = min(tier, 15)
         issues.append("allows wildcard or scheme sources ('*', 'https:', 'http:' or 'data:')")
+    # Nonce/hash sources are quoted in a real policy
+    # ('nonce-abc123'); with one present, browsers ignore
+    # 'unsafe-inline', so the policy is not weak for it.
     has_nonce_or_hash = any(
-        s.startswith(("nonce-", "sha256-", "sha384-", "sha512-"))
+        s.strip("'").startswith(
+            ("nonce-", "sha256-", "sha384-", "sha512-"))
         for s in script_sources
     )
     if "'unsafe-inline'" in script_sources and not has_nonce_or_hash:
@@ -601,6 +612,18 @@ def grade_headers(
     findings.append(pp_finding)
     score += int(pp_finding["points"])
 
+    # Not-applicable headers (HSTS on plain HTTP, X-Frame-Options
+    # covered by CSP frame-ancestors) are excluded from the
+    # denominator and the earned points are scaled to 100, so a
+    # site that is perfect on every applicable header scores 100
+    # instead of losing the full weight of a header that cannot
+    # apply to it.
+    applicable_max = sum(
+        int(f["max_points"]) for f in findings
+        if f["status"] != "n/a" and int(f["max_points"]) > 0)
+    if applicable_max and applicable_max != 100:
+        score = int(round(score * 100.0 / applicable_max))
+    score = max(0, min(100, score))
     grade = next(g for threshold, g in GRADE_BANDS if score >= threshold)
     return score, grade, findings
 
@@ -621,16 +644,26 @@ def parse_spf_record(txt_records: list[str]) -> dict[str, str]:
     lookup_terms = (
         "include:", "a:", "a/", "mx:", "mx/", "ptr:", "exists:", "redirect=",
     )
+    def _bare(mechanism: str) -> str:
+        # Strip the qualifier (+, -, ~, ?) so +include:/-mx/~a
+        # count exactly like their unqualified forms.
+        return mechanism[1:] if mechanism[:1] in "+-~?" else mechanism
+
     lookups = sum(
         1 for m in mechanisms
-        if m == "a" or m == "mx"
-        or any(m.startswith(prefix) for prefix in lookup_terms)
+        if _bare(m) == "a" or _bare(m) == "mx"
+        or _bare(m).startswith(("a/", "mx/"))
+        or any(_bare(m).startswith(prefix) for prefix in lookup_terms)
     )
     verdict = {
         "-all": "strict (fail)",
-        "~all": "softfail",
-        "+all": "DANGEROUS - allows anyone to send as this domain",
-        "?all": "neutral",
+        "~all": "softfail - consider -all only after verifying "
+                "every legitimate sender is listed and passing",
+        "+all": "DANGEROUS - allows anyone to send as this domain; "
+                "replace with -all only after verifying every "
+                "legitimate sender is listed and passing",
+        "?all": "neutral - consider ~all/-all only after verifying "
+                "every legitimate sender is listed and passing",
         "none": "no all-mechanism (loose)",
     }[ending]
     if lookups > 10:
@@ -652,15 +685,28 @@ def parse_dmarc_record(txt_records: list[str]) -> dict[str, str]:
     )
     if record is None:
         return {"dmarc": "missing", "detail": "No _dmarc TXT record found"}
-    policy = re.search(r"p=([a-z]+)", record, re.IGNORECASE)
-    pct = re.search(r"pct=(\d+)", record)
-    rua = re.search(r"rua=([^;]+)", record)
+    # Anchor each tag at a tag boundary so sp= (subdomain policy)
+    # is never mistaken for p=, and similar for pct=/rua=.
+    policy = re.search(r"(?:^|;)\s*p=([a-z]+)", record, re.IGNORECASE)
+    subdomain_policy = re.search(
+        r"(?:^|;)\s*sp=([a-z]+)", record, re.IGNORECASE)
+    pct = re.search(r"(?:^|;)\s*pct=(\d+)", record, re.IGNORECASE)
+    rua = re.search(r"(?:^|;)\s*rua=([^;]+)", record, re.IGNORECASE)
+    policy_value = policy.group(1).lower() if policy else "not set"
+    advice = ""
+    if policy_value == "none":
+        advice = ("monitoring only - move to p=quarantine or "
+                  "p=reject only after aggregate reports confirm "
+                  "every legitimate sender passes alignment")
     return {
         "dmarc": "present",
         "detail": record[:120],
-        "policy": policy.group(1) if policy else "not set",
+        "policy": policy_value,
+        "subdomain_policy": (subdomain_policy.group(1).lower()
+                             if subdomain_policy else "not set"),
         "pct": pct.group(1) if pct else "100",
         "rua": rua.group(1).strip() if rua else "not set",
+        "advice": advice,
     }
 
 
@@ -677,6 +723,14 @@ def run_ip_ping(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
         return None
     if not ctx.require_authorization(host):
+        return None
+    try:
+        # Scope is enforced before the ping subprocess (and before
+        # the TCP fallback), exactly like the fetch-layer tools.
+        enforce_scope_host(host)
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(
+            escape_markup(describe_fetch_error(exc))))
         return None
     count_flag = "-n" if platform.system().lower() == "windows" else "-c"
     ctx.console.print("[cyan][*] Pinging {} ...[/cyan]".format(escape_markup(host)))
@@ -1184,7 +1238,7 @@ def run_port_scan(ctx: ToolContext) -> Optional[ToolResult]:
 # 03 - DNS Lookup
 # ---------------------------------------------------------------------------
 
-_DNS_TYPES = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA")
+_DNS_TYPES = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA", "CAA")
 
 # Public fallback resolvers, used ONLY when the system resolver cannot
 # be initialised — the normal state on Termux / NetHunter rootless,
@@ -1211,13 +1265,16 @@ def make_resolver(timeout: int = 10):
         resolver = dns.resolver.Resolver(configure=False)
         resolver.nameservers = list(FALLBACK_NAMESERVERS)
         used_fallback = True
+    # Per-nameserver attempt timeout stays well below the total
+    # lifetime, so a stalled first resolver cannot starve the
+    # fallback nameservers inside the same budget.
     resolver.lifetime = timeout
-    resolver.timeout = timeout
+    resolver.timeout = min(2.0, max(0.5, float(timeout) / 3.0))
     return resolver, used_fallback
 
 
 def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
-    """[03] DNS records (A/AAAA/MX/NS/TXT/CNAME/SOA) + SPF/DMARC check."""
+    """[03] DNS records (A/AAAA/MX/NS/TXT/CNAME/SOA/CAA/PTR) + SPF/DMARC check."""
     if dns is None:
         ctx.console.print(
             "[red][!] dnspython is not installed. Install it with:[/red]\n"
@@ -1250,56 +1307,153 @@ def run_dns_lookup(ctx: ToolContext) -> Optional[ToolResult]:
             ),
         })
     txt_records: list[str] = []
+    queries = []
+    statuses = {}
+    records = {}
     for rtype in _DNS_TYPES:
         try:
             # Phase 6: DNS-layer scope, checked before each query.
             enforce_scope_host(domain)
-            answers = resolver.resolve(domain, rtype)
-            for answer in answers:
-                value = answer.to_text().strip('"')
-                rows.append({"label": rtype, "value": value})
-                if rtype == "TXT":
-                    txt_records.append(value)
         except SSRFBlockedError as exc:
             ctx.console.print("[red][!] {}[/red]".format(
                 escape_markup(describe_fetch_error(exc))))
             return None
-        except dns.resolver.NXDOMAIN:
-            rows.append({"label": rtype, "value": "NXDOMAIN - domain does not exist"})
+        result = query_dns(domain, rtype, timeout=ctx.timeout,
+                           resolver=resolver)
+        queries.append(result)
+        statuses[rtype] = result.status
+        records[rtype] = result.values
+        if result.values:
+            for value in result.values:
+                rows.append({"label": rtype, "value": value})
+                if rtype == "TXT":
+                    txt_records.append(value)
+        elif result.status == "NXDOMAIN":
+            rows.append({"label": rtype,
+                         "value": "NXDOMAIN - domain does not exist"})
             break
-        except dns.resolver.NoAnswer:
+        elif result.status == "NO_DATA":
+            rows.append({"label": rtype, "value": "NO_DATA"})
+        else:
+            rows.append({"label": rtype,
+                         "value": "not checked ({})".format(result.status)})
+    # PTR for the addresses the domain itself resolved to.
+    for ip in (records.get("A", []) + records.get("AAAA", []))[:3]:
+        ptr_name = reverse_name(ip)
+        if not ptr_name:
             continue
-        except (dns.exception.DNSException, OSError) as exc:
-            rows.append({"label": rtype, "value": "lookup failed: {}".format(exc)})
+        try:
+            enforce_scope_host(ptr_name)
+        except SSRFBlockedError:
+            rows.append({"label": "PTR {}".format(ip),
+                         "value": "not checked (outside declared scope)"})
+            continue
+        result = query_dns(ptr_name, "PTR", timeout=ctx.timeout,
+                           resolver=resolver)
+        queries.append(result)
+        if result.values:
+            for value in result.values:
+                rows.append({"label": "PTR {}".format(ip), "value": value})
+        elif result.status == "NO_DATA":
+            rows.append({"label": "PTR {}".format(ip), "value": "NO_DATA"})
+        elif result.status == "NXDOMAIN":
+            rows.append({"label": "PTR {}".format(ip),
+                         "value": "NXDOMAIN - no reverse record"})
+        else:
+            rows.append({"label": "PTR {}".format(ip),
+                         "value": "not checked ({})".format(result.status)})
+    txt_checked = statuses.get("TXT") in ("SUCCESS", "NO_DATA", "NXDOMAIN")
     spf = parse_spf_record(txt_records)
-    rows.append({"label": "SPF", "value": "{} - {}".format(spf["spf"], spf["detail"])})
-    if spf.get("verdict"):
-        rows.append({"label": "SPF policy", "value": spf["verdict"]})
-    if spf.get("lookups"):
-        rows.append({"label": "SPF lookups", "value": "{}/10 DNS lookups".format(spf["lookups"])})
+    if txt_checked:
+        rows.append({"label": "SPF",
+                     "value": "{} - {}".format(spf["spf"], spf["detail"])})
+        if spf.get("verdict"):
+            rows.append({"label": "SPF policy", "value": spf["verdict"]})
+        if spf.get("lookups"):
+            rows.append({"label": "SPF lookups",
+                         "value": "{}/10 DNS lookups".format(spf["lookups"])})
+    else:
+        rows.append({"label": "SPF", "value": "not checked ({})".format(
+            statuses.get("TXT", "UNKNOWN"))})
     dmarc_scope_blocked = False
+    dmarc_result = None
     try:
         # _dmarc.<domain> is a different name: it needs its own
         # scope coverage (e.g. '*.example.com'), checked pre-query.
         enforce_scope_host("_dmarc." + domain)
-        dmarc_answers = resolver.resolve("_dmarc." + domain, "TXT")
-        dmarc_txt = [a.to_text().strip('"') for a in dmarc_answers]
     except SSRFBlockedError:
-        dmarc_txt = []
         dmarc_scope_blocked = True
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.exception.DNSException, OSError):
-        dmarc_txt = []
-    dmarc = parse_dmarc_record(dmarc_txt)
+    if not dmarc_scope_blocked:
+        dmarc_result = query_dns("_dmarc." + domain, "TXT",
+                                 timeout=ctx.timeout, resolver=resolver)
+        queries.append(dmarc_result)
+    dmarc_checked = dmarc_result is not None and dmarc_result.answered
+    dmarc = parse_dmarc_record(
+        dmarc_result.values if dmarc_result is not None else [])
     if dmarc_scope_blocked:
         rows.append({"label": "DMARC", "value": "not checked - "
                      "_dmarc.{} is outside the declared scope".format(domain)})
+    elif dmarc_checked:
+        rows.append({"label": "DMARC",
+                     "value": "{} - {}".format(dmarc["dmarc"],
+                                               dmarc["detail"])})
+        if dmarc.get("policy"):
+            rows.append({"label": "DMARC policy",
+                         "value": "p={}".format(dmarc["policy"])})
+        if dmarc.get("advice"):
+            rows.append({"label": "DMARC advice",
+                         "value": dmarc["advice"]})
     else:
-        rows.append({"label": "DMARC", "value": "{} - {}".format(dmarc["dmarc"], dmarc["detail"])})
-    if dmarc.get("policy"):
-        rows.append({"label": "DMARC policy", "value": "p={}".format(dmarc["policy"])})
-    summary = "DNS lookup for {}: {} record(s) found.".format(domain, len(rows))
-    return ToolResult("dns-lookup", "DNS Lookup", domain, rows, summary)
-
+        rows.append({"label": "DMARC", "value": "not checked ({})".format(
+            dmarc_result.status if dmarc_result else "UNKNOWN")})
+    # DNSSEC presence: DS (parent) + DNSKEY (zone) via the engine.
+    # Presence only; a failed query is "not checked", never absent.
+    dnssec = {"ds": [], "dnskey": [], "status": "UNKNOWN"}
+    if "NXDOMAIN" in statuses.values():
+        dnssec["status"] = "NXDOMAIN"
+        rows.append({"label": "DNSSEC",
+                     "value": "NXDOMAIN - domain does not exist"})
+    else:
+        dnssec_failed = []
+        for rtype in ("DS", "DNSKEY"):
+            try:
+                enforce_scope_host(domain)
+            except SSRFBlockedError:
+                dnssec_failed.append("SCOPE_BLOCKED")
+                continue
+            result = query_dns(domain, rtype, timeout=ctx.timeout,
+                               resolver=resolver)
+            queries.append(result)
+            statuses[rtype] = result.status
+            dnssec[rtype.lower()] = result.values[:10]
+            if not result.answered:
+                dnssec_failed.append(result.status)
+        if dnssec["ds"] or dnssec["dnskey"]:
+            dnssec["status"] = "SUCCESS"
+            rows.append({"label": "DNSSEC",
+                         "value": "present ({} DS, {} DNSKEY record(s))"
+                                  .format(len(dnssec["ds"]),
+                                          len(dnssec["dnskey"]))})
+        elif dnssec_failed:
+            dnssec["status"] = dnssec_failed[0]
+            rows.append({"label": "DNSSEC",
+                         "value": "not checked ({})".format(
+                             dnssec_failed[0])})
+        else:
+            dnssec["status"] = "NO_DATA"
+            rows.append({"label": "DNSSEC",
+                         "value": "no DS/DNSKEY records found"})
+    overall = dns_overall_status(queries)
+    record_count = sum(len(v) for v in records.values())
+    summary = "DNS lookup for {}: {} record(s) found, status {}.".format(
+        domain, record_count, overall)
+    return ToolResult(
+        "dns-lookup", "DNS Lookup", domain, rows, summary,
+        {"status": overall, "statuses": statuses, "records": records,
+         "spf": spf if txt_checked else {"spf": "not checked"},
+         "dmarc": dmarc if dmarc_checked else {"dmarc": "not checked"},
+         "dnssec": dnssec,
+         "queries": [q.to_dict() for q in queries]})
 
 # ---------------------------------------------------------------------------
 # 04 - Security Header Analyzer
@@ -1340,6 +1494,11 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
     except requests.RequestException as exc:
         ctx.console.print("[red][!] Request failed: {}[/red]".format(escape_markup(exc)))
         return None
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
     headers = dict(response.headers)
     final_url = response.url or url
     status_code = response.status_code
@@ -1402,77 +1561,116 @@ def run_header_analyzer(ctx: ToolContext) -> Optional[ToolResult]:
 DNS_TIMING_SAMPLES = 3
 
 
-def _measure_via_getaddrinfo(domain: str, samples: int, label: str) -> dict:
-    """Time the system stub resolver (socket.getaddrinfo)."""
+def _measure_via_getaddrinfo(domain: str, samples: int, label: str,
+                             timeout: float = 10) -> dict:
+    """Time the system stub resolver (socket.getaddrinfo), bounded.
+
+    Each sample runs in a worker thread with a real deadline, so a
+    stalled stub resolver reports TIMEOUT instead of hanging.
+    Scope is enforced before every sample.
+    """
     times: list[Optional[float]] = []
+    statuses: list[str] = []
     error = ""
     for _ in range(samples):
+        enforce_scope_host(domain)
         start = time.monotonic()
+
+        def _lookup():
+            return socket.getaddrinfo(
+                domain, None, proto=socket.IPPROTO_TCP)
+
+        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            enforce_scope_host(domain)
-            socket.getaddrinfo(domain, None, proto=socket.IPPROTO_TCP)
-            times.append(round((time.monotonic() - start) * 1000.0, 2))
-        except OSError as exc:
-            times.append(None)
-            error = "{}: {}".format(type(exc).__name__, exc)
+            future = pool.submit(_lookup)
+            try:
+                future.result(timeout=max(0.1, float(timeout)))
+            except Exception as exc:
+                times.append(None)
+                if isinstance(exc, OSError):
+                    statuses.append("NETWORK_ERROR")
+                    error = "{}: {}".format(type(exc).__name__, exc)
+                else:
+                    statuses.append("TIMEOUT")
+                    error = "TIMEOUT: system resolver did not answer"
+            else:
+                times.append(round((time.monotonic() - start) * 1000.0, 2))
+                statuses.append("SUCCESS")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     ok = [ms for ms in times if ms is not None]
     return {"times": times,
             "average_ms": round(sum(ok) / len(ok), 2) if ok else None,
-            "resolver": label, "error": error}
+            "resolver": label, "error": error,
+            "statuses": statuses,
+            "status": "SUCCESS" if ok else
+                      (statuses[0] if statuses else "UNKNOWN")}
 
 
 def measure_dns_time(domain: str, samples: int = DNS_TIMING_SAMPLES,
                      timeout: int = 10) -> dict:
     """Measure real DNS resolution time for a domain.
 
-    Runs ``samples`` real A-record queries and times each one with
-    time.monotonic. Returns a dict with per-query times in ms (None
-    for a failed query), the average over successful queries, the
-    resolver used and any error. No fake numbers: a failed query is
-    reported as failed, never as 0 ms. The resolver cache is disabled
-    for the measurement so every sample is a real lookup. When direct
-    DNS queries are blocked in the environment (the sandbox and some
-    rootless setups refuse UDP/53), the tool falls back to timing the
-    system stub resolver and says so — the numbers are still real.
+    Runs ``samples`` real A-record queries through the shared DNS
+    engine (system nameservers first, public fallback resolvers
+    next, per-attempt timeouts, TCP 53 fallback) and times each
+    one. Returns per-query times in ms (None for a failed query),
+    the average over successful queries, the resolver used, the
+    classified status of every sample and any error. No fake
+    numbers: a failed query is reported as failed with its status
+    (TIMEOUT is "not checked", never a missing record), never as
+    0 ms. When direct DNS is inconclusive in this environment
+    (UDP/53 blocked), the system stub resolver is timed instead
+    and labelled as such; an answered NXDOMAIN/NO_DATA is a real
+    answer and is not masked by the stub fallback.
     """
-    times: list[Optional[float]] = []
-    error = ""
-    if dns is not None:
-        try:
-            resolver, used_fallback = make_resolver(timeout=timeout)
-        except RuntimeError as exc:
-            return {"times": [], "average_ms": None,
-                    "resolver": "dnspython (unavailable: {})".format(exc),
-                    "error": str(exc)}
-        names = ", ".join(str(n) for n in resolver.nameservers) or "?"
-        resolver_label = "{} ({})".format(
-            names, "fallback resolver" if used_fallback else "system resolver")
-        try:
-            resolver.cache = None  # every sample must be a real lookup
-        except Exception:
-            pass
-        for _ in range(samples):
-            start = time.monotonic()
-            try:
-                enforce_scope_host(domain)
-                resolver.resolve(domain, "A")
-                times.append(round((time.monotonic() - start) * 1000.0, 2))
-            except Exception as exc:  # NXDOMAIN, timeout, no answer...
-                times.append(None)
-                error = "{}: {}".format(type(exc).__name__, exc)
-        if not any(ms is not None for ms in times):
-            # No direct answer at all: direct DNS is blocked here.
-            # Time the system stub resolver instead and say so.
-            return _measure_via_getaddrinfo(
-                domain, samples,
-                "system getaddrinfo (direct DNS blocked in this environment)")
-    else:
+    if dns is None:
         return _measure_via_getaddrinfo(
-            domain, samples, "system getaddrinfo (dnspython not installed)")
+            domain, samples,
+            "system getaddrinfo (dnspython not installed)",
+            timeout=timeout)
+    try:
+        resolver, used_fallback = make_resolver(timeout=timeout)
+    except RuntimeError as exc:
+        return {"times": [], "average_ms": None,
+                "resolver": "dnspython (unavailable: {})".format(exc),
+                "error": str(exc), "statuses": [], "status": "UNKNOWN"}
+    names = ", ".join(str(n) for n in resolver.nameservers) or "?"
+    resolver_label = "{} ({})".format(
+        names, "fallback resolver" if used_fallback else "system resolver")
+    times: list[Optional[float]] = []
+    statuses: list[str] = []
+    error = ""
+    for _ in range(samples):
+        enforce_scope_host(domain)
+        start = time.monotonic()
+        result = query_dns(domain, "A", timeout=timeout,
+                           resolver=resolver)
+        statuses.append(result.status)
+        if result.status == "SUCCESS" and result.values:
+            times.append(round((time.monotonic() - start) * 1000.0, 2))
+        else:
+            times.append(None)
+            error = "{}: {}".format(result.status,
+                                    result.error or "no A record")
     ok = [ms for ms in times if ms is not None]
+    if not ok and statuses and all(
+            st not in ("SUCCESS", "NO_DATA", "NXDOMAIN")
+            for st in statuses):
+        # Direct DNS inconclusive (blocked/throttled): time the
+        # system stub resolver instead and say so.
+        stub = _measure_via_getaddrinfo(
+            domain, samples,
+            "system getaddrinfo (direct DNS blocked in this environment)",
+            timeout=timeout)
+        stub["direct_statuses"] = statuses
+        return stub
     average = round(sum(ok) / len(ok), 2) if ok else None
     return {"times": times, "average_ms": average,
-            "resolver": resolver_label, "error": error}
+            "resolver": resolver_label, "error": error,
+            "statuses": statuses,
+            "status": "SUCCESS" if ok else
+                      (statuses[0] if statuses else "UNKNOWN")}
 
 
 def run_dns_timing(ctx: ToolContext) -> Optional[ToolResult]:
@@ -1488,19 +1686,37 @@ def run_dns_timing(ctx: ToolContext) -> Optional[ToolResult]:
     ctx.console.print(
         "[cyan][*] Timing DNS resolution for {} ({} queries) ...[/cyan]".format(
             escape_markup(domain), DNS_TIMING_SAMPLES))
-    result = measure_dns_time(domain, samples=DNS_TIMING_SAMPLES, timeout=ctx.timeout)
+    try:
+        result = measure_dns_time(domain, samples=DNS_TIMING_SAMPLES,
+                                  timeout=ctx.timeout)
+    except SSRFBlockedError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(
+            escape_markup(describe_fetch_error(exc))))
+        return None
     rows = [
         {"label": "Domain", "value": domain},
         {"label": "Resolver", "value": result["resolver"]},
+        {"label": "Status", "value": result.get("status", "UNKNOWN")},
     ]
+    statuses = result.get("statuses") or []
     for index, ms in enumerate(result["times"], 1):
+        status = statuses[index - 1] if index - 1 < len(statuses) else ""
         rows.append({"label": "Query {} time".format(index),
-                     "value": "{:.2f} ms".format(ms) if ms is not None else "failed"})
+                     "value": "{:.2f} ms".format(ms) if ms is not None
+                     else "failed ({})".format(status or "UNKNOWN")})
     if result["average_ms"] is None:
+        status = result.get("status", "UNKNOWN")
+        not_checked = status not in ("SUCCESS", "NO_DATA", "NXDOMAIN")
         rows.append({"label": "Result",
-                     "value": "All queries failed: {}".format(result["error"] or "resolution failed")})
+                     "value": ("not checked ({}): {}".format(
+                         status, result["error"] or "no answer")
+                         if not_checked else
+                         "All queries failed: {}".format(
+                             result["error"] or "resolution failed"))})
         summary = "DNS resolution for {} failed: {}.".format(
-            domain, result["error"] or "no answer")
+            domain,
+            "not checked ({})".format(status) if not_checked
+            else result["error"] or "no answer")
     else:
         ok = [ms for ms in result["times"] if ms is not None]
         rows.append({"label": "Average",
@@ -1513,6 +1729,8 @@ def run_dns_timing(ctx: ToolContext) -> Optional[ToolResult]:
     return ToolResult("dns-timing", "DNS Resolution Time", domain, rows, summary,
                       {"average_ms": result["average_ms"],
                        "resolver": result["resolver"],
+                       "status": result.get("status", "UNKNOWN"),
+                       "statuses": result.get("statuses", []),
                        "samples": result["times"]})
 
 
@@ -1544,7 +1762,13 @@ def check_family_reachable(addresses: list[str], timeout: float = 3.0) -> bool:
 
 
 def run_ip_version(ctx: ToolContext) -> Optional[ToolResult]:
-    """[40] Show whether a host resolves to IPv4, IPv6 or both."""
+    """[40] Show whether a host resolves to IPv4, IPv6 or both.
+
+    A/AAAA run through the shared DNS engine after the scope check.
+    A timeout/error for a family is "not checked" for that family,
+    never "none": a host is only reported unresolvable when both
+    queries were answered with no addresses.
+    """
     raw = ctx.target or ctx.ask("\n[?] Enter host or domain: ", key="target")
     try:
         host = validate_host(raw)
@@ -1559,26 +1783,65 @@ def run_ip_version(ctx: ToolContext) -> Optional[ToolResult]:
         ctx.console.print("[red][!] {}[/red]".format(
             escape_markup(describe_fetch_error(exc))))
         return None
-    ips = resolve_hostname(host, timeout=ctx.timeout)
-    ipv4 = [ip for ip in ips if ":" not in ip]
-    ipv6 = [ip for ip in ips if ":" in ip]
+    import ipaddress
+
+    statuses = {}
+    try:
+        literal = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        literal = None
+    if literal is not None:
+        ipv4 = [str(literal)] if literal.version == 4 else []
+        ipv6 = [str(literal)] if literal.version == 6 else []
+        statuses = {"A": "SUCCESS" if ipv4 else "NO_DATA",
+                    "AAAA": "SUCCESS" if ipv6 else "NO_DATA"}
+    else:
+        a_result = query_dns(host, "A", timeout=ctx.timeout)
+        aaaa_result = query_dns(host, "AAAA", timeout=ctx.timeout)
+        ipv4 = sorted(set(a_result.values))
+        ipv6 = sorted(set(aaaa_result.values))
+        statuses = {"A": a_result.status, "AAAA": aaaa_result.status}
+    answered = ("SUCCESS", "NO_DATA", "NXDOMAIN")
+    failed = {rtype: st for rtype, st in statuses.items()
+              if st not in answered}
     stack = classify_ip_versions(ipv4, ipv6)
     if stack == "none":
+        if failed:
+            status = next(iter(failed.values()))
+            return ToolResult(
+                "ip-version", "IPv4 / IPv6 Detection", host,
+                [{"label": "Host", "value": host},
+                 {"label": "Result",
+                  "value": "not checked ({})".format(status)}],
+                "Could not check {}: not checked ({}).".format(
+                    host, status),
+                {"stack": "not checked", "ipv4": [], "ipv6": [],
+                 "status": status, "statuses": statuses})
         return ToolResult(
             "ip-version", "IPv4 / IPv6 Detection", host,
             [{"label": "Host", "value": host},
              {"label": "Result", "value": "Could not resolve host."}],
-            "Could not resolve {}.".format(host))
+            "Could not resolve {}.".format(host),
+            {"stack": "none", "ipv4": [], "ipv6": [],
+             "status": statuses.get("A", "NO_DATA"),
+             "statuses": statuses})
     v4_reachable = check_family_reachable(ipv4) if ipv4 else None
     v6_reachable = check_family_reachable(ipv6) if ipv6 else None
 
     def _reach(value: Optional[bool]) -> str:
         return "Yes" if value is True else ("No" if value is False else "n/a")
 
+    def _family(addresses, rtype):
+        if addresses:
+            return ", ".join(addresses)
+        if rtype in failed:
+            return "not checked ({})".format(failed[rtype])
+        return "none"
+
     rows = [
         {"label": "Host", "value": host},
-        {"label": "IPv4 addresses", "value": ", ".join(ipv4) if ipv4 else "none"},
-        {"label": "IPv6 addresses", "value": ", ".join(ipv6) if ipv6 else "none"},
+        {"label": "IPv4 addresses", "value": _family(ipv4, "A")},
+        {"label": "IPv6 addresses", "value": _family(ipv6, "AAAA")},
         {"label": "Stack", "value": stack},
         {"label": "IPv4 reachable", "value": _reach(v4_reachable)},
         {"label": "IPv6 reachable", "value": _reach(v6_reachable)},
@@ -1587,8 +1850,14 @@ def run_ip_version(ctx: ToolContext) -> Optional[ToolResult]:
                "IPv4 reachable: {}; IPv6 reachable: {}.".format(
                    host, stack, len(ipv4), len(ipv6),
                    _reach(v4_reachable), _reach(v6_reachable)))
+    if failed:
+        summary += " Not checked: {}.".format(
+            ", ".join("{} ({})".format(rtype, st)
+                      for rtype, st in sorted(failed.items())))
     return ToolResult("ip-version", "IPv4 / IPv6 Detection", host, rows, summary,
                       {"stack": stack, "ipv4": ipv4, "ipv6": ipv6,
+                       "status": "PARTIAL" if failed else "SUCCESS",
+                       "statuses": statuses,
                        "ipv4_reachable": v4_reachable,
                        "ipv6_reachable": v6_reachable})
 
@@ -1762,7 +2031,7 @@ PLUGINS = [
            run_port_scan, ["-t/--target", "--ports", "--top100", "--top1000", "--banner",
                            "--cafile", "--connect-timeout", "--read-timeout"], requires_authorization=True),
     Plugin("dns-lookup", "DNS Lookup", "Network Scanner",
-           "A/AAAA/MX/NS/TXT/CNAME/SOA records plus SPF and DMARC check.",
+           "A/AAAA/MX/NS/TXT/CNAME/SOA/CAA/PTR records plus SPF and DMARC check.",
            run_dns_lookup, ["-t/--target"], requires_authorization=True),
     Plugin("header-analyzer", "Security Header Analyzer", "Network Scanner",
            "Grade a site's security headers (HSTS, CSP, XFO...) A-F.",

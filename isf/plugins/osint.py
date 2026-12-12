@@ -245,7 +245,8 @@ def run_phone_info(ctx: ToolContext) -> Optional[ToolResult]:
                           "Phone number parsed with phonenumbers.")
     ctx.console.print(
         "[yellow][!] Built-in phone check active.[/yellow]\n"
-        "[dim]Install it with: pip install phonenumbers[/dim]"
+        "[dim]For the full check, install phonenumbers inside "
+        "your virtual environment: pip install phonenumbers[/dim]"
     )
     basic = parse_phone_basic(number)
     if basic["valid"] != "yes":
@@ -294,6 +295,11 @@ def run_username_search(ctx: ToolContext) -> Optional[ToolResult]:
     except requests.RequestException as exc:
         ctx.console.print("[red][!] Request failed: {}[/red]".format(escape_markup(exc)))
         return None
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
     if response.status_code == 404:
         return ToolResult("username-search", "Username Search (GitHub)", username,
                           [{"label": "Username", "value": username},

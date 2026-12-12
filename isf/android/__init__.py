@@ -88,6 +88,31 @@ def is_safe_stored_name(name: object) -> bool:
     return bool(_STORED_NAME_RE.match(name))
 
 
+INCONCLUSIVE = "INCONCLUSIVE"
+
+
+def parse_bool_strict(value: object) -> bool | None:
+    """Parse a boolean strictly; unrecognised values return None.
+
+    The string ``"false"`` (and ``"0"``/``"no"``/``"off"``) is
+    False, never truthy-by-non-emptiness.  Only real booleans,
+    0/1 integers and the recognised strings decide; anything else
+    is unknown (None) so callers report UNKNOWN/INCONCLUSIVE
+    instead of guessing a verdict.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
 def grade_risk(score: int) -> str:
     """Map a 0-100 risk score (higher = more suspicious) to a grade.
 

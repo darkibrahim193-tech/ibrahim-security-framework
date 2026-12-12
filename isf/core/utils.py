@@ -41,8 +41,11 @@ IP_LOOKUP_SERVICES = (
 def get_session(timeout: int = 10, retries: int = 3) -> requests.Session:
     """Build a shared ``requests`` session with retries and User-Agent.
 
-    Retries apply to connection errors and to HTTP 429 / 5xx responses.
-    Every request made through the session still needs its own timeout.
+    Retries apply to connection errors and to HTTP 429 / 5xx
+    responses, for idempotent methods only (GET/HEAD): a POST is
+    never retried automatically, because it may already have
+    taken effect on the server. Every request made through the
+    session still needs its own timeout.
     """
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
@@ -50,7 +53,7 @@ def get_session(timeout: int = 10, retries: int = 3) -> requests.Session:
         total=retries,
         backoff_factor=0.5,
         status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=frozenset({"GET", "HEAD", "POST"}),
+        allowed_methods=frozenset({"GET", "HEAD"}),
         raise_on_status=False,
     )
     adapter = HTTPAdapter(max_retries=retry)
@@ -63,29 +66,41 @@ def get_public_ip(timeout: int = 8) -> Optional[str]:
     """Return the public IPv4 address, or None when it cannot be found.
 
     Tries several plain-text IP services in turn, then falls back to
-    ip-api.com. This is the ONLY public-IP implementation in ISF.
+    ip-api.com. Every candidate answer — including the plain-HTTP
+    fallback, whose reply anyone on the path could spoof — is
+    validated as a genuinely public address before it is reported:
+    a private/local address is never returned as the public IP.
+    This is the ONLY public-IP implementation in ISF.
     """
     session = get_session(timeout=timeout, retries=1)
-    for url in IP_LOOKUP_SERVICES:
-        try:
-            # Fixed service URLs still go through the SSRF guard:
-            # validated DNS, pinned connection, capped body, and a
-            # redirect to a non-public address is refused.
-            ip = safe_fetch(session, url, timeout=timeout).text.strip()
-            if ip and is_valid_ipv4(ip):
-                return ip
-        except (requests.RequestException, SSRFBlockedError):
-            continue
     try:
-        # NOTE: plain http — the ip-api.com free tier returns HTTP 403
-        # for HTTPS (see IP_API_URL above).
-        data = safe_fetch(
-            session, "http://ip-api.com/json/", timeout=timeout).json()
-        if data.get("status") == "success" and data.get("query"):
-            return str(data["query"])
-    except (requests.RequestException, SSRFBlockedError, ValueError):
-        pass
-    return None
+        for url in IP_LOOKUP_SERVICES:
+            try:
+                # Fixed service URLs still go through the SSRF guard:
+                # validated DNS, pinned connection, capped body, and a
+                # redirect to a non-public address is refused.
+                ip = safe_fetch(session, url, timeout=timeout).text.strip()
+                if ip and is_valid_ipv4(ip) and is_public_ip(ip):
+                    return ip
+            except (requests.RequestException, SSRFBlockedError):
+                continue
+        try:
+            # NOTE: plain http — the ip-api.com free tier returns HTTP 403
+            # for HTTPS (see IP_API_URL above).
+            data = safe_fetch(
+                session, "http://ip-api.com/json/", timeout=timeout).json()
+            if isinstance(data, dict) and data.get("status") == "success":
+                candidate = str(data.get("query") or "").strip()
+                if is_valid_ipv4(candidate) and is_public_ip(candidate):
+                    return candidate
+        except (requests.RequestException, SSRFBlockedError, ValueError):
+            pass
+        return None
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
 
 
 #: PRIMARY provider — ipwho.is, free, no API key, HTTPS works on the
@@ -368,27 +383,33 @@ def ip_api_lookup_detailed(ip: str, timeout: int = 10) -> dict:
                                     ip, _non_public_kind(address))},
         }
     session = get_session(timeout=timeout, retries=1)
-    data, error = _fetch_ip_json(
-        session, IPWHOIS_URL.format(ip), timeout, "ipwho.is")
-    if data is not None:
-        return {"data": data, "source": "ipwho.is", "error": None}
-    primary_error = error
-    fb_data, fb_error = _fetch_ip_json(
-        session, IP_API_URL_HTTPS.format(ip), timeout, "ip-api.com")
-    if fb_data is None and fb_error and fb_error.get("reason") == "rejected":
-        # Free tier is HTTP-only: HTTPS answered 403, retry once over HTTP.
+    try:
+        data, error = _fetch_ip_json(
+            session, IPWHOIS_URL.format(ip), timeout, "ipwho.is")
+        if data is not None:
+            return {"data": data, "source": "ipwho.is", "error": None}
+        primary_error = error
         fb_data, fb_error = _fetch_ip_json(
-            session, IP_API_URL_HTTP.format(ip), timeout, "ip-api.com")
-    if fb_data is not None:
-        return {"data": fb_data, "source": "ip-api.com", "error": None}
-    detail = (primary_error or {}).get("detail") or "Lookup failed."
-    if fb_error:
-        detail += " Fallback (ip-api.com) also failed: {}".format(fb_error["detail"])
-    return {
-        "data": None, "source": None,
-        "error": {"reason": (primary_error or {}).get("reason", "lookup_failed"),
-                  "detail": detail},
-    }
+            session, IP_API_URL_HTTPS.format(ip), timeout, "ip-api.com")
+        if fb_data is None and fb_error and fb_error.get("reason") == "rejected":
+            # Free tier is HTTP-only: HTTPS answered 403, retry once over HTTP.
+            fb_data, fb_error = _fetch_ip_json(
+                session, IP_API_URL_HTTP.format(ip), timeout, "ip-api.com")
+        if fb_data is not None:
+            return {"data": fb_data, "source": "ip-api.com", "error": None}
+        detail = (primary_error or {}).get("detail") or "Lookup failed."
+        if fb_error:
+            detail += " Fallback (ip-api.com) also failed: {}".format(fb_error["detail"])
+        return {
+            "data": None, "source": None,
+            "error": {"reason": (primary_error or {}).get("reason", "lookup_failed"),
+                      "detail": detail},
+        }
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
 
 
 def ip_api_lookup(ip: str, timeout: int = 10) -> Optional[dict]:
@@ -752,7 +773,8 @@ def _idna_host(host: str) -> str:
         raise MalformedURLError("Host {!r} is not a valid hostname.".format(host)) from exc
 
 
-def _resolve_and_validate(url: str, allow_private: bool = False):
+def _resolve_and_validate(url: str, allow_private: bool = False,
+                          dns_timeout: float = 5.0):
     """Validate one URL and resolve its host exactly once.
 
     Returns ``(url, scheme, host, port, ips)`` where ``host`` is the
@@ -851,7 +873,8 @@ def _resolve_and_validate(url: str, allow_private: bool = False):
             for label in ascii_host.split(".")):
         raise MalformedURLError(
             "Host {!r} is not a valid hostname.".format(host))
-    ips, dns_error = resolve_hostname_detailed(ascii_host, timeout=5.0)
+    ips, dns_error = resolve_hostname_detailed(
+        ascii_host, timeout=max(0.1, dns_timeout))
     if not ips:
         raise DNSResolutionError(
             "Could not resolve host {!r} ({}).".format(
@@ -1031,7 +1054,8 @@ class _PinnedHTTPAdapter(HTTPAdapter):
 
 def _clone_session_for_pinned(session, scheme: str, pinned_ip: str,
                               server_hostname: str,
-                              strip_sensitive: bool = False):
+                              strip_sensitive: bool = False,
+                              method: str = "GET"):
     """A per-request session clone carrying the pinned adapter.
 
     Cloning (instead of mounting on the caller's session) keeps
@@ -1061,6 +1085,11 @@ def _clone_session_for_pinned(session, scheme: str, pinned_ip: str,
         max_retries = getattr(original, "max_retries", None)
     except Exception:
         max_retries = None
+    if str(method).upper() not in ("GET", "HEAD", "OPTIONS", "PUT",
+                                    "DELETE"):
+        # Non-idempotent requests are never retried automatically,
+        # whatever retry policy the caller's session carries.
+        max_retries = 0
     adapter = _PinnedHTTPAdapter(
         pinned_ip, server_hostname, scheme, max_retries=max_retries)
     clone.mount(scheme + "://", adapter)
@@ -1084,7 +1113,8 @@ def _is_connect_failure(exc: BaseException) -> bool:
 def _pinned_request(session, method: str, url: str, scheme: str, host: str,
                     port: int, ips: list[str], *, timeout: int,
                     headers: Optional[dict], data=None, json_body=None,
-                    params=None, strip_sensitive: bool = False):
+                    params=None, strip_sensitive: bool = False,
+                    deadline: Optional[float] = None):
     """One HTTP request pinned to a validated IP.
 
     Tries each validated address in resolver order when the connect
@@ -1123,10 +1153,18 @@ def _pinned_request(session, method: str, url: str, scheme: str, host: str,
         return session.request(method, url, **kwargs) \
             if hasattr(session, "request") else session.get(url, **kwargs)
     last_error: Optional[BaseException] = None
-    for pinned_ip in ips:
+    # Cap the addresses tried and share ONE deadline across all of
+    # them: many resolved IPs must not multiply the total wait.
+    for pinned_ip in ips[:8]:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.exceptions.Timeout(
+                    "Fetch deadline exceeded while connecting.")
+            kwargs["timeout"] = max(0.1, min(float(timeout), remaining))
         clone = _clone_session_for_pinned(
             session, scheme, pinned_ip, host,
-            strip_sensitive=strip_sensitive)
+            strip_sensitive=strip_sensitive, method=method)
         try:
             response = clone.request(method, url, **kwargs)
         except requests.exceptions.SSLError:
@@ -1155,21 +1193,46 @@ def _pinned_request(session, method: str, url: str, scheme: str, host: str,
     raise last_error
 
 
-def _read_capped(response: requests.Response, max_bytes: int) -> None:
+def _read_capped(response: requests.Response, max_bytes: int,
+                 deadline: Optional[float] = None) -> None:
     """Read at most ``max_bytes`` of a streamed body into the response.
 
     After this call ``response.content`` / ``response.text`` return the
     capped body, and ``response.isf_body_truncated`` says whether the
-    server sent more. Falls back to slicing ``response.content`` for
-    test-double responses that have no ``raw`` stream.
+    server sent more. The body is read in chunks against the shared
+    fetch ``deadline``: a slow-drip server (one byte just inside the
+    socket timeout, forever) hits the deadline and raises
+    ``requests.exceptions.Timeout`` instead of holding the tool.
+    Falls back to slicing ``response.content`` for test-double
+    responses that have no ``raw`` stream.
     """
     truncated = False
     raw = getattr(response, "raw", None)
     if raw is not None:
+        chunks = []
+        total = 0
         try:
-            data = raw.read(max_bytes + 1, decode_content=True) or b""
+            while total <= max_bytes:
+                if deadline is not None and \
+                        time.monotonic() >= deadline:
+                    raise requests.exceptions.Timeout(
+                        "Fetch deadline exceeded while reading "
+                        "the response body.")
+                want = min(65536, max_bytes + 1 - total)
+                chunk = raw.read(want, decode_content=True) or b""
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            data = b"".join(chunks)
             truncated = len(data) > max_bytes
             response._content = data[:max_bytes]
+        except requests.exceptions.Timeout:
+            try:
+                response.close()
+            except Exception:
+                pass
+            raise
         except Exception:
             truncated = False
             try:
@@ -1214,11 +1277,21 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
                   headers: Optional[dict], allow_private: bool,
                   follow_redirects: bool, data=None, json_body=None,
                   params=None, scope=None) -> requests.Response:
-    """Shared pinned transport behind ``safe_fetch`` / ``safe_post``."""
+    """Shared pinned transport behind ``safe_fetch`` / ``safe_post``.
+
+    One total deadline (``2 * timeout``) covers DNS, every
+    redirect hop, every pinned address tried and the body read,
+    so no combination of slow DNS, many IPs, redirect chains or
+    a slow-drip body can hold the caller beyond it (beyond one
+    in-flight socket operation, itself capped by the remaining
+    time).
+    """
+    budget = max(1.0, float(timeout)) * 2
+    deadline = time.monotonic() + budget
     _enforce_scope_url(url, scope)
     current, scheme, host, port, ips = _resolve_and_validate(
-        url, allow_private=allow_private)
-    deadline = time.monotonic() + max(1, timeout) * 2
+        url, allow_private=allow_private,
+        dns_timeout=max(0.1, min(5.0, deadline - time.monotonic())))
     max_redirects = max(0, max_redirects)
     hops = 0
     chain: list[dict[str, object]] = []  # one {"url", "status"} per hop
@@ -1230,7 +1303,7 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
             raise requests.exceptions.Timeout(
                 "Fetch deadline exceeded ({}s total).".format(timeout * 2)
             )
-        hop_timeout = max(1, min(timeout, int(remaining) or 1))
+        hop_timeout = max(0.1, min(float(timeout), remaining))
         response = _pinned_request(
             session, method, current, scheme, host, port, ips,
             timeout=hop_timeout, headers=headers,
@@ -1238,6 +1311,7 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
             json_body=json_body if hops == 0 else None,
             params=params if hops == 0 else None,
             strip_sensitive=strip_sensitive,
+            deadline=deadline,
         )
         chain.append({"url": current, "status": response.status_code})
         location = response.headers.get("Location") if response.headers else None
@@ -1270,7 +1344,10 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
                 next_url, next_scheme, next_host, next_port, next_ips = (
                     _resolve_and_validate(
                         urljoin(current, location),
-                        allow_private=allow_private))
+                        allow_private=allow_private,
+                        dns_timeout=max(
+                            0.1, min(5.0,
+                                     deadline - time.monotonic()))))
             except DNSResolutionError:
                 _close_pinned_response(response)
                 raise
@@ -1298,7 +1375,11 @@ def _safe_request(session, method: str, url: str, *, timeout: int,
                 method = "GET"
             _close_pinned_response(response)
             continue
-        _read_capped(response, max_bytes)
+        try:
+            _read_capped(response, max_bytes, deadline=deadline)
+        except requests.exceptions.Timeout:
+            _close_pinned_clone(response)
+            raise
         _close_pinned_clone(response)
         response.isf_redirect_chain = chain
         return response
@@ -1372,6 +1453,32 @@ def safe_post(
         session, "POST", url, timeout=timeout, max_redirects=0,
         max_bytes=max_bytes, headers=headers, allow_private=allow_private,
         follow_redirects=False, data=data, json_body=json_body, scope=scope)
+
+
+def safe_options(
+    session: requests.Session,
+    url: str,
+    *,
+    timeout: int = 10,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    headers: Optional[dict] = None,
+    allow_private: bool = False,
+    follow_redirects: bool = False,
+    scope=None,
+) -> requests.Response:
+    """OPTIONS with the same SSRF validation and connection pinning.
+
+    Used for CORS preflight probes. Redirects are not followed by
+    default: a browser treats a redirect answer to a preflight as a
+    failed preflight, so the redirect response itself is the
+    evidence. TLS verification stays on, exactly as in
+    ``safe_fetch``.
+    """
+    return _safe_request(
+        session, "OPTIONS", url, timeout=timeout,
+        max_redirects=MAX_REDIRECTS if follow_redirects else 0,
+        max_bytes=max_bytes, headers=headers, allow_private=allow_private,
+        follow_redirects=follow_redirects, scope=scope)
 
 
 def is_valid_ipv4(ip: str) -> bool:

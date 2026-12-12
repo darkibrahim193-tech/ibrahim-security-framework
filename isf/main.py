@@ -515,6 +515,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Port-scan: banner read timeout in seconds (default 2.0)")
     parser.add_argument("--wordlist", metavar="FILE",
                         help="Subdomain finder: custom wordlist file")
+    parser.add_argument("--expected-origin", metavar="ORIGIN", default=None,
+                        help="cors-check: expected/trusted origin to "
+                             "verify, e.g. https://app.example.com")
     parser.add_argument("--http-check", action="store_true",
                         help="Subdomain finder: probe HTTP/HTTPS reachability (active check)")
     parser.add_argument("--file", metavar="FILE",
@@ -539,6 +542,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="SQLi/XSS checker: max parameters to test (1-20, default 4)")
     parser.add_argument("--max-requests", metavar="N", type=int,
                         help="SQLi/XSS checker: max requests per scan (default 60)")
+    parser.add_argument("--probe-post-forms", action="store_true",
+                        help="SQLi/XSS checker: also probe discovered POST "
+                             "forms and JSON inputs (default is GET / "
+                             "query-parameter probing only; login, "
+                             "payment, delete and other state-changing "
+                             "or hidden-field-heavy forms are always "
+                             "skipped and reported)")
     parser.add_argument("--advanced-web", action="store_true",
                         help="Advanced web checks inside existing tools: "
                              "vuln-scan adds API security + CSRF analysis; "
@@ -671,7 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="osint-export: output file (single "
                              "format) or folder")
     parser.add_argument("--port", metavar="N", type=int, default=None,
-                        help="ssl-discovery/osint-report: TLS port "
+                        help="ssl-info/ssl-discovery/osint-report: TLS port "
                              "(default 443)")
     parser.add_argument("--no-update-check", action="store_true",
                         help="Skip the update check in menu mode")
@@ -756,6 +766,7 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "banner": args.banner,
         "wordlist": args.wordlist,
         "http_check": args.http_check,
+        "expected_origin": getattr(args, "expected_origin", None),
         "hash": args.hash_value,
         "token": args.token,
         "text": args.text,
@@ -772,6 +783,7 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "max_params": args.max_params,
         "max_requests": args.max_requests,
         "advanced_web": getattr(args, "advanced_web", False),
+        "probe_post_forms": getattr(args, "probe_post_forms", False),
         "idor_url": getattr(args, "idor_url", None),
         "account_a": getattr(args, "account_a", None),
         "account_b": getattr(args, "account_b", None),

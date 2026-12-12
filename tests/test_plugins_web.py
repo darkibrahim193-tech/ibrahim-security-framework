@@ -10,14 +10,15 @@ import json
 import socket
 import ssl
 
-import pytest
 import requests
 
+from isf.core.dns_engine import DnsResult
 from isf.core.report import render_json, render_txt
 from isf.core.utils import SSRFBlockedError
 from isf.plugins.web import (
     MAX_WORDLIST_WORDS,
     SUBDOMAIN_STATE_FAILED,
+    SUBDOMAIN_STATE_NOT_CHECKED,
     SUBDOMAIN_STATE_HTTP,
     SUBDOMAIN_STATE_HTTPS,
     SUBDOMAIN_STATE_RESOLVED,
@@ -41,6 +42,16 @@ from isf.plugins.web import (
     run_url_scan,
 )
 from tests.conftest import FakeResponse, make_ctx
+
+
+def _engine_fake(resolve):
+    """Adapt a host->ips fake to the DNS-engine query seam."""
+    def fake_query(host, rtype, timeout=5.0):
+        ips = resolve(host, timeout=timeout)
+        values = [ip for ip in ips if (":" in ip) == (rtype == "AAAA")]
+        return DnsResult(host, rtype,
+                         "SUCCESS" if values else "NO_DATA", values)
+    return fake_query
 
 
 # --- URL Scanner ------------------------------------------------------------
@@ -644,7 +655,7 @@ def test_subdomain_finder_crtsh_and_wordlist(monkeypatch):
             return ["93.184.216.35"]
         return []
 
-    monkeypatch.setattr("isf.plugins.web.resolve_hostname", fake_resolve)
+    monkeypatch.setattr("isf.plugins.web._query_dns", _engine_fake(fake_resolve))
     monkeypatch.setattr("isf.plugins.web._cname_lookup", lambda host, timeout=5.0: [])
     ctx = make_ctx(target="example.com")
     result = run_subdomain_finder(ctx)
@@ -670,7 +681,8 @@ def test_subdomain_finder_wordlist_cap(tmp_path, monkeypatch):
         "isf.plugins.web.safe_fetch",
         lambda session, url, **kw: FakeResponse(text="[]", url=url),
     )
-    monkeypatch.setattr("isf.plugins.web.resolve_hostname", lambda host, timeout=5.0: [])
+    monkeypatch.setattr("isf.plugins.web._query_dns",
+                        _engine_fake(lambda host, timeout=5.0: []))
     monkeypatch.setattr("isf.plugins.web._cname_lookup", lambda host, timeout=5.0: [])
     ctx = make_ctx(target="example.com", options={"wordlist": str(wordlist)})
     result = run_subdomain_finder(ctx)
@@ -688,8 +700,9 @@ def test_subdomain_finder_crtsh_blocked_continues(monkeypatch):
 
     monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
     monkeypatch.setattr(
-        "isf.plugins.web.resolve_hostname",
-        lambda host, timeout=5.0: ["93.184.216.34"] if host == "www.example.com" else [],
+        "isf.plugins.web._query_dns",
+        _engine_fake(lambda host, timeout=5.0:
+                     ["93.184.216.34"] if host == "www.example.com" else []),
     )
     monkeypatch.setattr("isf.plugins.web._cname_lookup", lambda host, timeout=5.0: [])
     ctx = make_ctx(target="example.com")
@@ -717,7 +730,7 @@ def _run_subdomain(monkeypatch, target="example.com", crtsh_names=None,
             return []
         return list((dns_map or {}).get(host, []))
 
-    monkeypatch.setattr("isf.plugins.web.resolve_hostname", fake_resolve)
+    monkeypatch.setattr("isf.plugins.web._query_dns", _engine_fake(fake_resolve))
     monkeypatch.setattr(
         "isf.plugins.web._cname_lookup",
         lambda host, timeout=5.0: list((cname_map or {}).get(host, [])),
@@ -884,7 +897,7 @@ def test_subdomain_finder_wildcard_excluded(monkeypatch):
             return ["93.184.216.35"]
         return []
 
-    monkeypatch.setattr("isf.plugins.web.resolve_hostname", fake_resolve)
+    monkeypatch.setattr("isf.plugins.web._query_dns", _engine_fake(fake_resolve))
     monkeypatch.setattr("isf.plugins.web._cname_lookup", lambda host, timeout=5.0: [])
     ctx = make_ctx(target="example.com")
     result = run_subdomain_finder(ctx)
@@ -964,14 +977,14 @@ def test_subdomain_finder_resolver_error_does_not_kill_run(monkeypatch):
                         lambda s, url, **kw: FakeResponse(
                             text=json.dumps([{"name_value": "api.example.com"}]),
                             url=url))
-    monkeypatch.setattr("isf.plugins.web.resolve_hostname", flaky_resolve)
+    monkeypatch.setattr("isf.plugins.web._query_dns", _engine_fake(flaky_resolve))
     monkeypatch.setattr("isf.plugins.web._cname_lookup", lambda host, timeout=5.0: [])
     ctx = make_ctx(target="example.com")
     result = run_subdomain_finder(ctx)
     assert result is not None
     subs = {row["subdomain"]: row for row in result.rows}
     assert subs["www.example.com"]["state"] == SUBDOMAIN_STATE_RESOLVED
-    assert subs["api.example.com"]["state"] == SUBDOMAIN_STATE_FAILED
+    assert subs["api.example.com"]["state"] == SUBDOMAIN_STATE_NOT_CHECKED
 
 
 # --- SSL Info -----------------------------------------------------------------
@@ -1225,7 +1238,10 @@ def test_ssl_info_unresolvable_domain(monkeypatch):
         lambda host, timeout=5.0: ([], "NXDOMAIN"),
     )
     ctx = make_ctx(target="nonexistent.invalid")
-    assert run_ssl_info(ctx) is None
+    result = run_ssl_info(ctx)
+    assert result is not None
+    assert result.extra["verdict"] == "ERROR"
+    assert result.extra["error"]["category"] == "DNS_FAILURE"
 
 
 def test_ssl_info_connection_refused(monkeypatch):
@@ -1237,12 +1253,16 @@ def test_ssl_info_connection_refused(monkeypatch):
         "isf.core.utils.resolve_hostname_detailed",
         lambda host, timeout=5.0: (["93.184.216.34"], ""),
     )
-    assert run_ssl_info(make_ctx(target="example.com")) is None
+    result = run_ssl_info(make_ctx(target="example.com"))
+    assert result is not None
+    assert result.extra["verdict"] == "ERROR"
+    assert result.extra["error"]["category"] == "CONNECTION_REFUSED"
 
 
-def test_ssl_info_handshake_error_returns_none(monkeypatch):
+def test_ssl_info_handshake_error_returns_error_result(monkeypatch):
     # A non-verification handshake failure (e.g. protocol error) is
-    # not a certificate to inspect, so the tool reports it and stops.
+    # not a certificate to inspect; the tool reports an ERROR
+    # verdict with the per-protocol results instead of crashing.
     cert = _cert("example.com", ("example.com",))
     ctx = _FakeContext(cert, verify_error=ssl.SSLError("handshake failure"))
     monkeypatch.setattr(
@@ -1255,7 +1275,10 @@ def test_ssl_info_handshake_error_returns_none(monkeypatch):
     )
     monkeypatch.setattr(
         "isf.plugins.web.ssl.create_default_context", lambda: ctx)
-    assert run_ssl_info(make_ctx(target="example.com")) is None
+    result = run_ssl_info(make_ctx(target="example.com"))
+    assert result is not None
+    assert result.extra["verdict"] == "ERROR"
+    assert result.extra["error"]["category"] == "TLS_FAILURE"
 
 
 def test_ssl_info_san_truncation_only_in_terminal(monkeypatch):

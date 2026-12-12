@@ -57,7 +57,8 @@ MAX_BODY_BYTES = 64 * 1024
 _ALLOWED_JOB_OPTIONS = {
     "advanced_web", "max_requests", "max_params", "mode", "ports",
     "top100", "top1000", "banner", "text", "hash", "keyword",
-    "length", "http_check", "modules",
+    "length", "http_check", "modules", "probe_post_forms",
+    "expected_origin",
 }
 
 
@@ -114,6 +115,7 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+MAX_HANDLER_THREADS = 32
 MAX_QUEUED_JOBS = 20
 MAX_RETAINED_JOBS = 100
 
@@ -346,7 +348,11 @@ def validate_job_payload(data: Any) -> dict[str, Any]:
 
 class _RateLimiter:
     def __init__(self, per_minute: int):
-        self.limit = max(1, int(per_minute))
+        try:
+            value = int(per_minute)
+        except (TypeError, ValueError, OverflowError):
+            value = 120
+        self.limit = max(1, min(10000, value))
         self._hits: dict[str, list[float]] = {}
         self._lock = threading.Lock()
 
@@ -367,6 +373,43 @@ class _RateLimiter:
                     key: value for key, value in self._hits.items()
                     if value and now - value[-1] < 60.0}
             return True
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard cap on handler threads.
+
+    Beyond ``MAX_HANDLER_THREADS`` concurrent connections, new
+    connections get an immediate 503 instead of spawning
+    unbounded threads (slow-loris / connection-flood bound).
+    """
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def make_server(config: ApiConfig,
@@ -413,8 +456,11 @@ def make_server(config: ApiConfig,
                 presented = header[7:].strip()
             if not presented:
                 presented = (self.headers.get("X-ISF-Token") or "").strip()
+            # Compare as bytes: compare_digest on str raises
+            # TypeError for non-ASCII input, which must be a
+            # clean 401, never a crashed handler.
             return bool(presented) and hmac.compare_digest(
-                presented, token)
+                presented.encode("utf-8"), token.encode("utf-8"))
 
         def _guard(self) -> bool:
             if not limiter.allow(self.client_address[0]):
@@ -545,8 +591,8 @@ def make_server(config: ApiConfig,
         do_DELETE = _method_not_allowed
         do_PATCH = _method_not_allowed
 
-    server = ThreadingHTTPServer((config.host, config.port), Handler)
-    server.daemon_threads = True
+    server = _BoundedThreadingHTTPServer(
+        (config.host, config.port), Handler)
     server.isf_job_store = store  # type: ignore[attr-defined]
     return server
 

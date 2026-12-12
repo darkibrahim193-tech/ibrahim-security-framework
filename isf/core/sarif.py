@@ -10,6 +10,8 @@ labelled as candidates in the result message and properties.
 from __future__ import annotations
 
 import json
+import math
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -56,23 +58,39 @@ def build_sarif(result: Any, findings: list[dict[str, Any]]) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for finding in findings:
         rule_id = _rule_id(finding)
+        clean_cvss = None
+        cvss = finding.get("cvss")
+        if isinstance(cvss, dict) and cvss:
+            try:
+                numeric = float(cvss.get("base_score"))
+            except (TypeError, ValueError):
+                numeric = None
+            if numeric is not None and math.isfinite(numeric) \
+                    and 0.0 <= numeric <= 10.0:
+                clean_cvss = dict(cvss)
+                clean_cvss["base_score"] = numeric
         if rule_id not in rules:
             properties: dict[str, Any] = {
                 "tags": ["security", str(finding.get("finding_type"))],
             }
-            if finding.get("cwe"):
-                properties["cwe"] = finding["cwe"]
+            cwe_text = str(finding.get("cwe") or "")
+            if cwe_text:
+                properties["cwe"] = cwe_text
                 properties["cwe_name"] = finding.get("cwe_name")
                 properties["cwe_url"] = finding.get("cwe_url")
-                properties["tags"].append(
-                    "external/cwe/{}".format(
-                        finding["cwe"].split("-")[1]))
-            cvss = finding.get("cvss")
-            if cvss:
-                properties["cvss"] = cvss
+                # Only a well-formed CWE-<number> earns the
+                # external/cwe tag; a malformed value is kept as
+                # data and must never crash the export.
+                match = re.fullmatch(r"CWE-(\d+)", cwe_text.strip(),
+                                     re.IGNORECASE)
+                if match:
+                    properties["tags"].append(
+                        "external/cwe/{}".format(match.group(1)))
+            if clean_cvss is not None:
+                properties["cvss"] = clean_cvss
                 # GitHub code scanning reads security-severity.
                 properties["security-severity"] = "{:.1f}".format(
-                    float(cvss["base_score"]))
+                    clean_cvss["base_score"])
             help_text = finding.get("remediation") or finding.get("title")
             rules[rule_id] = {
                 "id": rule_id,
@@ -112,8 +130,9 @@ def build_sarif(result: Any, findings: list[dict[str, Any]]) -> dict[str, Any]:
                 "status": status,
                 "candidate": candidate,
                 "confidence": finding.get("confidence"),
-                "cwe": finding.get("cwe"),
-                "cvss": finding.get("cvss"),
+                "cwe": (str(finding["cwe"])
+                        if finding.get("cwe") else None),
+                "cvss": clean_cvss,
                 "evidence_sha256": finding.get("evidence_sha256"),
                 "remediation": finding.get("remediation"),
             },
@@ -148,4 +167,5 @@ def render_sarif(result: Any, findings: list[dict[str, Any]]) -> str:
     # Final redaction pass over the whole log (titles, messages,
     # remediation, locations) as defence in depth.
     return json.dumps(redact_value(build_sarif(result, findings)),
-                      indent=2, ensure_ascii=False, default=str) + "\n"
+                      indent=2, ensure_ascii=False, default=str,
+                      allow_nan=False) + "\n"

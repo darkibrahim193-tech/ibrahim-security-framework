@@ -27,8 +27,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import mmap
 import struct
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -37,6 +39,10 @@ MAX_SIGNING_BLOCK_BYTES = 64 * 1024 * 1024
 MAX_CERT_BYTES = 1024 * 1024
 MAX_SIGNERS = 32
 MAX_MANIFEST_BYTES = 20 * 1024 * 1024
+MAX_PKCS7_BYTES = 10 * 1024 * 1024
+MAX_APK_ENTRIES = 100_000
+MAX_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+_WEAK_DIGESTS = {"md5", "sha1"}
 _CHUNK = 1024 * 1024
 
 _V2_ID = 0x7109871A
@@ -748,7 +754,32 @@ def _parse_signer_info(node: _Node) -> dict[str, Any]:
     }
 
 
-def _verify_v1(zf: zipfile.ZipFile, names: list[str]) -> dict[str, Any]:
+def _read_entry_capped(zf: zipfile.ZipFile, info: zipfile.ZipInfo,
+                       cap: int, label: str) -> bytes:
+    """Stream one entry into memory under a hard cap.
+
+    The declared uncompressed size is checked before any read, and
+    the cap is enforced again while streaming, so a lying header
+    or a highly compressible entry never allocates past ``cap``.
+    """
+    if info.file_size > cap:
+        raise SignatureError("{} exceeds the size cap".format(label))
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info) as handle:
+        while True:
+            chunk = handle.read(min(_CHUNK, cap + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise SignatureError("{} exceeds the size cap".format(label))
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _verify_v1(zf: zipfile.ZipFile, names: list[str],
+               infos: Optional[list[zipfile.ZipInfo]] = None) -> dict[str, Any]:
     result: dict[str, Any] = {"present": False, "status": "ABSENT",
                               "reason": "", "signers": []}
     sf_names = [n for n in names
@@ -756,6 +787,14 @@ def _verify_v1(zf: zipfile.ZipFile, names: list[str]) -> dict[str, Any]:
     if "META-INF/MANIFEST.MF" not in names or not sf_names:
         return result
     result["present"] = True
+    infos = infos if infos is not None else zf.infolist()
+    by_name: dict[str, zipfile.ZipInfo] = {}
+    duplicate = None
+    for info in infos:
+        if info.filename in by_name:
+            duplicate = info.filename
+            break
+        by_name[info.filename] = info
 
     def fail(reason: str) -> dict[str, Any]:
         result["status"] = "FAILED"
@@ -763,15 +802,26 @@ def _verify_v1(zf: zipfile.ZipFile, names: list[str]) -> dict[str, Any]:
         return result
 
     try:
-        manifest_data = zf.read("META-INF/MANIFEST.MF")
-        if len(manifest_data) > MAX_MANIFEST_BYTES:
-            return fail("MANIFEST.MF exceeds the size cap")
+        if duplicate is not None:
+            return fail("duplicate ZIP entry: {}".format(duplicate))
+        if len(infos) > MAX_APK_ENTRIES:
+            return fail("APK entry count exceeds the cap")
+        if sum(info.file_size for info in infos) > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            return fail("APK uncompressed size exceeds the cap")
+        weak_digests: set[str] = set()
+        total_hashed = 0
+        manifest_data = _read_entry_capped(
+            zf, by_name["META-INF/MANIFEST.MF"],
+            MAX_MANIFEST_BYTES, "MANIFEST.MF")
         sections = _manifest_sections(manifest_data)
         if not sections:
             return fail("MANIFEST.MF has no sections")
         entry_sections = {}
         for raw, attrs in sections[1:]:
             if "name" in attrs:
+                if attrs["name"] in entry_sections:
+                    return fail("duplicate MANIFEST.MF section: {}".format(
+                        attrs["name"]))
                 entry_sections[attrs["name"]] = (raw, attrs)
         # 1. Every manifest-listed entry must exist and digest-match.
         for entry_name, (_raw, attrs) in entry_sections.items():
@@ -779,13 +829,22 @@ def _verify_v1(zf: zipfile.ZipFile, names: list[str]) -> dict[str, Any]:
             if found is None:
                 return fail("no digest for entry {}".format(entry_name))
             hash_name, expected = found
-            try:
-                info = zf.getinfo(entry_name)
-            except KeyError:
+            if hash_name in _WEAK_DIGESTS:
+                weak_digests.add(hash_name)
+            info = by_name.get(entry_name)
+            if info is None:
                 return fail("manifest entry missing from APK: {}".format(entry_name))
+            if info.file_size > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                return fail("entry exceeds the size cap: {}".format(entry_name))
             digest = hashlib.new(hash_name)
+            entry_total = 0
             with zf.open(info) as handle:
                 for chunk in iter(lambda: handle.read(_CHUNK), b""):
+                    entry_total += len(chunk)
+                    total_hashed += len(chunk)
+                    if (entry_total > MAX_TOTAL_UNCOMPRESSED_BYTES
+                            or total_hashed > MAX_TOTAL_UNCOMPRESSED_BYTES):
+                        return fail("APK uncompressed size exceeds the cap")
                     digest.update(chunk)
             if not hmac.compare_digest(digest.digest(), expected):
                 return fail("entry digest mismatch: {}".format(entry_name))
@@ -812,9 +871,8 @@ def _verify_v1(zf: zipfile.ZipFile, names: list[str]) -> dict[str, Any]:
                  if base + ext in names), None)
             if pkcs7_name is None:
                 return fail("signature block missing for {}".format(sf_name))
-            sf_data = zf.read(sf_name)
-            if len(sf_data) > MAX_MANIFEST_BYTES:
-                return fail("{} exceeds the size cap".format(sf_name))
+            sf_data = _read_entry_capped(
+                zf, by_name[sf_name], MAX_MANIFEST_BYTES, sf_name)
             sf_sections = _manifest_sections(sf_data)
             if not sf_sections:
                 return fail("{} has no sections".format(sf_name))
@@ -822,32 +880,45 @@ def _verify_v1(zf: zipfile.ZipFile, names: list[str]) -> dict[str, Any]:
             whole = _digest_attr(main_attrs, "-manifest")
             if whole is not None:
                 hash_name, expected = whole
+                if hash_name in _WEAK_DIGESTS:
+                    weak_digests.add(hash_name)
                 if not hmac.compare_digest(
                         hashlib.new(hash_name, manifest_data).digest(), expected):
                     return fail("digest-of-manifest mismatch in {}".format(sf_name))
             main_only = _digest_attr(main_attrs, "-manifest-main-attributes")
             if main_only is not None:
                 hash_name, expected = main_only
+                if hash_name in _WEAK_DIGESTS:
+                    weak_digests.add(hash_name)
                 if not hmac.compare_digest(
                         hashlib.new(hash_name, sections[0][0]).digest(), expected):
                     return fail("manifest main-attributes digest mismatch")
+            seen_sf_sections: set[str] = set()
             for _raw, attrs in sf_sections[1:]:
                 entry_name = attrs.get("name")
+                if entry_name in seen_sf_sections:
+                    return fail("duplicate .SF section: {}".format(entry_name))
+                seen_sf_sections.add(entry_name)
                 if not entry_name or entry_name not in entry_sections:
                     return fail(".SF section for unknown entry: {}".format(entry_name))
                 found = _digest_attr(attrs)
                 if found is None:
                     return fail("no section digest for {}".format(entry_name))
                 hash_name, expected = found
+                if hash_name in _WEAK_DIGESTS:
+                    weak_digests.add(hash_name)
                 section_raw = entry_sections[entry_name][0]
                 if not hmac.compare_digest(
                         hashlib.new(hash_name, section_raw).digest(), expected):
                     return fail("manifest section digest mismatch: {}".format(entry_name))
-            certs, signer_infos = _parse_pkcs7(zf.read(pkcs7_name))
+            certs, signer_infos = _parse_pkcs7(_read_entry_capped(
+                zf, by_name[pkcs7_name], MAX_PKCS7_BYTES, pkcs7_name))
             if not certs:
                 return fail("no signer certificate in {}".format(pkcs7_name))
             for info in signer_infos:
                 hash_name = _HASH_OIDS.get(info["digest_oid"])
+                if hash_name in _WEAK_DIGESTS:
+                    weak_digests.add(hash_name)
                 if hash_name is None:
                     return fail("unsupported digest algorithm {}".format(info["digest_oid"]))
                 cert = certs[0]
@@ -886,13 +957,24 @@ def _verify_v1(zf: zipfile.ZipFile, names: list[str]) -> dict[str, Any]:
                     return fail("PKCS#7 signature check failed for {}".format(sf_name))
                 all_signers.append(cert)
         result["signers"] = [_public_cert(c) for c in all_signers]
+        if weak_digests:
+            # Every check passed, but a digest this verdict relies
+            # on is MD5/SHA-1 only: report a distinct WEAK verdict,
+            # never VERIFIED.
+            result["status"] = "WEAK"
+            result["reason"] = (
+                "signature checks passed relying on weak digest(s) "
+                "({}); not reported as verified".format(
+                    ", ".join(sorted(weak_digests)).upper()))
+            return result
         result["status"] = "VERIFIED"
         result["reason"] = ("{} entries digest-checked, PKCS#7 signature "
                             "verified".format(len(entry_sections)))
         return result
     except SignatureError as exc:
         return fail(str(exc))
-    except (KeyError, RuntimeError, zipfile.BadZipFile) as exc:
+    except (KeyError, RuntimeError, zipfile.BadZipFile, zlib.error,
+            EOFError, OSError, NotImplementedError) as exc:
         return fail("unreadable signature data: {}".format(exc))
 
 
@@ -941,7 +1023,7 @@ def _signing_block(data: bytes, cd_offset: int) -> Optional[tuple[int, dict[int,
         if pair_len < 4 or pos + 8 + pair_len > end:
             raise SignatureError("signing block pair length out of bounds")
         pair_id = struct.unpack_from("<I", data, pos + 8)[0]
-        pairs[pair_id] = data[pos + 12:pos + 8 + pair_len]
+        pairs[pair_id] = bytes(data[pos + 12:pos + 8 + pair_len])
         pos += 8 + pair_len
     if pos != end:
         raise SignatureError("signing block pairs do not fill the block")
@@ -1019,7 +1101,9 @@ def _content_digest(data: bytes, block_start: int, cd_offset: int,
     """Chunked content digest exactly as the v2/v3 spec defines."""
     eocd = bytearray(data[eocd_offset:])
     struct.pack_into("<I", eocd, 16, block_start)
-    sections = (data[:block_start], data[cd_offset:eocd_offset], bytes(eocd))
+    view = memoryview(data)
+    sections = (view[:block_start], view[cd_offset:eocd_offset],
+                memoryview(bytes(eocd)))
     chunk_digests = []
     for section in sections:
         for offset in range(0, len(section), _CHUNK) or [0]:
@@ -1197,8 +1281,9 @@ def verify_apk_signature(apk_path: str | Path) -> dict[str, Any]:
     Returns a dict with per-scheme results (``v1``, ``v2``, ``v3``,
     ``v3_1``), the deduplicated signer certificates, and an overall
     ``status`` of ``VERIFIED`` (signed, and every scheme present
-    passed), ``FAILED`` (a present scheme failed a check) or
-    ``UNSIGNED``.  Malformed signature data yields ``FAILED`` with a
+    passed with strong digests), ``WEAK`` (checks passed relying
+    on MD5/SHA-1 digests), ``FAILED`` (a present scheme failed a
+    check) or ``UNSIGNED``.  Malformed signature data yields ``FAILED`` with a
     reason rather than an exception; a missing file raises
     ``FileNotFoundError``.
     """
@@ -1209,7 +1294,6 @@ def verify_apk_signature(apk_path: str | Path) -> dict[str, Any]:
     # whole file is read into memory (Phase 6 audit).
     if path.stat().st_size > 500 * 1024 * 1024:
         raise ValueError("APK file exceeds the 500 MB limit: {}".format(path))
-    data = path.read_bytes()
     schemes: dict[str, dict[str, Any]] = {
         name: {"present": False, "status": "ABSENT", "reason": "",
                "signers": []}
@@ -1217,28 +1301,43 @@ def verify_apk_signature(apk_path: str | Path) -> dict[str, Any]:
     }
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            schemes["v1"] = _verify_v1(zf, zf.namelist())
-    except zipfile.BadZipFile:
+            infos = zf.infolist()
+            schemes["v1"] = _verify_v1(zf, zf.namelist(), infos)
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError,
+            RuntimeError, NotImplementedError):
         for scheme in schemes.values():
             scheme.update(present=False, status="FAILED",
                           reason="not a valid ZIP/APK file")
         return {"signed": False, "status": "FAILED", "schemes": schemes,
                 "signers": [], "signer_count": 0, "signer_history": []}
+    # Memory-map instead of reading the whole APK (up to the
+    # 500 MB cap) into RAM for the signing-block checks.
     try:
-        eocd_offset, cd_offset = _find_eocd(data)
-        block = _signing_block(data, cd_offset)
-    except SignatureError as exc:
+        with open(path, "rb") as handle:
+            with mmap.mmap(handle.fileno(), 0,
+                           access=mmap.ACCESS_READ) as data:
+                try:
+                    eocd_offset, cd_offset = _find_eocd(data)
+                    block = _signing_block(data, cd_offset)
+                except SignatureError as exc:
+                    for name in ("v2", "v3", "v3_1"):
+                        schemes[name].update(present=True, status="FAILED",
+                                             reason=str(exc))
+                    block = None
+                if block is not None:
+                    block_start, pairs = block
+                    for name, pair_id in (("v2", _V2_ID), ("v3", _V3_ID),
+                                          ("v3_1", _V31_ID)):
+                        if pair_id in pairs:
+                            schemes[name] = _verify_block_scheme(
+                                data, block_start, cd_offset, eocd_offset,
+                                pairs[pair_id],
+                                "v2" if name == "v2" else "v3")
+    except (OSError, ValueError) as exc:
         for name in ("v2", "v3", "v3_1"):
-            schemes[name].update(present=True, status="FAILED", reason=str(exc))
-        block = None
-    if block is not None:
-        block_start, pairs = block
-        for name, pair_id in (("v2", _V2_ID), ("v3", _V3_ID),
-                              ("v3_1", _V31_ID)):
-            if pair_id in pairs:
-                schemes[name] = _verify_block_scheme(
-                    data, block_start, cd_offset, eocd_offset,
-                    pairs[pair_id], "v2" if name == "v2" else "v3")
+            if schemes[name]["status"] == "ABSENT":
+                schemes[name].update(present=True, status="FAILED",
+                                     reason="unreadable APK data: {}".format(exc))
     present = [s for s in schemes.values() if s["present"]]
     signers: list[dict[str, Any]] = []
     seen = set()
@@ -1251,8 +1350,11 @@ def verify_apk_signature(apk_path: str | Path) -> dict[str, Any]:
         status = "UNSIGNED"
     elif all(s["status"] == "VERIFIED" for s in present):
         status = "VERIFIED"
-    else:
+    elif any(s["status"] == "FAILED" for s in present):
         status = "FAILED"
+    else:
+        # Present schemes passed only with weak digests (WEAK).
+        status = "WEAK"
     # Signer history (proof of rotation) aggregated across schemes.
     history: list[dict[str, Any]] = []
     history_seen = set()

@@ -26,7 +26,8 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from isf.android import adb_audit, apk_analyze, c2_ioc, device_audit, forensic_log, net_monitor, quarantine, rat_detect
+from isf.android import INCONCLUSIVE, adb_audit, apk_analyze, c2_ioc, device_audit, forensic_log, net_monitor, quarantine, rat_detect
+from isf.android import parse_bool_strict
 from isf.core.report import ToolResult
 from isf.core.utils import escape_markup
 from isf.plugins import Plugin, ToolContext
@@ -76,6 +77,20 @@ def _label_rows(pairs: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"label": label, "value": value} for label, value in pairs]
 
 
+def _inconclusive(tool: str, name: str, target: str,
+                  reason: str) -> ToolResult:
+    """Classify bad input as INCONCLUSIVE, never as a clean result."""
+    rows = _label_rows([
+        ("Verdict", INCONCLUSIVE),
+        ("Reason", reason),
+    ])
+    return ToolResult(
+        tool, name, target, rows,
+        "{} inconclusive: {}".format(name, reason),
+        {"score": 0, "verdict": INCONCLUSIVE, "grade": INCONCLUSIVE,
+         "incomplete": True})
+
+
 # ---------------------------------------------------------------------------
 # 1. Android RAT Detection Engine
 # ---------------------------------------------------------------------------
@@ -96,11 +111,15 @@ def run_rat_detect(ctx: ToolContext) -> Optional[ToolResult]:
         manifest.get("activities", []) + manifest.get("services", [])
         + manifest.get("receivers", []) + manifest.get("providers", [])
     )
-    result = rat_detect.analyze_rat_indicators(
-        permissions=manifest.get("permissions", []),
-        components=components,
-        package_name=manifest.get("package", ""),
-    )
+    try:
+        result = rat_detect.analyze_rat_indicators(
+            permissions=manifest.get("permissions", []),
+            components=components,
+            package_name=manifest.get("package", ""),
+        )
+    except (ValueError, TypeError) as exc:
+        return _inconclusive("rat-detect", "Android RAT Detection",
+                             apk_path, str(exc))
     rows = _label_rows([
         ("APK", apk["file_name"]),
         ("Package", manifest.get("package", "(unknown)")),
@@ -165,7 +184,7 @@ def run_apk_analyze(ctx: ToolContext) -> Optional[ToolResult]:
         ("APK", apk["file_name"]),
         ("Size", "{} bytes".format(apk["size_bytes"])),
         ("SHA-256", apk["sha256"]),
-        ("ZIP integrity", "OK" if apk["zip_ok"] else "FAILED"),
+        ("ZIP structure", "OK" if apk["zip_ok"] else "FAILED"),
         ("Package", manifest.get("package", "(unknown)")),
         ("Version", "{} ({})".format(manifest.get("version_name") or "-", manifest.get("version_code") if manifest.get("version_code") is not None else "-")),
         ("SDK", "min {} / target {}".format(manifest.get("min_sdk") or "-", manifest.get("target_sdk") or "-")),
@@ -238,8 +257,9 @@ def run_net_monitor(ctx: ToolContext) -> Optional[ToolResult]:
             result = net_monitor.analyze_connections([source])
             target = source
     except (FileNotFoundError, ValueError, TypeError) as exc:
-        ctx.console.print("[red][!] Network analysis failed: {}[/red]".format(escape_markup(exc)))
-        return None
+        return _inconclusive("net-monitor",
+                             "Android Network Threat Monitor",
+                             source, str(exc))
     rows = _label_rows([
         ("Input", target),
         ("Connections checked", str(result["total"])),
@@ -292,7 +312,9 @@ def run_c2_ioc(ctx: ToolContext) -> Optional[ToolResult]:
                 data = json.loads(text)
                 if not isinstance(data, list):
                     raise ValueError("Observables JSON must be a list")
-                observables = [str(item) for item in data]
+                if not all(isinstance(item, str) for item in data):
+                    raise ValueError("Observables JSON must be a list of strings")
+                observables = list(data)
             else:
                 observables = [line.strip() for line in text.splitlines() if line.strip()]
         else:
@@ -303,11 +325,17 @@ def run_c2_ioc(ctx: ToolContext) -> Optional[ToolResult]:
     if not observables:
         ctx.console.print("[red][!] No observables to check.[/red]")
         return None
-    result = c2_ioc.match_indicators(observables, rules)
+    try:
+        result = c2_ioc.match_indicators(observables, rules)
+    except (ValueError, TypeError) as exc:
+        return _inconclusive("c2-ioc", "C2 Indicator Intelligence",
+                             source, str(exc))
     rows = _label_rows([
         ("Observables checked", str(result["total"])),
         ("Matched", str(result["matched"])),
         ("Risk score", "{}/100".format(result["score"])),
+        ("Verdict", result.get("verdict", INCONCLUSIVE)),
+        ("Parse errors", str(result.get("errors", 0))),
         ("Rules loaded", "domains={}, ips={}, hashes={}, ports={}, url_patterns={}".format(
             len(rules["domains"]), len(rules["ips"]), len(rules["hashes"]),
             len(rules["ports"]), len(rules["url_patterns"]))),
@@ -366,7 +394,7 @@ def _run_adb_audit(ctx: ToolContext) -> Optional[ToolResult]:
                 serial = devices[int(pick) - 1]["serial"]
         confirmed = True
     else:
-        confirmed = bool(ctx.options.get("authorize"))
+        confirmed = parse_bool_strict(ctx.options.get("authorize")) is True
         if not confirmed:
             ctx.console.print(
                 "[red][!] ADB audit needs --authorize to confirm the "

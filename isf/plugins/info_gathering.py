@@ -46,6 +46,12 @@ try:
 except ImportError:  # dnspython is optional at runtime
     dns = None
 
+from isf.core.dns_engine import (
+    normalize_status as _normalize_dns_status,
+    overall_status as _dns_overall_status,
+    query_dns as _query_dns,
+    reverse_name as _reverse_name,
+)
 from isf.core.evidence import redact_text
 from isf.core.report import ToolResult, make_finding, render_html, render_json
 from isf.core.utils import (
@@ -64,21 +70,21 @@ from isf.core.utils import (
     validate_host,
 )
 from isf.plugins import Plugin, ToolContext
-from isf.plugins.network import make_resolver, parse_dmarc_record, parse_spf_record
-from isf.plugins.new_tools import (
-    WHOIS_TLD_SERVERS,
-    _valid_whois_server,
-    _whois_query,
-    parse_whois,
-)
+from isf.plugins.network import parse_dmarc_record, parse_spf_record
+from isf.plugins.new_tools import parse_whois, whois_lookup
 from isf.plugins.web import (
     SUBDOMAIN_WORDS,
     _cert_date_status,
-    _decode_peer_cert,
+    _legacy_tls_probe,
     _match_hostname,
     _parse_cert_dates,
+    _pinned_tls_connect as _shared_pinned_tls_connect,
     _query_crtsh,
     _san_dns_names,
+    analyze_cipher,
+    fetch_tls_certificate,
+    parse_certificate_der,
+    parse_tls_target,
 )
 
 CATEGORY = "Advanced Information Gathering"
@@ -112,39 +118,63 @@ def _clean_text(value, limit: int = 500) -> str:
 # Shared DNS seam (mocked in tests; scope-checked before the resolver)
 # ---------------------------------------------------------------------------
 
+class _DnsQueryResult(tuple):
+    """``(values, status)`` plus the engine metadata for that call.
+
+    Metadata travels with the result object instead of a module
+    global, so concurrent runs can never read each other's query
+    metadata and nothing is retained after the call.
+    """
+
+    def __new__(cls, values, status, meta=None):
+        self = super().__new__(cls, (values, status))
+        self.meta = meta
+        return self
+
+
 def _dns_query(name: str, rtype: str, timeout: float = 5.0):
     """One DNS query; returns ``(values, status)`` and never raises
     for ordinary DNS outcomes.
 
-    ``status`` is ``ok``, ``no-data``, ``nxdomain``,
-    ``scope-blocked``, ``unavailable`` (dnspython missing) or
-    ``error: ...``. The name is scope-checked first, so an
-    out-of-scope name is refused before the resolver is touched.
+    ``status`` is ``ok``, ``no-data`` or ``nxdomain`` when the query
+    was answered, ``scope-blocked`` when the declared scope refuses
+    the name (checked before the resolver is touched), or
+    ``error: TIMEOUT`` / ``error: SERVFAIL`` / ``error: REFUSED`` /
+    ``error: NETWORK_ERROR`` / ``error: UNKNOWN`` for a classified
+    failure. Queries run through the shared DNS engine: system
+    nameservers first, public fallback resolvers next, per-attempt
+    timeouts inside the budget, limited retry, TCP 53 fallback.
+    The returned tuple carries ``.meta`` (engine metadata) for
+    callers that report it; nothing is stored in a global.
     """
     try:
         enforce_scope_host(name)
     except SSRFBlockedError:
-        return [], "scope-blocked"
+        return _DnsQueryResult([], "scope-blocked")
     if dns is None:
-        return [], "unavailable (dnspython not installed)"
-    try:
-        resolver, _fallback = make_resolver(timeout=max(1, int(timeout)))
-        answers = resolver.resolve(name, rtype)
-    except dns.resolver.NXDOMAIN:
-        return [], "nxdomain"
-    except dns.resolver.NoAnswer:
-        return [], "no-data"
-    except Exception as exc:  # DNSException, OSError, timeouts
-        return [], "error: {}".format(type(exc).__name__)
-    values = []
-    for answer in answers:
-        strings = getattr(answer, "strings", None)
-        if strings:
-            value = b"".join(strings).decode("utf-8", "replace")
-        else:
-            value = answer.to_text().strip().strip('"')
-        values.append(value.rstrip(".") if rtype in ("NS", "CNAME") else value)
-    return values, "ok" if values else "no-data"
+        return _DnsQueryResult([], "error: UNKNOWN")
+    result = _query_dns(name, rtype, timeout=max(1.0, float(timeout)))
+    return _DnsQueryResult(list(result.values),
+                           result.legacy_status(), result.to_dict())
+
+
+def _dns_meta(name, rtype, values, status, meta=None):
+    """Report metadata for one query (real engine data when present)."""
+    if meta is not None:
+        return meta
+    return {"name": name, "query_type": rtype,
+            "status": _normalize_dns_status(status),
+            "values": list(values), "resolver": "",
+            "response_ms": 0.0, "attempts": 0, "retries": 0,
+            "transport": "udp", "error": ""}
+
+
+def _query_with_meta(name, rtype, timeout):
+    """_dns_query plus its metadata dict, passed explicitly."""
+    result = _dns_query(name, rtype, timeout=timeout)
+    values, status = result
+    return values, status, _dns_meta(
+        name, rtype, values, status, getattr(result, "meta", None))
 
 
 def _crtsh_names(ctx: ToolContext, domain: str):
@@ -223,8 +253,17 @@ TAKEOVER_CNAME_SUFFIXES = {
 def takeover_signal(cname: str) -> str:
     """Hosted-service name when a CNAME matches a dangling pattern."""
     host = (cname or "").strip().lower().rstrip(".")
+    labels = host.split(".")
     for suffix, service in TAKEOVER_CNAME_SUFFIXES.items():
-        if host == suffix or host.endswith("." + suffix) or suffix in host:
+        if host == suffix or host.endswith("." + suffix):
+            return service
+        # Dotless patterns (s3-website) must match a whole label
+        # or a label prefix at a hyphen boundary — never a bare
+        # substring, so notgithub.io / github.io.evil.example
+        # cannot produce a takeover signal.
+        if "." not in suffix and any(
+                label == suffix or label.startswith(suffix + "-")
+                for label in labels):
             return service
     return ""
 
@@ -260,29 +299,44 @@ def run_subdomain_discovery(ctx: ToolContext) -> Optional[ToolResult]:
 
     # Wildcard detection: a random name that resolves means the
     # zone answers everything; hits on only those addresses are
-    # excluded instead of reported as discovered hosts.
+    # excluded instead of reported as discovered hosts. A probe
+    # that times out proves nothing either way and is reported as
+    # not checked, never as "no wildcard".
     wildcard_ips: set = set()
+    wildcard_status = "SUCCESS"
     for _ in range(2):
-        probe = "isf-wildcard-{}-{}".format(secrets.token_hex(3), domain)
-        values, _status = _dns_query(probe, "A", timeout=ctx.timeout)
+        probe = "isf-wildcard-{}.{}".format(
+            secrets.token_hex(4), domain)
+        values, probe_status = _dns_query(probe, "A", timeout=ctx.timeout)
         wildcard_ips.update(values)
+        normalized = _normalize_dns_status(probe_status)
+        if normalized not in ("SUCCESS", "NO_DATA", "NXDOMAIN"):
+            wildcard_status = normalized
+
+    answered = ("SUCCESS", "NO_DATA", "NXDOMAIN")
 
     def _check(host):
         a, a_status = _dns_query(host, "A", timeout=ctx.timeout)
-        aaaa, _ = _dns_query(host, "AAAA", timeout=ctx.timeout)
-        cname, _ = _dns_query(host, "CNAME", timeout=ctx.timeout)
-        return host, a, aaaa, cname, a_status
+        aaaa, aaaa_status = _dns_query(host, "AAAA", timeout=ctx.timeout)
+        cname, cname_status = _dns_query(
+            host, "CNAME", timeout=ctx.timeout)
+        return (host, a, aaaa, cname,
+                _normalize_dns_status(a_status),
+                _normalize_dns_status(aaaa_status),
+                _normalize_dns_status(cname_status))
 
     rows = []
     findings = []
     wildcard_excluded = 0
     scope_blocked = 0
     unresolved = 0
+    not_checked = 0
     with ThreadPoolExecutor(
             max_workers=max(1, min(ctx.threads, 20))) as pool:
         results = list(pool.map(_check, candidates))
-    for host, a, aaaa, cname, a_status in sorted(results):
-        if a_status == "scope-blocked":
+    for (host, a, aaaa, cname, a_status, aaaa_status,
+         cname_status) in sorted(results):
+        if "SCOPE_BLOCKED" in (a_status, aaaa_status, cname_status):
             scope_blocked += 1
             continue
         live_a = [ip for ip in a if ip not in wildcard_ips]
@@ -295,29 +349,67 @@ def run_subdomain_discovery(ctx: ToolContext) -> Optional[ToolResult]:
         if (a or aaaa) and not live_a and not live_aaaa and not cname:
             wildcard_excluded += 1
             continue
+        # A timeout / SERVFAIL / network error is inconclusive: the
+        # name is "not checked", never "does not resolve".
+        failed = [st for st in (a_status, aaaa_status, cname_status)
+                  if st not in answered]
         signal = ""
         service = takeover_signal(cname[0]) if cname else ""
         if service:
-            target_a, _ = _dns_query(cname[0], "A", timeout=ctx.timeout)
-            if not live_a and not live_aaaa and not target_a:
+            target_a, target_a_raw = _dns_query(
+                cname[0], "A", timeout=ctx.timeout)
+            target_aaaa, target_aaaa_raw = _dns_query(
+                cname[0], "AAAA", timeout=ctx.timeout)
+            target_statuses = (
+                _normalize_dns_status(target_a_raw),
+                _normalize_dns_status(target_aaaa_raw))
+            # Takeover candidate only on confirmed evidence: a real
+            # CNAME, the name itself answered with no live address,
+            # and the target answered (NXDOMAIN / NO_DATA) with no
+            # address. Any timeout/error makes it inconclusive.
+            confirmed_dangling = (
+                not live_a and not live_aaaa and not failed
+                and not target_a and not target_aaaa
+                and all(st in ("NO_DATA", "NXDOMAIN")
+                        for st in target_statuses))
+            if confirmed_dangling:
                 signal = "takeover candidate ({})".format(service)
                 findings.append(make_finding(
                     "Subdomain takeover candidate: {}".format(host),
                     severity="medium", confidence=40,
-                    evidence="{} has a CNAME to {} ({}) and neither "
-                             "the name nor the CNAME target resolves."
-                             .format(host, cname[0], service),
+                    evidence="{} has a CNAME to {} ({}) and both the "
+                             "name and the CNAME target answered "
+                             "with no A/AAAA records (target: {})."
+                             .format(host, cname[0], service,
+                                     "/".join(target_statuses)),
                     remediation="Verify the hosted service still "
                                 "belongs to you; remove the DNS "
                                 "record if the service is gone.",
                     status="potential_candidate", subdomain=host))
-            else:
+            elif live_a or live_aaaa or target_a or target_aaaa:
                 signal = "hosted service ({})".format(service)
+            else:
+                inconclusive = failed or [
+                    st for st in target_statuses if st not in answered]
+                signal = ("hosted service ({}) - not checked ({})"
+                          .format(service,
+                                  inconclusive[0] if inconclusive
+                                  else "UNKNOWN"))
         if not live_a and not live_aaaa and not cname:
-            unresolved += 1
-            if host not in crt_set:
-                continue
-            state = "Discovered (does not resolve)"
+            if failed:
+                not_checked += 1
+                if host not in crt_set:
+                    continue
+                state = "Discovered (not checked: {})".format(failed[0])
+            else:
+                unresolved += 1
+                if host not in crt_set:
+                    continue
+                state = "Discovered (does not resolve)"
+        elif failed and not live_a and not live_aaaa:
+            # CNAME known, addresses inconclusive.
+            not_checked += 1
+            state = "Discovered (not checked: {})".format(failed[0])
         else:
             state = "DNS Resolved"
         rows.append({
@@ -328,6 +420,7 @@ def run_subdomain_discovery(ctx: ToolContext) -> Optional[ToolResult]:
             "aaaa": ", ".join(live_aaaa) or "-",
             "cname": ", ".join(cname) or "-",
             "signal": signal or "-",
+            "dns_status": (a_status if not failed else failed[0]),
         })
     if wildcard_ips:
         findings.append(make_finding(
@@ -341,10 +434,11 @@ def run_subdomain_discovery(ctx: ToolContext) -> Optional[ToolResult]:
     summary = (
         "Subdomain discovery for {}: {} host(s) reported from {} "
         "candidate(s) (crt.sh: {}; wordlist: {} word(s)); {} did "
-        "not resolve, {} excluded as wildcard DNS, {} outside the "
-        "declared scope.".format(
+        "not resolve, {} not checked, {} excluded as wildcard DNS, "
+        "{} outside the declared scope.".format(
             domain, len(rows), len(candidates), crt_detail,
-            len(words), unresolved, wildcard_excluded, scope_blocked))
+            len(words), unresolved, not_checked, wildcard_excluded,
+            scope_blocked))
     return ToolResult(
         "subdomain-discovery", "Subdomain Discovery", domain, rows,
         summary,
@@ -352,15 +446,17 @@ def run_subdomain_discovery(ctx: ToolContext) -> Optional[ToolResult]:
                     "names": len(crt_names)},
          "wordlist_words": len(words),
          "wildcard": sorted(wildcard_ips),
+         "wildcard_status": wildcard_status,
+         "not_checked": not_checked,
+         "unresolved": unresolved,
          "scope_blocked": scope_blocked},
         findings)
-
 
 # ---------------------------------------------------------------------------
 # 54 - DNS Enumeration
 # ---------------------------------------------------------------------------
 
-DNS_ENUM_TYPES = ("A", "AAAA", "MX", "NS", "TXT", "SOA", "CAA")
+DNS_ENUM_TYPES = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA", "CAA")
 SRV_NAMES = ("_sip._tcp", "_xmpp-client._tcp", "_imaps._tcp",
              "_submission._tcp", "_autodiscover._tcp", "_ldap._tcp",
              "_kerberos._tcp", "_caldav._tcp", "_carddav._tcp")
@@ -396,7 +492,11 @@ def parse_dkim_record(values):
         return {
             "present": True,
             "key_type": tags.get("k", "rsa"),
-            "revoked": public_key == "",
+            # Revoked means an explicitly empty p= tag. A record
+            # with no p= tag at all is malformed/incomplete, which
+            # is a different state and must not be called revoked.
+            "key_present": "p" in tags,
+            "revoked": "p" in tags and public_key == "",
             "testing": "y" in tags.get("t", "").split(":"),
             "key_length_chars": len(public_key),
         }
@@ -435,10 +535,20 @@ def _axfr_check(domain: str, ns_hosts, timeout: float = 5.0):
                     count += len(getattr(message, "answer", []) or [])
                     if count > 500:
                         break
-                status = "allowed"
+                # A completed transfer that returned zero records
+                # proves nothing (empty/truncated answer): only a
+                # transfer that actually returned records is
+                # confirmed allowed.
+                status = "allowed" if count > 0 else (
+                    "inconclusive (transfer returned 0 records)")
                 break
             except Exception as exc:
-                status = "refused ({})".format(type(exc).__name__)
+                name = type(exc).__name__
+                if name in ("Timeout", "LifetimeTimeout") or \
+                        isinstance(exc, OSError):
+                    status = "not checked ({})".format(name)
+                else:
+                    status = "refused ({})".format(name)
         results.append({"ns": ns, "status": status,
                         "records": min(count, 501)})
     return results
@@ -446,7 +556,13 @@ def _axfr_check(domain: str, ns_hosts, timeout: float = 5.0):
 
 def run_dns_enum(ctx: ToolContext) -> Optional[ToolResult]:
     """[54] Full DNS enumeration: record types, SPF/DMARC/DKIM,
-    CAA, common SRV names and an AXFR check on the zone's own NS."""
+    CAA, common SRV names and an AXFR check on the zone's own NS.
+
+    A query that fails (timeout, SERVFAIL, refused, network error)
+    is reported as "not checked (STATUS)" — never as a missing
+    record — and the overall status is PARTIAL when some queries
+    answered and others did not.
+    """
     domain = _domain_target(
         ctx, "\n[?] Enter domain (e.g. example.com): ")
     if domain is None:
@@ -457,28 +573,63 @@ def run_dns_enum(ctx: ToolContext) -> Optional[ToolResult]:
     findings = []
     records = {}
     statuses = {}
+    queries = []
+    answered = ("SUCCESS", "NO_DATA", "NXDOMAIN")
     for rtype in DNS_ENUM_TYPES:
-        values, status = _dns_query(domain, rtype, timeout=ctx.timeout)
+        values, status, meta = _query_with_meta(
+            domain, rtype, ctx.timeout)
+        queries.append(meta)
         records[rtype] = values
-        statuses[rtype] = status
+        statuses[rtype] = _normalize_dns_status(status)
         if values:
             for value in values[:50]:
                 rows.append({"label": rtype, "value": _clean_text(value)})
+        elif statuses[rtype] in answered:
+            rows.append({"label": rtype, "value": statuses[rtype]})
         else:
-            rows.append({"label": rtype, "value": status})
+            rows.append({"label": rtype,
+                         "value": "not checked ({})".format(statuses[rtype])})
+    # PTR for the addresses the domain itself resolved to.
+    for ip in (records.get("A", []) + records.get("AAAA", []))[:3]:
+        ptr_name = _reverse_name(ip)
+        if not ptr_name:
+            continue
+        values, status, meta = _query_with_meta(
+            ptr_name, "PTR", ctx.timeout)
+        queries.append(meta)
+        normalized = _normalize_dns_status(status)
+        if values:
+            for value in values[:10]:
+                rows.append({"label": "PTR {}".format(ip),
+                             "value": _clean_text(value)})
+        elif normalized in answered:
+            rows.append({"label": "PTR {}".format(ip), "value": normalized})
+        else:
+            rows.append({"label": "PTR {}".format(ip),
+                         "value": "not checked ({})".format(normalized)})
     # SRV: apex plus common service names.
     srv_found = 0
+    srv_failed = []
     for name in [domain] + ["{}.{}".format(s, domain) for s in SRV_NAMES]:
-        values, _status = _dns_query(name, "SRV", timeout=ctx.timeout)
+        values, status, meta = _query_with_meta(name, "SRV", ctx.timeout)
+        queries.append(meta)
+        normalized = _normalize_dns_status(status)
+        if normalized not in answered:
+            srv_failed.append(normalized)
         for value in values[:10]:
             srv_found += 1
             rows.append({"label": "SRV {}".format(name),
                          "value": _clean_text(value)})
     if not srv_found:
-        rows.append({"label": "SRV", "value": "no-data (common names checked)"})
+        if srv_failed:
+            rows.append({"label": "SRV",
+                         "value": "not checked ({})".format(srv_failed[0])})
+        else:
+            rows.append({"label": "SRV",
+                         "value": "no-data (common names checked)"})
     # SPF / DMARC / DKIM / CAA analysis.
     spf = parse_spf_record(records.get("TXT", []))
-    txt_checked = statuses.get("TXT") in ("ok", "no-data", "nxdomain")
+    txt_checked = statuses.get("TXT") in answered
     rows.append({"label": "SPF", "value": "{} - {}".format(
         spf["spf"], spf["detail"]) if txt_checked else
         "not checked ({})".format(statuses.get("TXT"))})
@@ -488,53 +639,81 @@ def run_dns_enum(ctx: ToolContext) -> Optional[ToolResult]:
         findings.append(make_finding(
             "No SPF record for {}".format(domain), severity="low",
             confidence=90, evidence="No v=spf1 TXT record found.",
-            remediation="Publish an SPF record listing the servers "
-                        "allowed to send mail for the domain.",
+            remediation="First verify every legitimate sender for "
+                        "the domain, then publish an SPF record "
+                        "listing exactly those servers.",
             status="configuration"))
     elif txt_checked and spf.get("ending") == "+all":
         findings.append(make_finding(
             "SPF +all allows any sender for {}".format(domain),
             severity="high", confidence=95,
             evidence=spf["detail"],
-            remediation="Replace +all with -all (or ~all while "
-                        "testing) and list real senders.",
+            remediation="First verify every legitimate sender is "
+                        "listed and passing; only then replace +all "
+                        "with -all (keep ~all while verifying).",
             status="configuration"))
-    dmarc_values, dmarc_status = _dns_query(
-        "_dmarc." + domain, "TXT", timeout=ctx.timeout)
+    elif txt_checked and spf.get("ending") == "~all":
+        findings.append(make_finding(
+            "SPF ~all (softfail) for {}".format(domain),
+            severity="info", confidence=90, evidence=spf["detail"],
+            remediation="Consider -all only after verifying every "
+                        "legitimate sender is listed and passing; "
+                        "keep ~all until that check is complete.",
+            status="configuration"))
+    dmarc_values, dmarc_raw_status, dmarc_meta = _query_with_meta(
+        "_dmarc." + domain, "TXT", ctx.timeout)
+    queries.append(dmarc_meta)
+    dmarc_status = _normalize_dns_status(dmarc_raw_status)
+    dmarc_checked = dmarc_status in answered
     dmarc = parse_dmarc_record(dmarc_values)
-    rows.append({"label": "DMARC", "value": "{} - {}".format(
-        dmarc["dmarc"] if dmarc_status == "ok" else dmarc_status,
-        dmarc["detail"])})
-    if dmarc.get("policy"):
-        rows.append({"label": "DMARC policy",
-                     "value": "p={} pct={}".format(
-                         dmarc["policy"], dmarc.get("pct", "100"))})
-    if dmarc_status == "ok" and dmarc["dmarc"] == "missing":
+    if dmarc_checked:
+        rows.append({"label": "DMARC", "value": "{} - {}".format(
+            dmarc["dmarc"], dmarc["detail"])})
+        if dmarc.get("policy"):
+            rows.append({"label": "DMARC policy",
+                         "value": "p={} pct={}".format(
+                             dmarc["policy"], dmarc.get("pct", "100"))})
+    else:
+        rows.append({"label": "DMARC",
+                     "value": "not checked ({})".format(dmarc_status)})
+    if dmarc_checked and dmarc["dmarc"] == "missing":
         findings.append(make_finding(
             "No DMARC record for {}".format(domain), severity="low",
             confidence=90, evidence="No v=DMARC1 record at _dmarc.{}."
             .format(domain),
-            remediation="Publish a DMARC record, starting with "
-                        "p=none and aggregate reports, then enforce.",
+            remediation="Publish a DMARC record starting with "
+                        "p=none and aggregate reports; enforce "
+                        "p=quarantine or p=reject only after the "
+                        "reports confirm legitimate senders pass "
+                        "alignment.",
             status="configuration"))
-    elif dmarc.get("policy") == "none":
+    elif dmarc_checked and dmarc.get("policy") == "none":
         findings.append(make_finding(
             "DMARC policy is p=none for {}".format(domain),
             severity="low", confidence=90, evidence=dmarc["detail"],
-            remediation="Move to p=quarantine or p=reject once "
-                        "legitimate senders pass alignment.",
+            remediation="Move to p=quarantine or p=reject only "
+                        "after aggregate reports confirm every "
+                        "legitimate sender passes alignment.",
             status="configuration"))
     dkim_found = []
+    dkim_failed = []
     for selector in DKIM_SELECTORS:
-        values, _status = _dns_query(
-            "{}._domainkey.{}".format(selector, domain), "TXT",
-            timeout=ctx.timeout)
+        name = "{}._domainkey.{}".format(selector, domain)
+        values, status, meta = _query_with_meta(name, "TXT", ctx.timeout)
+        queries.append(meta)
+        normalized = _normalize_dns_status(status)
+        if normalized not in answered:
+            dkim_failed.append(normalized)
+            continue
         parsed = parse_dkim_record(values)
         if parsed:
             dkim_found.append(selector)
             rows.append({
                 "label": "DKIM {}".format(selector),
                 "value": "revoked (empty p=)" if parsed["revoked"]
+                         else "no public key tag (p= missing) - "
+                              "not a revoked key"
+                         if not parsed.get("key_present", True)
                          else "{} key, {} chars{}".format(
                              parsed["key_type"],
                              parsed["key_length_chars"],
@@ -550,9 +729,17 @@ def run_dns_enum(ctx: ToolContext) -> Optional[ToolResult]:
                                 "if it is no longer used.",
                     status="configuration"))
     if not dkim_found:
+        if dkim_failed:
+            rows.append({"label": "DKIM",
+                         "value": "not checked ({})".format(dkim_failed[0])})
+        else:
+            rows.append({"label": "DKIM",
+                         "value": "no common selector found ({} checked)"
+                                  .format(len(DKIM_SELECTORS))})
+    elif dkim_failed:
         rows.append({"label": "DKIM",
-                     "value": "no common selector found ({} checked)"
-                              .format(len(DKIM_SELECTORS))})
+                     "value": "{} selector(s) not checked ({})".format(
+                         len(dkim_failed), dkim_failed[0])})
     caa = parse_caa_record(records.get("CAA", []))
     if records.get("CAA"):
         rows.append({"label": "CAA analysis",
@@ -560,7 +747,7 @@ def run_dns_enum(ctx: ToolContext) -> Optional[ToolResult]:
                          ", ".join(caa["issue"]) or "-",
                          ", ".join(caa["issuewild"]) or "-",
                          ", ".join(caa["iodef"]) or "-")})
-    elif statuses.get("CAA") in ("ok", "no-data", "nxdomain"):
+    elif statuses.get("CAA") in answered:
         findings.append(make_finding(
             "No CAA record for {}".format(domain), severity="info",
             confidence=90,
@@ -568,6 +755,38 @@ def run_dns_enum(ctx: ToolContext) -> Optional[ToolResult]:
             remediation="Publish a CAA record naming your "
                         "certificate authority.",
             status="configuration"))
+    # DNSSEC presence: DS (parent) and DNSKEY (zone) via the engine.
+    # Presence only; a failed query is "not checked", never absent.
+    dnssec = {"ds": [], "dnskey": [], "status": "UNKNOWN"}
+    if "NXDOMAIN" in statuses.values():
+        dnssec["status"] = "NXDOMAIN"
+        rows.append({"label": "DNSSEC",
+                     "value": "NXDOMAIN - domain does not exist"})
+    else:
+        dnssec_failed = []
+        for rtype in ("DS", "DNSKEY"):
+            values, status, meta = _query_with_meta(
+                domain, rtype, ctx.timeout)
+            queries.append(meta)
+            statuses[rtype] = _normalize_dns_status(status)
+            dnssec[rtype.lower()] = values[:10]
+            if statuses[rtype] not in answered:
+                dnssec_failed.append(statuses[rtype])
+        if dnssec["ds"] or dnssec["dnskey"]:
+            dnssec["status"] = "SUCCESS"
+            rows.append({"label": "DNSSEC",
+                         "value": "present ({} DS, {} DNSKEY record(s))"
+                                  .format(len(dnssec["ds"]),
+                                          len(dnssec["dnskey"]))})
+        elif dnssec_failed:
+            dnssec["status"] = dnssec_failed[0]
+            rows.append({"label": "DNSSEC",
+                         "value": "not checked ({})".format(
+                             dnssec_failed[0])})
+        else:
+            dnssec["status"] = "NO_DATA"
+            rows.append({"label": "DNSSEC",
+                         "value": "no DS/DNSKEY records found"})
     # AXFR against the zone's own nameservers only.
     axfr = _axfr_check(domain, records.get("NS", []),
                        timeout=float(ctx.timeout))
@@ -585,22 +804,35 @@ def run_dns_enum(ctx: ToolContext) -> Optional[ToolResult]:
                             "secondary nameservers only.",
                 status="confirmed"))
     if not axfr:
-        rows.append({"label": "AXFR", "value": "not checked (no NS records)"})
+        if statuses.get("NS") in answered:
+            rows.append({"label": "AXFR",
+                         "value": "not checked (no NS records)"})
+        else:
+            rows.append({"label": "AXFR",
+                         "value": "not checked ({})".format(
+                             statuses.get("NS", "UNKNOWN"))})
+    overall = _dns_overall_status(
+        [q["status"] for q in queries])
     summary = (
-        "DNS enumeration for {}: {} row(s); SPF {}, DMARC {}, "
-        "DKIM selector(s) {}, AXFR {}.".format(
-            domain, len(rows),
+        "DNS enumeration for {}: {} row(s), status {}; SPF {}, "
+        "DMARC {}, DKIM selector(s) {}, AXFR {}.".format(
+            domain, len(rows), overall,
             spf["spf"] if txt_checked else "not checked",
-            dmarc["dmarc"] if dmarc_status in ("ok", "no-data", "nxdomain")
-            else "not checked",
-            ", ".join(dkim_found) or "none",
+            dmarc["dmarc"] if dmarc_checked else "not checked",
+            ", ".join(dkim_found) or
+            ("not checked" if dkim_failed else "none"),
             ", ".join("{}:{}".format(e["ns"], e["status"])
                       for e in axfr) or "not checked"))
     return ToolResult(
         "dns-enum", "DNS Enumeration", domain, rows, summary,
-        {"records": {k: v[:50] for k, v in records.items()},
-         "statuses": statuses, "spf": spf, "dmarc": dmarc,
-         "dkim_selectors": dkim_found, "caa": caa, "axfr": axfr},
+        {"status": overall,
+         "records": {k: v[:50] for k, v in records.items()},
+         "statuses": statuses,
+         "spf": spf if txt_checked else {"spf": "not checked"},
+         "dmarc": dmarc if dmarc_checked else {"dmarc": "not checked"},
+         "dkim_selectors": dkim_found, "caa": caa, "axfr": axfr,
+         "dnssec": dnssec,
+         "queries": queries},
         findings)
 
 
@@ -675,18 +907,41 @@ def parse_whois_intel(text: str, now=None) -> dict:
     return intel
 
 
+class _WhoisTextResult(tuple):
+    """``(server, reply)`` plus per-call metadata (never the reply).
+
+    Metadata travels with the result instead of a module global,
+    so the raw WHOIS reply (registrant PII) is never retained in
+    shared state and concurrent runs cannot cross metadata.
+    """
+
+    def __new__(cls, server, reply, meta=None):
+        self = super().__new__(cls, (server, reply))
+        self.meta = meta or {}
+        return self
+
+
 def _whois_text(domain: str, timeout: int):
-    """IANA referral + registry query; returns (server, reply)."""
-    iana_reply = _whois_query("whois.iana.org", domain, timeout=timeout)
-    referral = re.search(r"^whois:\s*(\S+)", iana_reply,
-                         re.IGNORECASE | re.MULTILINE)
-    candidate = referral.group(1).strip().lower() if referral else ""
-    if candidate and _valid_whois_server(candidate):
-        server = candidate
-    else:
-        tld = domain.rsplit(".", 1)[-1].lower() if "." in domain else ""
-        server = WHOIS_TLD_SERVERS.get(tld, "whois.verisign-grs.com")
-    return server, _whois_query(server, domain, timeout=timeout)
+    """IANA referral + registry query; returns (server, reply).
+
+    Uses the shared WHOIS lookup: an IANA bootstrap failure falls
+    back to the known TLD server, and a classified
+    ``WhoisLookupError`` is raised when every server fails. A
+    NOT_FOUND answer (no such registration) is returned, not
+    raised. The returned tuple carries ``.meta`` with status,
+    servers tried and the reply hash/size — never the raw reply.
+    """
+    outcome = whois_lookup(domain, timeout=timeout)
+    meta = {key: outcome.get(key) for key in (
+        "status", "servers_tried", "reply_sha256", "reply_bytes",
+        "iana_error", "referral_rejected")}
+    if outcome["status"] not in ("SUCCESS", "NOT_FOUND"):
+        from isf.plugins.new_tools import WhoisLookupError
+        error = WhoisLookupError(outcome["status"], outcome["error"],
+                                 server=outcome["server"])
+        error.meta = meta
+        raise error
+    return _WhoisTextResult(outcome["server"], outcome["reply"], meta)
 
 
 def run_whois_intel(ctx: ToolContext) -> Optional[ToolResult]:
@@ -698,40 +953,59 @@ def run_whois_intel(ctx: ToolContext) -> Optional[ToolResult]:
     if not ctx.require_authorization(domain):
         return None
     try:
-        server, reply = _whois_text(domain, ctx.timeout)
+        whois_result = _whois_text(domain, ctx.timeout)
+        server, reply = whois_result
+        whois_meta = getattr(whois_result, "meta", {}) or {}
     except (socket.timeout, OSError, ValueError) as exc:
-        return _fail(ctx, "WHOIS query failed: {}".format(exc))
+        status = getattr(exc, "status", "SERVER_UNAVAILABLE")
+        whois_meta = getattr(exc, "meta", {}) or {}
+        _fail(ctx, "WHOIS query failed ({}): {}".format(status, exc))
+        return ToolResult(
+            "whois-intel", "WHOIS Intelligence", domain,
+            [{"label": "Domain", "value": domain},
+             {"label": "Status", "value": status},
+             {"label": "Error", "value": str(exc)}],
+            "WHOIS intelligence for {} failed: {}.".format(domain, status),
+            {"status": status, "error": str(exc),
+             "servers_tried": whois_meta.get("servers_tried", [])})
     intel = parse_whois_intel(reply)
     fields = intel["fields"]
+    whois_status = whois_meta.get("status") or "SUCCESS"
+    if whois_status == "NOT_FOUND":
+        fields = {}
     labels = {"registrar": "Registrar", "creation_date": "Created",
               "expiry_date": "Expires", "updated_date": "Updated",
               "registrant_org": "Registrant org",
               "name_servers": "Name servers", "status": "Domain status",
               "dnssec": "DNSSEC"}
     rows = [{"label": "Domain", "value": domain},
-            {"label": "WHOIS server", "value": server}]
+            {"label": "WHOIS server", "value": server},
+            {"label": "Status", "value": whois_status}]
     for key, label in labels.items():
         if fields.get(key):
             rows.append({"label": label,
                          "value": _clean_text(fields[key])})
-    if intel["age_days"] is not None:
+    if whois_status != "NOT_FOUND" and intel["age_days"] is not None:
         rows.append({"label": "Domain age",
                      "value": "{} day(s){}".format(
                          intel["age_days"],
                          " (recently registered)"
                          if intel["recently_registered"] else "")})
-    if intel["expiry_days"] is not None:
+    if whois_status != "NOT_FOUND" and intel["expiry_days"] is not None:
         rows.append({"label": "Expiry countdown",
                      "value": "{} day(s){}".format(
                          intel["expiry_days"],
                          " (expired)" if intel["expired"] else
                          " (expiring soon)"
                          if intel["expiring_soon"] else "")})
-    if not fields:
+    if whois_status == "NOT_FOUND":
+        rows.append({"label": "Result",
+                     "value": "No matching registration found."})
+    elif not fields:
         rows.append({"label": "Result",
                      "value": "No standard fields parsed."})
     findings = []
-    if intel["recently_registered"]:
+    if whois_status != "NOT_FOUND" and intel["recently_registered"]:
         findings.append(make_finding(
             "Recently registered domain: {}".format(domain),
             severity="info", confidence=90,
@@ -739,7 +1013,7 @@ def run_whois_intel(ctx: ToolContext) -> Optional[ToolResult]:
             remediation="Treat very new domains with extra care in "
                         "mail and web trust decisions.",
             status="informational"))
-    if intel["expired"]:
+    if whois_status != "NOT_FOUND" and intel["expired"]:
         findings.append(make_finding(
             "Domain registration expired: {}".format(domain),
             severity="medium", confidence=90,
@@ -756,15 +1030,21 @@ def run_whois_intel(ctx: ToolContext) -> Optional[ToolResult]:
                 intel["expiry_days"]),
             remediation="Renew the registration before it lapses.",
             status="configuration"))
-    summary = "WHOIS intelligence for {} via {}: age {}, expiry {}.".format(
+    summary = ("WHOIS intelligence for {} via {}: NOT_FOUND - no "
+               "matching registration found.".format(domain, server)
+               if whois_status == "NOT_FOUND" else
+               "WHOIS intelligence for {} via {}: age {}, expiry {}.".format(
         domain, server,
         "{} day(s)".format(intel["age_days"])
         if intel["age_days"] is not None else "unknown",
         "{} day(s)".format(intel["expiry_days"])
-        if intel["expiry_days"] is not None else "unknown")
+        if intel["expiry_days"] is not None else "unknown"))
     return ToolResult(
         "whois-intel", "WHOIS Intelligence", domain, rows, summary,
-        {"server": server, "fields": fields,
+        {"server": server, "status": whois_status, "fields": fields,
+         "servers_tried": whois_meta.get("servers_tried", [server]),
+         "reply_sha256": whois_meta.get("reply_sha256", ""),
+         "reply_bytes": whois_meta.get("reply_bytes", 0),
          "age_days": intel["age_days"],
          "expiry_days": intel["expiry_days"],
          "recently_registered": intel["recently_registered"]},
@@ -781,11 +1061,20 @@ _HOSTING_KEYWORDS = ("hosting", "cloud", "datacenter", "data center",
                      "cloudflare", "akamai", "fastly")
 
 
-def _reverse_dns(ip: str) -> str:
-    try:
-        return socket.gethostbyaddr(ip)[0]
-    except (socket.herror, socket.gaierror, OSError):
+def _reverse_dns(ip: str, timeout: float = 5.0) -> str:
+    """Reverse DNS via the shared DNS engine, with a real timeout.
+
+    ``socket.gethostbyaddr`` has no timeout and can hang a scan;
+    the engine query is bounded by ``timeout`` seconds.
+    """
+    ptr_name = _reverse_name(ip)
+    if not ptr_name:
         return ""
+    try:
+        result = _query_dns(ptr_name, "PTR", timeout=max(1.0, timeout))
+    except Exception:
+        return ""
+    return result.values[0] if result.values else ""
 
 
 def _ip_geo(ip: str, timeout: int):
@@ -980,31 +1269,50 @@ def run_email_intel(ctx: ToolContext) -> Optional[ToolResult]:
             remediation="Require a durable address for accounts "
                         "that need recovery or billing contact.",
             status="informational"))
-    mx, mx_status = _dns_query(domain, "MX", timeout=ctx.timeout)
-    rows.append({"label": "MX",
-                 "value": ", ".join(mx) if mx else mx_status})
-    if mx_status == "ok" and not mx:
+    answered = ("SUCCESS", "NO_DATA", "NXDOMAIN")
+    mx, mx_raw_status = _dns_query(domain, "MX", timeout=ctx.timeout)
+    mx_status = _normalize_dns_status(mx_raw_status)
+    mx_checked = mx_status in answered
+    null_mx = any(value.split()[-1:] == ["."] or value.strip() == "0 ."
+                  for value in mx)
+    if mx:
+        mx_value = ", ".join(mx) + (" (null MX: domain accepts "
+                                     "no mail)" if null_mx else "")
+    elif mx_checked:
+        mx_value = "none ({})".format(mx_status)
+    else:
+        mx_value = "not checked ({})".format(mx_status)
+    rows.append({"label": "MX", "value": mx_value})
+    # Missing-MX finding only on an answered query with no MX
+    # records (NO_DATA / NXDOMAIN). A timeout is inconclusive and
+    # must never be reported as missing mail routing.
+    if mx_checked and not mx:
         findings.append(make_finding(
             "No MX records for {}".format(domain), severity="low",
-            confidence=90, evidence="The domain publishes no MX record.",
+            confidence=90,
+            evidence="The domain publishes no MX record ({})."
+                     .format(mx_status),
             remediation="Publish MX records if the domain receives "
                         "mail; otherwise publish a null MX (0 .).",
             status="configuration"))
-    txt, txt_status = _dns_query(domain, "TXT", timeout=ctx.timeout)
+    txt, txt_raw_status = _dns_query(domain, "TXT", timeout=ctx.timeout)
+    txt_status = _normalize_dns_status(txt_raw_status)
+    txt_checked = txt_status in answered
     spf = parse_spf_record(txt)
     rows.append({"label": "SPF", "value": "{} - {}".format(
-        spf["spf"], spf["detail"])
-        if txt_status in ("ok", "no-data", "nxdomain")
+        spf["spf"], spf["detail"]) if txt_checked
         else "not checked ({})".format(txt_status)})
-    if spf.get("verdict") and txt_status in ("ok", "no-data", "nxdomain"):
+    if spf.get("verdict") and txt_checked:
         rows.append({"label": "SPF policy", "value": spf["verdict"]})
-    dmarc_values, dmarc_status = _dns_query(
+    dmarc_values, dmarc_raw_status = _dns_query(
         "_dmarc." + domain, "TXT", timeout=ctx.timeout)
+    dmarc_status = _normalize_dns_status(dmarc_raw_status)
+    dmarc_checked = dmarc_status in answered
     dmarc = parse_dmarc_record(dmarc_values)
     rows.append({"label": "DMARC", "value": "{} - {}".format(
-        dmarc["dmarc"] if dmarc_status == "ok" else dmarc_status,
-        dmarc["detail"])})
-    if dmarc.get("policy"):
+        dmarc["dmarc"], dmarc["detail"]) if dmarc_checked
+        else "not checked ({})".format(dmarc_status)})
+    if dmarc_checked and dmarc.get("policy"):
         rows.append({"label": "DMARC policy",
                      "value": "p={}".format(dmarc["policy"])})
     if email:
@@ -1015,16 +1323,23 @@ def run_email_intel(ctx: ToolContext) -> Optional[ToolResult]:
                      else "check unavailable"})
     summary = (
         "Email intelligence for {}: MX {}, SPF {}, DMARC {}{}."
-        .format(email or domain, "present" if mx else mx_status,
-                spf["spf"] if txt_status in ("ok", "no-data", "nxdomain")
-                else "not checked",
-                dmarc["dmarc"] if dmarc_status in ("ok", "no-data", "nxdomain")
-                else "not checked",
+        .format(email or domain,
+                "present" if mx else
+                "none" if mx_checked else "not checked",
+                spf["spf"] if txt_checked else "not checked",
+                dmarc["dmarc"] if dmarc_checked else "not checked",
                 ", disposable domain" if disposable else ""))
     return ToolResult(
         "email-intel", "Email Intelligence", email or domain, rows,
-        summary, {"domain": domain, "mx": mx, "spf": spf,
-                  "dmarc": dmarc, "disposable": disposable}, findings)
+        summary,
+        {"domain": domain, "mx": mx, "mx_status": mx_status,
+         "status": _dns_overall_status(
+             [mx_status, txt_status, dmarc_status]),
+         "spf": spf if txt_checked else {"spf": "not checked"},
+         "spf_status": txt_status,
+         "dmarc": dmarc if dmarc_checked else {"dmarc": "not checked"},
+         "dmarc_status": dmarc_status,
+         "disposable": disposable}, findings)
 
 
 # ---------------------------------------------------------------------------
@@ -1032,77 +1347,72 @@ def run_email_intel(ctx: ToolContext) -> Optional[ToolResult]:
 # ---------------------------------------------------------------------------
 
 def _pinned_tls_connect(host: str, port: int, timeout: float,
-                        allow_private: bool, context):
-    """Connect to a validated IP; TLS SNI/cert host stays original."""
-    ascii_host, ips = resolve_and_validate_host(
-        host, allow_private=allow_private, timeout=max(1.0, timeout))
-    last_error = None
-    for ip in ips:
-        try:
-            raw = socket.create_connection((ip, port), timeout=timeout)
-        except OSError as exc:
-            last_error = exc
-            continue
-        try:
-            return context.wrap_socket(raw, server_hostname=ascii_host)
-        except Exception:
-            raw.close()
-            raise
-    raise last_error or OSError("could not connect")
+                        allow_private: bool, context, ips=None,
+                        server_hostname="__host__", session=None):
+    """Connect to a validated IP; TLS SNI/cert host stays original.
+
+    Delegates to the shared TLS engine in isf.plugins.web (the
+    same engine tool 19 ssl-info uses) so pinning, SNI and
+    verification behaviour exist exactly once.
+    """
+    return _shared_pinned_tls_connect(
+        host, port, timeout, allow_private, context, ips=ips,
+        server_hostname=server_hostname, session=session)
+
+
+def _ig_connector(host, port, timeout, allow_private, context,
+                  ips=None, server_hostname="__host__", session=None):
+    # Resolve through this module's global so the connector seam
+    # stays patchable in tests.
+    return _pinned_tls_connect(
+        host, port, timeout, allow_private, context, ips=ips,
+        server_hostname=server_hostname, session=session)
 
 
 def _fetch_tls(host: str, port: int, timeout: float,
                allow_private: bool = False) -> dict:
-    """Leaf certificate + handshake facts from a pinned connection."""
-    verify_ctx = ssl.create_default_context()
-    verify_ctx.check_hostname = False
-    try:
-        with _pinned_tls_connect(host, port, timeout, allow_private,
-                                 verify_ctx) as secure:
-            chain = []
-            get_chain = getattr(secure, "get_verified_chain", None)
-            if callable(get_chain):
-                try:
-                    chain = [dict(item[0] for item in cert.get(
-                        "subject", []) if item).get("commonName", "")
-                        for cert in get_chain()]
-                except Exception:
-                    chain = []
-            return {"cert": secure.getpeercert(),
-                    "tls_version": secure.version(),
-                    "cipher": secure.cipher(), "chain_ok": True,
-                    "chain_error": "", "chain": chain}
-    except ssl.SSLCertVerificationError as exc:
-        insecure_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        insecure_ctx.check_hostname = False
-        insecure_ctx.verify_mode = ssl.CERT_NONE
-        with _pinned_tls_connect(host, port, timeout, allow_private,
-                                 insecure_ctx) as secure:
-            return {"cert": _decode_peer_cert(secure),
-                    "tls_version": secure.version(),
-                    "cipher": secure.cipher(), "chain_ok": False,
-                    "chain_error": str(exc), "chain": []}
+    """Leaf certificate + handshake facts from a pinned connection.
+
+    Shared-engine fetch: verification ON against the system trust
+    store first; an unverified inspection retry only reads the
+    presented certificate after a verification failure and never
+    upgrades the trust verdict.
+    """
+    fetched = fetch_tls_certificate(
+        host, port, timeout, allow_private, connector=_ig_connector)
+    chain = []
+    for der in fetched.get("chain_ders") or []:
+        info = parse_certificate_der(der)
+        if info:
+            chain.append(info.get("subject_cn") or info.get("subject")
+                         or "")
+    cipher = fetched.get("cipher")
+    return {"cert": fetched.get("cert") or {},
+            "tls_version": fetched.get("tls_version"),
+            "cipher": cipher,
+            "cipher_analysis": analyze_cipher(
+                cipher[0], protocol=fetched.get("tls_version"),
+                bits=cipher[2] if cipher and len(cipher) > 2 else None)
+            if cipher else None,
+            "chain_ok": bool(fetched.get("chain_ok")),
+            "chain_error": fetched.get("chain_error") or "",
+            "chain": chain,
+            "trust_status": fetched.get("trust_status"),
+            "certificate_der_info": parse_certificate_der(
+                fetched.get("cert_der"))}
 
 
 def _legacy_tls_accepted(host: str, port: int, timeout: float,
                          allow_private: bool = False):
-    """True when the server accepts TLS 1.1 or below, else False/None."""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    try:
-        context.minimum_version = ssl.TLSVersion.TLSv1
-        context.maximum_version = ssl.TLSVersion.TLSv1_1
-        context.set_ciphers("DEFAULT@SECLEVEL=0")
-    except (ValueError, ssl.SSLError):
-        return None
-    try:
-        with _pinned_tls_connect(host, port, timeout, allow_private,
-                                 context) as secure:
-            return (secure.version() or "") in (
-                "TLSv1", "TLSv1.1", "SSLv3")
-    except Exception:
-        return False
+    """Probe legacy TLS (<=1.1) with a real capped handshake.
+
+    Shared-engine probe: ``accepted`` is True only when a legacy
+    handshake actually completed, False only when the server
+    rejected the legacy protocol, and None (inconclusive) for
+    network, DNS, timeout or local-configuration failures.
+    """
+    return _legacy_tls_probe(host, port, timeout, allow_private,
+                             connector=_ig_connector)
 
 
 def run_ssl_discovery(ctx: ToolContext) -> Optional[ToolResult]:
@@ -1111,15 +1421,11 @@ def run_ssl_discovery(ctx: ToolContext) -> Optional[ToolResult]:
     raw = ctx.target or ctx.ask(
         "\n[?] Enter domain or host (e.g. example.com): ", key="target")
     try:
-        host = validate_host(normalize_domain(raw or "") or (raw or ""))
+        # Shared target normalisation with tool 19: domain, URL or
+        # host:port; --port overrides any port in the target text.
+        host, port = parse_tls_target(raw, ctx.options.get("port"))
     except ValueError as exc:
         return _fail(ctx, str(exc))
-    try:
-        port = int(ctx.options.get("port") or 443)
-    except (TypeError, ValueError):
-        return _fail(ctx, "--port must be a number between 1 and 65535.")
-    if not 1 <= port <= 65535:
-        return _fail(ctx, "--port must be between 1 and 65535.")
     if not ctx.require_authorization("{}:{}".format(host, port)):
         return None
     allow_private = bool(ctx.options.get("allow_private", False))
@@ -1138,8 +1444,16 @@ def run_ssl_discovery(ctx: ToolContext) -> Optional[ToolResult]:
     date_status, days_left = _cert_date_status(not_before, not_after)
     matched, match_kind, matched_name = _match_hostname(cert, host)
     self_signed = bool(subject) and subject == issuer
-    legacy = _legacy_tls_accepted(
+    legacy_raw = _legacy_tls_accepted(
         host, port, float(ctx.timeout), allow_private)
+    if isinstance(legacy_raw, dict):
+        legacy = legacy_raw.get("accepted")
+        legacy_detail = str(legacy_raw.get("detail") or "")
+        legacy_version = str(legacy_raw.get("negotiated_version") or "")
+    else:
+        legacy = legacy_raw
+        legacy_detail = ""
+        legacy_version = ""
     cipher = tls.get("cipher")
     rows = [
         {"label": "Host", "value": "{}:{}".format(host, port)},
@@ -1155,6 +1469,19 @@ def run_ssl_discovery(ctx: ToolContext) -> Optional[ToolResult]:
         {"label": "Cipher suite",
          "value": "{} ({} bits, {})".format(cipher[0], cipher[2], cipher[1])
          if cipher else "N/A"},
+        {"label": "Cipher assessment",
+         "value": "{} - key exchange {}, encryption {} {}, "
+                  "forward secrecy {}".format(
+                      (tls.get("cipher_analysis") or analyze_cipher(
+                          cipher[0] if cipher else None)).get("assessment"),
+                      (tls.get("cipher_analysis") or {}).get(
+                          "key_exchange", "unknown"),
+                      (tls.get("cipher_analysis") or {}).get(
+                          "encryption", "unknown"),
+                      (tls.get("cipher_analysis") or {}).get(
+                          "mode", ""),
+                      (tls.get("cipher_analysis") or {}).get(
+                          "forward_secrecy"))},
         {"label": "Hostname check",
          "value": "PASS ({})".format(matched_name) if matched
          else "FAIL - no SAN matches {}".format(host)},
@@ -1165,7 +1492,31 @@ def run_ssl_discovery(ctx: ToolContext) -> Optional[ToolResult]:
         {"label": "Self-signed", "value": "yes" if self_signed else "no"},
         {"label": "Legacy TLS (<=1.1)",
          "value": "accepted" if legacy is True else
-         "not accepted" if legacy is False else "check unavailable"},
+         "not accepted" if legacy is False else
+         "inconclusive - legacy probe could not be completed"},
+        # Certificate facts and protocol negotiation are separate
+        # checks: a valid certificate says nothing about which TLS
+        # versions the server accepts, and vice versa. Both rows
+        # report only what was actually observed in the handshake.
+        {"label": "Certificate check",
+         "value": "{} - chain {}, hostname {}, validity {}".format(
+             "PASS" if (tls.get("chain_ok") and matched
+                        and date_status == "valid") else "FAIL",
+             "verified" if tls.get("chain_ok") else "untrusted",
+             "match" if matched else "mismatch", date_status)},
+        {"label": "Protocol negotiation",
+         "value": "negotiated {} with cipher {} (actual handshake)"
+                  .format(tls.get("tls_version") or "unknown version",
+                          cipher[0] if cipher else "unknown cipher")},
+        {"label": "Legacy TLS probe",
+         "value": ("accepted - {}".format(
+                        legacy_detail or "legacy handshake completed")
+                    if legacy is True else
+                    "not accepted - {}".format(
+                        legacy_detail or "server rejected legacy TLS")
+                    if legacy is False else
+                    "inconclusive - {}".format(
+                        legacy_detail or "probe could not be completed"))},
         {"label": "Alt names",
          "value": ", ".join(sans[:20]) if sans else "None"},
     ]
@@ -1238,8 +1589,17 @@ def run_ssl_discovery(ctx: ToolContext) -> Optional[ToolResult]:
          "cipher": list(cipher) if cipher else None,
          "chain_ok": bool(tls.get("chain_ok")),
          "self_signed": self_signed, "legacy_tls": legacy,
+         "legacy_tls_detail": legacy_detail,
+         "legacy_negotiated_version": legacy_version,
+         "certificate_ok": bool(tls.get("chain_ok") and matched
+                                and date_status == "valid"),
+         "protocol": {"negotiated_version": tls.get("tls_version"),
+                      "cipher": list(cipher) if cipher else None,
+                      "legacy_accepted": legacy},
          "days_left": days_left, "ct_names": ct_names[:200],
-         "ct_status": ct_status},
+         "ct_status": ct_status,
+         "cipher_analysis": tls.get("cipher_analysis"),
+         "certificate_der_info": tls.get("certificate_der_info")},
         findings)
 
 

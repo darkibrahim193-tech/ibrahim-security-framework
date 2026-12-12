@@ -8,7 +8,6 @@ must succeed when the local cert is passed as a trusted CA.
 """
 
 import shutil
-import socket
 import socketserver
 import ssl
 import subprocess

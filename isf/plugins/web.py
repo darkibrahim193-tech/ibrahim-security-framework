@@ -20,6 +20,8 @@ import secrets
 import socket
 import ssl
 import tempfile
+import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -34,18 +36,18 @@ try:
 except ImportError:  # dnspython is optional at runtime
     dns = None
 
+from isf.core.dns_engine import query_dns as _query_dns
 from isf.core.report import ToolResult, make_finding
 from isf.core.utils import (
     escape_markup,
     MAX_REDIRECTS,
+    DNSResolutionError,
     SSRFBlockedError,
     describe_fetch_error,
     enforce_scope_host,
     get_session,
-    normalize_domain,
     normalize_url,
     resolve_and_validate_host,
-    resolve_hostname,
     safe_fetch,
     validate_domain,
     validate_host,
@@ -647,6 +649,29 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "result unreliable (was: {})".format(
                             len(largest), checked, item["evidence"]))
 
+    # All-403 WAF: when every baseline (random impossible paths)
+    # and every completed probe answer 403, a WAF/firewall is
+    # refusing everything — that is inconclusive for every path,
+    # not twenty access-restricted panel candidates.
+    completed = [item for item in results if not item["failed"]]
+    waf_blocked = bool(
+        baselines and completed
+        and all(b["status"] == 403 for b in baselines)
+        and all(item["status"] == "403" for item in completed))
+    if waf_blocked:
+        for item in completed:
+            if item["classification"] == "ACCESS RESTRICTED":
+                item["classification"] = "INCONCLUSIVE"
+                item["evidence"] = (
+                    "HTTP 403 on every path including random "
+                    "baselines - a WAF/firewall is refusing all "
+                    "requests, so this path is inconclusive, "
+                    "not an access-restricted panel")
+        ctx.console.print(
+            "[yellow][!] Every path returned HTTP 403, including "
+            "random baselines - a WAF/firewall is blocking the "
+            "scan; results are inconclusive.[/yellow]")
+
     counts = {name: 0 for name in ADMIN_CLASSIFICATIONS}
     for item in results:
         counts[item["classification"]] += 1
@@ -710,6 +735,10 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
     )
     if catch_all:
         summary = "Catch-all site - results unreliable. " + summary
+    if waf_blocked:
+        summary = ("WAF/firewall blocked every path (HTTP 403, "
+                   "including random baselines) - inconclusive. "
+                   + summary)
 
     def _chain_text(item: dict) -> str:
         parts = ["{} (HTTP {})".format(hop["url"], hop["status"])
@@ -748,6 +777,10 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
         "failed": item["failed"],
     } for item in results]
 
+    try:
+        session.close()
+    except Exception:
+        pass
     return ToolResult("admin-finder", "Admin Panel Finder", base_url, rows, summary,
                       {"found": actionable, "checked": checked,
                        "confirmed": counts["CONFIRMED CANDIDATE"],
@@ -756,6 +789,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                        "unverified": counts["UNVERIFIED"],
                        "catch_all": counts["CATCH-ALL"],
                        "catch_all_detected": catch_all,
+                       "waf_blocked": waf_blocked, "inconclusive_scan": waf_blocked,
                        "redirects": counts["REDIRECT"],
                        "soft_404": counts["SOFT-404"],
                        "not_found": counts["NOT FOUND"],
@@ -808,6 +842,7 @@ SUBDOMAIN_STATE_RESOLVED = "DNS Resolved"
 SUBDOMAIN_STATE_HTTP = "HTTP Reachable"
 SUBDOMAIN_STATE_HTTPS = "HTTPS Reachable"
 SUBDOMAIN_STATE_FAILED = "DNS Resolution Failed"
+SUBDOMAIN_STATE_NOT_CHECKED = "DNS Not Checked"
 
 #: Public fallback resolvers, used ONLY when the system resolver cannot
 #: be initialised — the normal state on Termux / NetHunter rootless,
@@ -879,54 +914,71 @@ def _query_crtsh(session: requests.Session, domain: str, timeout: int,
     return sorted(names), "ok", "{} names".format(len(names))
 
 
-def _resolve_records(host: str, timeout: float = 5.0) -> dict[str, object]:
-    """Validate the A and AAAA records of one host (system resolver).
+class _CnameList(list):
+    """CNAME targets plus the query status for that call."""
 
-    Returns ``{"a": [...], "aaaa": [...], "error": str}``. ``error`` is
-    set only when nothing resolved at all (NXDOMAIN, timeout or any
-    other resolver failure). ``resolve_hostname`` has a real timeout,
-    so a stalled resolver cannot hang the enumeration.
+    def __init__(self, values=(), status="SUCCESS"):
+        super().__init__(values)
+        self.status = status
+
+
+def _resolve_records(host: str, timeout: float = 5.0) -> dict[str, object]:
+    """Validate the A and AAAA records of one host via the DNS engine.
+
+    Returns ``{"a": [...], "aaaa": [...], "error": str, "status":
+    str, "statuses": {...}, "not_checked": bool}``. ``error`` is set
+    only when nothing resolved. ``not_checked`` is True when nothing
+    resolved and at least one query was inconclusive (timeout,
+    SERVFAIL, network error): that is never reported as a missing
+    or non-resolving name. Scope is enforced before any query.
     """
-    # Phase 6: DNS-layer scope — an out-of-scope name is refused
-    # before the resolver is touched (ScopeBlockedError propagates
-    # to the caller, which counts it separately from DNS failure).
     enforce_scope_host(host)
-    ips = resolve_hostname(host, timeout=timeout)
-    a = sorted({ip for ip in ips if "." in ip and ":" not in ip})
-    aaaa = sorted({ip for ip in ips if ":" in ip})
-    return {
-        "a": a,
-        "aaaa": aaaa,
-        "error": "" if (a or aaaa) else "DNS resolution failed or timed out",
-    }
+    if dns is None:
+        return {"a": [], "aaaa": [], "error": "dnspython is not installed",
+                "status": "UNKNOWN",
+                "statuses": {"A": "UNKNOWN", "AAAA": "UNKNOWN"},
+                "not_checked": True}
+    statuses = {}
+    found = {}
+    for rtype in ("A", "AAAA"):
+        result = _query_dns(host, rtype,
+                            timeout=max(1.0, float(timeout)))
+        statuses[rtype] = result.status
+        found[rtype] = sorted(set(result.values))
+    a, aaaa = found["A"], found["AAAA"]
+    answered = ("SUCCESS", "NO_DATA", "NXDOMAIN")
+    failed = [st for st in statuses.values() if st not in answered]
+    not_checked = not (a or aaaa) and bool(failed)
+    if a or aaaa:
+        status = "SUCCESS" if not failed else "PARTIAL"
+        error = ""
+    elif not_checked:
+        status = failed[0]
+        error = "not checked ({})".format(failed[0])
+    elif "NXDOMAIN" in statuses.values():
+        status = "NXDOMAIN"
+        error = "DNS resolution failed (NXDOMAIN)"
+    else:
+        status = "NO_DATA"
+        error = "DNS resolution failed or timed out"
+    return {"a": a, "aaaa": aaaa, "error": error, "status": status,
+            "statuses": statuses, "not_checked": not_checked}
 
 
 def _cname_lookup(host: str, timeout: float = 5.0) -> list[str]:
-    """Return the CNAME targets of a host, or [] when unavailable.
+    """Return the CNAME targets of a host (``.status`` attached).
 
-    Uses dnspython when installed (system resolver, public fallback
-    on Termux where /etc/resolv.conf is absent). Any DNS error means
-    "no CNAME answer", never a failure of the whole enumeration.
-    Only called for hosts that already resolved, so a dead name costs
-    no extra query.
+    Runs through the shared DNS engine (system resolver first,
+    public fallback resolvers next, per-attempt timeouts, TCP 53
+    fallback). A failed query returns an empty list whose
+    ``status`` names the failure, so callers report "not checked"
+    instead of claiming there is no CNAME.
     """
-    if dns is None:
-        return []
     enforce_scope_host(host)
-    try:
-        resolver = dns.resolver.Resolver()
-        if not resolver.nameservers:
-            raise dns.exception.DNSException("No nameservers configured.")
-    except (dns.exception.DNSException, OSError):
-        resolver = dns.resolver.Resolver(configure=False)
-        resolver.nameservers = list(_FALLBACK_NAMESERVERS)
-    resolver.lifetime = max(1.0, timeout)
-    resolver.timeout = max(1.0, timeout)
-    try:
-        answers = resolver.resolve(host, "CNAME")
-        return [str(answer.target).rstrip(".") for answer in answers]
-    except Exception:
-        return []
+    if dns is None:
+        return _CnameList([], "UNKNOWN")
+    result = _query_dns(host, "CNAME", timeout=max(1.0, float(timeout)))
+    return _CnameList(list(result.values), result.status)
 
 
 def _classify_records(records: dict[str, object], wildcard_v4: set[str],
@@ -974,7 +1026,8 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     ("crt.sh", "wordlist" or "crt.sh + wordlist" — never duplicated),
     is validated against A / AAAA / CNAME records, and is reported
     with one state: Discovered, DNS Resolved, HTTP/HTTPS Reachable
-    (only with --http-check) or DNS Resolution Failed. A name that
+    (only with --http-check), DNS Resolution Failed (answered: no
+    address) or DNS Not Checked (timeout/error: inconclusive). A name that
     only resolves because of wildcard DNS is excluded and counted,
     not reported as live. DNS-resolved is never presented as proof
     of a live website.
@@ -1007,18 +1060,22 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     # --- Wildcard DNS detection (IPv4 and IPv6) ---
     wildcard_v4: set[str] = set()
     wildcard_v6: set[str] = set()
+    wildcard_status = "SUCCESS"
     for _ in range(3):
-        probe = "isf-wildcard-{}-{}".format(secrets.token_hex(3), domain)
+        probe = "isf-wildcard-{}.{}".format(secrets.token_hex(4), domain)
         try:
-            enforce_scope_host(probe)
+            probe_records = _resolve_records(probe, timeout=ctx.timeout)
         except SSRFBlockedError:
             # Scope does not cover subdomains of the target (declare
             # '*.{}' to enumerate them); wildcard detection and the
             # per-name DNS validation below are scope-blocked, and
             # the summary says so instead of faking DNS failures.
+            wildcard_status = "SCOPE_BLOCKED"
             break
-        for ip in resolve_hostname(probe):
-            (wildcard_v6 if ":" in ip else wildcard_v4).add(ip)
+        wildcard_v4.update(probe_records["a"])  # type: ignore[arg-type]
+        wildcard_v6.update(probe_records["aaaa"])  # type: ignore[arg-type]
+        if probe_records.get("not_checked"):
+            wildcard_status = str(probe_records.get("status", "UNKNOWN"))
     wildcard_ips = wildcard_v4 | wildcard_v6
     if wildcard_ips:
         ctx.console.print(
@@ -1068,6 +1125,7 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     # once with source "crt.sh + wordlist".
     found: dict[str, dict[str, object]] = {}
     wordlist_failed = 0
+    wordlist_not_checked = 0
     wildcard_excluded = 0
     scope_blocked = 0
 
@@ -1079,8 +1137,10 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
             # separately so it is never reported as a DNS failure.
             return host, {"a": [], "aaaa": [], "error": "scope blocked"}, [], [], False, [], True
         except Exception:
-            # A single broken resolver answer must never kill the run.
-            records = {"a": [], "aaaa": [], "error": "DNS lookup error"}
+            # A single broken resolver answer must never kill the
+            # run; it is inconclusive, not a resolution failure.
+            records = {"a": [], "aaaa": [], "error": "not checked (UNKNOWN)",
+                       "status": "UNKNOWN", "not_checked": True}
         live_a, live_aaaa, is_wildcard = _classify_records(records, wildcard_v4, wildcard_v6)
         cnames: list[str] = []
         if live_a or live_aaaa:
@@ -1105,24 +1165,34 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 wildcard_excluded += 1
                 continue
             if not live_a and not live_aaaa:
+                not_checked = bool(records.get("not_checked"))
                 if host in crtsh_set:
-                    # Discovered by crt.sh but does not resolve: keep it
-                    # and say so, instead of silently dropping it or
-                    # calling it live.
+                    # Discovered by crt.sh but not resolved: keep it
+                    # and say exactly why — confirmed failure, or
+                    # not checked when the query was inconclusive.
                     found[host] = {
                         "subdomain": host, "sources": sources,
-                        "state": SUBDOMAIN_STATE_FAILED,
+                        "state": (SUBDOMAIN_STATE_NOT_CHECKED
+                                  if not_checked
+                                  else SUBDOMAIN_STATE_FAILED),
                         "a": [], "aaaa": [], "cname": [],
-                        "cname_checked": dns is not None,
+                        "cname_checked": False,
+                        "dns_status": str(records.get("status", "")),
                     }
+                elif not_checked:
+                    wordlist_not_checked += 1
                 else:
                     wordlist_failed += 1
                 continue
+            cname_status = getattr(cnames, "status", None)
             found[host] = {
                 "subdomain": host, "sources": sources,
                 "state": SUBDOMAIN_STATE_RESOLVED,
-                "a": live_a, "aaaa": live_aaaa, "cname": cnames,
-                "cname_checked": dns is not None,
+                "a": live_a, "aaaa": live_aaaa, "cname": list(cnames),
+                "cname_checked": cname_status in (
+                    "SUCCESS", "NO_DATA", "NXDOMAIN", None),
+                "cname_status": cname_status or "",
+                "dns_status": str(records.get("status", "")),
             }
 
     # --- Optional active check: HTTP/HTTPS reachability (opt-in only) ---
@@ -1146,6 +1216,7 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
         SUBDOMAIN_STATE_HTTP: 0,
         SUBDOMAIN_STATE_HTTPS: 0,
         SUBDOMAIN_STATE_FAILED: 0,
+        SUBDOMAIN_STATE_NOT_CHECKED: 0,
     }
     for host in sorted(found):
         entry = found[host]
@@ -1157,6 +1228,8 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
         ip = a_list[0] if a_list else (aaaa_list[0] if aaaa_list else "")
         if entry["cname_checked"]:
             cname_text = ", ".join(cname_list) if cname_list else "-"
+        elif entry.get("cname_status"):
+            cname_text = "not checked ({})".format(entry["cname_status"])
         else:
             cname_text = "not checked"
         rows.append({
@@ -1167,11 +1240,17 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
             "a": ", ".join(a_list) if a_list else "-",
             "aaaa": ", ".join(aaaa_list) if aaaa_list else "-",
             "cname": cname_text,
+            "dns_status": str(entry.get("dns_status", "")),
         })
     for row in rows:
-        if row["state"] == SUBDOMAIN_STATE_FAILED:
-            ctx.console.print("[dim][-] {}  ({} - DNS resolution failed)[/dim]".format(
-                escape_markup(row["subdomain"]), escape_markup(row["source"])))
+        if row["state"] in (SUBDOMAIN_STATE_FAILED,
+                            SUBDOMAIN_STATE_NOT_CHECKED):
+            ctx.console.print("[dim][-] {}  ({} - {})[/dim]".format(
+                escape_markup(row["subdomain"]),
+                escape_markup(row["source"]),
+                "DNS resolution failed"
+                if row["state"] == SUBDOMAIN_STATE_FAILED
+                else "not checked ({})".format(row["dns_status"])))
         else:
             ctx.console.print("[green][+] FOUND[/green] {}  ->  {}  ({}, {})".format(
                 escape_markup(row["subdomain"]), escape_markup(row["ip"]),
@@ -1184,12 +1263,14 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
     both = sum(1 for e in found.values() if len(e["sources"]) == 2)  # type: ignore[arg-type]
     summary = (
         "Subdomain enumeration for {}: {} discovered ({} from crt.sh, {} from wordlist, {} from both); "
-        "{} DNS-resolved, {} HTTP(S)-reachable, {} DNS resolution failed, {} excluded as wildcard DNS. "
-        "crt.sh: {}. Wordlist: {} checked, {} did not resolve. "
+        "{} DNS-resolved, {} HTTP(S)-reachable, {} DNS resolution failed, {} not checked, {} excluded as wildcard DNS. "
+        "crt.sh: {}. Wordlist: {} checked, {} did not resolve, {} not checked. "
         "States: DNS-resolved names validated; HTTP(S)-reachable names answered.".format(
             domain, discovered, crtsh_only, wordlist_only, both,
             resolved_count, reachable_count, counts[SUBDOMAIN_STATE_FAILED],
+            counts[SUBDOMAIN_STATE_NOT_CHECKED] + wordlist_not_checked,
             wildcard_excluded, crtsh_detail, len(words), wordlist_failed,
+            wordlist_not_checked,
         )
     )
     if scope_blocked:
@@ -1200,6 +1281,7 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
         )
     return ToolResult("subdomain-finder", "Subdomain Finder", domain, rows, summary,
                       {"wildcard": sorted(wildcard_ips),
+                       "wildcard_status": wildcard_status,
                        "http_check": http_check,
                        "sources": {
                            "crt.sh": {"status": crtsh_status, "detail": crtsh_detail,
@@ -1214,6 +1296,7 @@ def run_subdomain_finder(ctx: ToolContext) -> Optional[ToolResult]:
                                   "http_reachable": counts[SUBDOMAIN_STATE_HTTP],
                                   "https_reachable": counts[SUBDOMAIN_STATE_HTTPS],
                                   "dns_failed": counts[SUBDOMAIN_STATE_FAILED],
+                                  "dns_not_checked": counts[SUBDOMAIN_STATE_NOT_CHECKED] + wordlist_not_checked,
                                   "wildcard_excluded": wildcard_excluded}})
 
 
@@ -1291,9 +1374,16 @@ def _match_hostname(cert: dict, host: str) -> tuple[bool, str, Optional[str]]:
     except ValueError:
         is_ip = False
     if is_ip:
+        host_ip = ipaddress.ip_address(host)
         for name in _san_ip_names(cert):
-            if name == host:
-                return True, "exact", name
+            try:
+                # Compare addresses, not text: OpenSSL renders an
+                # IPv6 SAN expanded (0:0:...:1) while the target
+                # may be compressed (::1).
+                if ipaddress.ip_address(name) == host_ip:
+                    return True, "exact", name
+            except ValueError:
+                continue
         return False, "none", None
     for name in _san_dns_names(cert):
         if _dnsname_match(name, host):
@@ -1420,215 +1510,2334 @@ def _decode_peer_cert(secure) -> dict:
             pass
 
 
-def _fetch_certificate(
-    host: str, timeout: float, allow_private: bool = False
-) -> tuple[dict, Optional[str], Optional[tuple], bool, str]:
-    """Fetch the peer certificate for ``host`` on port 443 with SNI.
+# --- Professional TLS & SSL Security Analyzer (tool 19, ssl-info) --------
+#
+# One shared TLS engine for tool 19 (ssl-info) and tool 58
+# (ssl-discovery, which imports from here): target normalisation,
+# per-protocol handshake probing, cipher analysis, certificate and
+# chain analysis, and verdicts. No second copy lives anywhere else.
+#
+# Honesty rules enforced by this engine:
+# * A protocol is SUPPORTED only when a handshake pinned to that
+#   exact protocol actually negotiated it. A local OpenSSL build
+#   that cannot offer a protocol yields NOT TESTABLE - never a
+#   server rejection and never "disabled".
+# * The trust verdict comes only from the primary handshake with
+#   certificate verification ON against the system trust store.
+#   Protocol/weak-cipher/SNI probes and the certificate-inspection
+#   retry after a verification failure use unverified handshakes
+#   solely to observe negotiation and read the presented
+#   certificate; they are labelled as inspection and never upgrade
+#   the trust verdict.
+# * Certificate validity and protocol security are judged
+#   independently: a valid certificate does not make a legacy
+#   protocol configuration secure, and TLS 1.3 support does not
+#   prove legacy protocols are disabled.
+# * Anything the local TLS API cannot observe is NOT TESTED, and a
+#   missing optional feature (ALPN, OCSP stapling, resumption, CT)
+#   is an observation, never a vulnerability finding.
 
-    Returns ``(cert, tls_version, cipher, chain_ok, chain_error)``.
-    The host is validated and resolved exactly once through
-    ``resolve_and_validate_host`` and the TCP connection is pinned
-    to a validated public address (SNI keeps the original hostname),
-    so a private/metadata target or a DNS answer that changes after
-    validation can never move the connection. The first attempt uses
-    the default verifying context (system trust store, TLS
-    verification ON, ``check_hostname=False`` because the hostname
-    is verified separately by ``_match_hostname`` so each check can
-    be reported on its own). If the handshake fails only because the
-    chain is untrusted or the dates are bad
-    (``SSLCertVerificationError``), the connection is retried once
-    with a non-verifying context for the sole purpose of reading the
-    presented certificate; ``chain_ok`` stays False and the original
-    verification error is kept as ``chain_error``. The certificate is
-    never reported as trusted on the basis of that second connection.
-    Network errors (DNS, refused, timeout) propagate to the caller.
+
+class _LocalTLSUnavailable(Exception):
+    """The local OpenSSL/Python TLS stack cannot offer a probe."""
+
+
+#: (label, ssl.TLSVersion attribute, ssl.HAS_* attribute, legacy)
+_TLS_PROTOCOL_SPECS = (
+    ("SSLv2", None, "HAS_SSLv2", True),
+    ("SSLv3", "SSLv3", "HAS_SSLv3", True),
+    ("TLS 1.0", "TLSv1", "HAS_TLSv1", True),
+    ("TLS 1.1", "TLSv1_1", "HAS_TLSv1_1", True),
+    ("TLS 1.2", "TLSv1_2", "HAS_TLSv1_2", False),
+    ("TLS 1.3", "TLSv1_3", "HAS_TLSv1_3", False),
+)
+
+#: Negotiated version strings reported by SSLSocket.version().
+_TLS_NEGOTIATED_NAMES = {
+    "SSLv2": "SSLv2",
+    "SSLv3": "SSLv3",
+    "TLS 1.0": "TLSv1",
+    "TLS 1.1": "TLSv1.1",
+    "TLS 1.2": "TLSv1.2",
+    "TLS 1.3": "TLSv1.3",
+}
+
+_LEGACY_PROTOCOLS = ("SSLv2", "SSLv3", "TLS 1.0", "TLS 1.1")
+
+
+def parse_tls_target(raw, option_port=None):
+    """Normalise a TLS target to ``(host, port)``.
+
+    Accepts a URL (``https://example.com:8443/path``), a bare
+    domain, ``host:port``, an IPv4 literal, a bracketed or bare
+    IPv6 literal (``[::1]:8443``, ``::1``). The port defaults to
+    443; an explicit ``--port`` option overrides any port in the
+    target text. Userinfo in a URL is discarded, never echoed.
+    Raises ValueError for anything that is not a valid host/port.
     """
-    ascii_host, ips = resolve_and_validate_host(
-        host, allow_private=allow_private, timeout=max(1.0, float(timeout)))
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("No target entered. Enter a domain like "
+                         "'example.com' or 'example.com:8443'.")
+    port = None
+    host = ""
+    if "://" in text:
+        parsed = urlparse(text)
+        if parsed.scheme.lower() not in ("https", "http", "tls", "ssl"):
+            raise ValueError(
+                "Unsupported scheme '{}'. Use a domain, host:port or "
+                "an https:// URL.".format(parsed.scheme))
+        host = parsed.hostname or ""
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ValueError("Invalid port in target '{}'.".format(text))
+    else:
+        candidate = text.split("/")[0].split("?")[0].split("#")[0]
+        if "@" in candidate:
+            candidate = candidate.rsplit("@", 1)[1]
+        if candidate.startswith("["):
+            closing = candidate.find("]")
+            if closing < 0:
+                raise ValueError("Invalid bracketed host '{}'.".format(text))
+            host = candidate[1:closing]
+            rest = candidate[closing + 1:]
+            if rest:
+                if not rest.startswith(":") or not rest[1:].isdigit():
+                    raise ValueError(
+                        "Invalid port in target '{}'.".format(text))
+                port = int(rest[1:])
+        elif candidate.count(":") == 1:
+            host_part, _, port_part = candidate.partition(":")
+            if not port_part.isdigit():
+                raise ValueError(
+                    "Invalid port in target '{}'.".format(text))
+            host, port = host_part, int(port_part)
+        else:
+            # Bare domain / IPv4 / bare IPv6 literal (many colons).
+            host = candidate
+    if option_port is not None and str(option_port) != "":
+        try:
+            port = int(option_port)
+        except (TypeError, ValueError):
+            raise ValueError("--port must be a number between 1 and 65535.")
+    if port is None:
+        port = 443
+    if not 1 <= port <= 65535:
+        raise ValueError("Port {} is out of range (1-65535).".format(port))
+    host = host.strip().rstrip(".")
+    try:
+        host = validate_domain(host)
+    except ValueError:
+        host = validate_host(host)
+    return host, port
 
-    def _connect():
-        last_error = None
-        for ip in ips:
+
+def openssl_capabilities() -> dict:
+    """What the local TLS stack can offer, protocol by protocol."""
+    protocols = {}
+    for label, _version_attr, has_attr, _legacy in _TLS_PROTOCOL_SPECS:
+        protocols[label] = bool(getattr(ssl, has_attr, False))
+    return {
+        "openssl_version": getattr(ssl, "OPENSSL_VERSION", "unknown"),
+        "python_ssl_has_alpn": bool(getattr(ssl, "HAS_ALPN", False)),
+        "protocols_offerable": protocols,
+    }
+
+
+def _tls_version_value(label):
+    """ssl.TLSVersion member for a protocol label, or None."""
+    for spec_label, version_attr, _has, _legacy in _TLS_PROTOCOL_SPECS:
+        if spec_label == label:
+            if version_attr is None:
+                return None
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                return getattr(ssl.TLSVersion, version_attr, None)
+    return None
+
+
+def _make_probe_context(label):
+    """Unverified context pinned to exactly one protocol.
+
+    Raises _LocalTLSUnavailable when the local stack cannot offer
+    the protocol (missing HAS_* flag, no TLSVersion member, or the
+    context/cipher configuration is refused locally). That is a
+    statement about this machine, never about the server.
+    """
+    spec = None
+    for entry in _TLS_PROTOCOL_SPECS:
+        if entry[0] == label:
+            spec = entry
+            break
+    if spec is None:
+        raise _LocalTLSUnavailable("unknown protocol {}".format(label))
+    _label, _version_attr, has_attr, legacy = spec
+    if not getattr(ssl, has_attr, False):
+        raise _LocalTLSUnavailable(
+            "local OpenSSL ({}) does not offer {}".format(
+                getattr(ssl, "OPENSSL_VERSION", "unknown"), label))
+    version = _tls_version_value(label)
+    if version is None:
+        raise _LocalTLSUnavailable(
+            "local Python TLS API has no {} version selector".format(label))
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            context.minimum_version = version
+            context.maximum_version = version
+        if legacy:
+            # Legacy protocols and their cipher suites sit below the
+            # default security level; offering them for this probe
+            # only is what makes the test a real handshake test.
+            context.set_ciphers("DEFAULT@SECLEVEL=0")
+    except _LocalTLSUnavailable:
+        raise
+    except Exception as exc:
+        raise _LocalTLSUnavailable(
+            "local TLS stack cannot configure a {} probe ({}: {})".format(
+                label, type(exc).__name__, exc))
+    return context
+
+
+# --- Cipher suite analysis -------------------------------------------------
+#
+# Parsed from the negotiated suite name (and the secret-bits count
+# the handshake reports). Properties that the name does not carry
+# are reported as unknown, never invented. The certificate
+# signature algorithm, the handshake signature algorithm and the
+# cipher-suite hash are three different things and are reported in
+# three different fields.
+
+_TLS13_CIPHERS = {
+    "TLS_AES_128_GCM_SHA256": ("AES-128", "GCM", 128, "SHA256"),
+    "TLS_AES_256_GCM_SHA384": ("AES-256", "GCM", 256, "SHA384"),
+    "TLS_CHACHA20_POLY1305_SHA256": ("ChaCha20", "Poly1305", 256, "SHA256"),
+    "TLS_AES_128_CCM_SHA256": ("AES-128", "CCM", 128, "SHA256"),
+    "TLS_AES_128_CCM_8_SHA256": ("AES-128", "CCM-8", 128, "SHA256"),
+}
+
+
+def analyze_cipher(name, protocol=None, bits=None) -> dict:
+    """Classify one negotiated cipher suite from its name.
+
+    Returns key exchange, authentication, encryption, mode, hash
+    (with its role: MAC, PRF or HKDF), key size when the name or
+    the handshake states it, forward secrecy, weak flags and an
+    assessment of STRONG / ACCEPTABLE / WEAK / INCONCLUSIVE.
+    """
+    raw = str(name or "").strip()
+    upper = raw.upper()
+    result = {
+        "name": raw or None,
+        "protocol": protocol,
+        "key_exchange": "unknown",
+        "authentication": "unknown",
+        "encryption": "unknown",
+        "mode": "unknown",
+        "cipher_hash": None,
+        "hash_role": None,
+        "key_size_bits": int(bits) if isinstance(bits, int) and bits else None,
+        "forward_secrecy": None,
+        "weak_flags": [],
+        "notes": [],
+        "assessment": "INCONCLUSIVE",
+    }
+    if not raw:
+        result["notes"].append("no cipher suite was negotiated")
+        return result
+    weak = result["weak_flags"]
+    notes = result["notes"]
+
+    if upper in _TLS13_CIPHERS:
+        encryption, mode, key_bits, hash_name = _TLS13_CIPHERS[upper]
+        result.update({
+            "key_exchange": "ephemeral Diffie-Hellman (TLS 1.3)",
+            "authentication": "certificate (see certificate signature)",
+            "encryption": encryption,
+            "mode": mode,
+            "cipher_hash": hash_name,
+            "hash_role": "HKDF",
+            "forward_secrecy": True,
+            "assessment": "STRONG",
+        })
+        if result["key_size_bits"] is None:
+            result["key_size_bits"] = key_bits
+        notes.append("TLS 1.3 suite: AEAD encryption with ephemeral "
+                     "key exchange; the hash is the HKDF hash, not a MAC")
+        return result
+
+    tokens = upper.split("-")
+    joined = "-".join(tokens)
+    # Key exchange / authentication prefix.
+    kx_map = (
+        ("ECDHE", "ECDHE", True),
+        ("DHE", "DHE", True),
+        ("AECDH", "anonymous ECDH", True),
+        ("ADH", "anonymous DH", True),
+        ("ECDH", "static ECDH", False),
+        ("DH", "static DH", False),
+        ("RSA", "RSA", False),
+        ("PSK", "PSK", False),
+        ("SRP", "SRP", True),
+    )
+    rest = tokens
+    for prefix, label, forward in kx_map:
+        if tokens and tokens[0] == prefix:
+            result["key_exchange"] = label
+            result["forward_secrecy"] = forward
+            rest = tokens[1:]
+            if prefix in ("AECDH", "ADH"):
+                weak.append("anonymous_key_exchange")
+                result["authentication"] = "none (anonymous)"
+            elif prefix == "RSA":
+                weak.append("rsa_key_exchange_no_forward_secrecy")
+                result["authentication"] = "RSA certificate"
+            elif prefix in ("ECDH", "DH"):
+                weak.append("static_key_exchange_no_forward_secrecy")
+            break
+    else:
+        # Suites like AES128-SHA carry implicit RSA key exchange.
+        if tokens and re.match(r"^(AES|CAMELLIA|ARIA|SEED|DES|RC4|NULL|IDEA)",
+                               tokens[0]):
+            result["key_exchange"] = "RSA (implicit)"
+            result["forward_secrecy"] = False
+            result["authentication"] = "RSA certificate"
+            weak.append("rsa_key_exchange_no_forward_secrecy")
+    if rest and rest[0] in ("RSA", "ECDSA", "DSS", "PSK"):
+        if result["authentication"] == "unknown":
+            result["authentication"] = rest[0] + " certificate"
+        rest = rest[1:]
+    body = "-".join(rest) if rest else joined
+
+    # Encryption + mode.
+    enc_patterns = (
+        (r"AES-?128|AES128", "AES-128", 128),
+        (r"AES-?256|AES256", "AES-256", 256),
+        (r"CHACHA20", "ChaCha20", 256),
+        (r"CAMELLIA128", "Camellia-128", 128),
+        (r"CAMELLIA256", "Camellia-256", 256),
+        (r"ARIA128", "ARIA-128", 128),
+        (r"ARIA256", "ARIA-256", 256),
+        (r"SEED", "SEED", 128),
+        (r"DES-CBC3|3DES", "3DES", 168),
+        (r"DES", "DES", 56),
+        (r"RC4", "RC4", 128),
+        (r"IDEA", "IDEA", 128),
+        (r"NULL", "NULL (no encryption)", 0),
+    )
+    for pattern, label, key_bits in enc_patterns:
+        if re.search(pattern, body):
+            result["encryption"] = label
+            if result["key_size_bits"] is None:
+                result["key_size_bits"] = key_bits
+            break
+    if "POLY1305" in body:
+        result["mode"] = "Poly1305 (AEAD)"
+    elif "GCM" in body:
+        result["mode"] = "GCM (AEAD)"
+    elif "CCM" in body:
+        result["mode"] = "CCM (AEAD)"
+    elif result["encryption"] in ("RC4", "NULL (no encryption)"):
+        result["mode"] = "stream"
+    elif result["encryption"] != "unknown":
+        result["mode"] = "CBC"
+        notes.append("CBC mode suite (pre-AEAD construction)")
+
+    # Hash: the trailing token. In CBC/stream suites it is the MAC;
+    # in AEAD suites (TLS <= 1.2) it is the PRF hash.
+    hash_name = None
+    for token in ("SHA384", "SHA256", "SHA224", "SHA", "MD5"):
+        if body.endswith(token) or ("-" + token) in body:
+            hash_name = "SHA1" if token == "SHA" else token
+            break
+    if hash_name:
+        result["cipher_hash"] = hash_name
+        result["hash_role"] = ("PRF" if "AEAD" in result["mode"]
+                               else "MAC")
+    if "EXPORT" in joined:
+        weak.append("export_grade")
+    if result["encryption"] == "RC4":
+        weak.append("rc4")
+    if result["encryption"] == "DES":
+        weak.append("des")
+    if result["encryption"] == "3DES":
+        weak.append("3des")
+    if result["encryption"] == "NULL (no encryption)":
+        weak.append("null_encryption")
+    if hash_name == "MD5":
+        weak.append("md5_mac")
+    if hash_name == "SHA1":
+        weak.append("sha1_mac")
+    if (result["key_size_bits"] is not None
+            and 0 < result["key_size_bits"] < 128):
+        weak.append("key_size_below_128_bits")
+
+    if result["encryption"] == "unknown" and not weak:
+        result["assessment"] = "INCONCLUSIVE"
+        notes.append("suite name not recognised; properties not assumed")
+    elif weak:
+        result["assessment"] = "WEAK"
+    elif "AEAD" in result["mode"] and result["forward_secrecy"]:
+        result["assessment"] = "STRONG"
+    else:
+        result["assessment"] = "ACCEPTABLE"
+    return result
+
+
+# --- Certificate DER parsing (stdlib only) ---------------------------------
+#
+# getpeercert() does not expose the signature algorithm, public-key
+# algorithm/size, basic constraints or CT extension. A small,
+# defensive ASN.1 DER reader extracts exactly those fields from the
+# presented leaf (and from chain certificates when the TLS API
+# enumerates them). Any parse failure returns {} and the caller
+# reports those fields as not available instead of guessing.
+
+_OID_SIGNATURE_ALGORITHMS = {
+    "1.2.840.113549.1.1.2": ("md5WithRSAEncryption", "MD5"),
+    "1.2.840.113549.1.1.3": ("md5WithRSAEncryption", "MD5"),
+    "1.2.840.113549.1.1.4": ("md5WithRSAEncryption", "MD5"),
+    "1.2.840.113549.1.1.5": ("sha1WithRSAEncryption", "SHA1"),
+    "1.2.840.113549.1.1.11": ("sha256WithRSAEncryption", "SHA256"),
+    "1.2.840.113549.1.1.12": ("sha384WithRSAEncryption", "SHA384"),
+    "1.2.840.113549.1.1.13": ("sha512WithRSAEncryption", "SHA512"),
+    "1.2.840.113549.1.1.14": ("sha224WithRSAEncryption", "SHA224"),
+    "1.2.840.113549.1.1.10": ("RSASSA-PSS", None),
+    "1.2.840.10045.4.1": ("ecdsa-with-SHA1", "SHA1"),
+    "1.2.840.10045.4.3.1": ("ecdsa-with-SHA224", "SHA224"),
+    "1.2.840.10045.4.3.2": ("ecdsa-with-SHA256", "SHA256"),
+    "1.2.840.10045.4.3.3": ("ecdsa-with-SHA384", "SHA384"),
+    "1.2.840.10045.4.3.4": ("ecdsa-with-SHA512", "SHA512"),
+    "1.3.101.112": ("Ed25519", None),
+    "1.3.101.113": ("Ed448", None),
+    "2.16.840.1.101.3.4.3.1": ("dsa-with-SHA224", "SHA224"),
+    "2.16.840.1.101.3.4.3.2": ("dsa-with-SHA256", "SHA256"),
+    "1.2.840.10040.4.3": ("dsa-with-SHA1", "SHA1"),
+}
+
+_OID_PUBLIC_KEY_ALGORITHMS = {
+    "1.2.840.113549.1.1.1": "RSA",
+    "1.2.840.113549.1.1.10": "RSA-PSS",
+    "1.2.840.10045.2.1": "EC",
+    "1.3.101.112": "Ed25519",
+    "1.3.101.113": "Ed448",
+    "1.2.840.10040.4.1": "DSA",
+    "1.2.840.113549.1.3.1": "DH",
+}
+
+_OID_EC_CURVES = {
+    "1.2.840.10045.3.1.7": ("prime256v1 (P-256)", 256),
+    "1.3.132.0.34": ("secp384r1 (P-384)", 384),
+    "1.3.132.0.35": ("secp521r1 (P-521)", 521),
+    "1.3.132.0.10": ("secp256k1", 256),
+    "1.3.132.0.33": ("secp224r1 (P-224)", 224),
+    "1.2.840.10045.3.1.1": ("prime192v1 (P-192)", 192),
+}
+
+_OID_NAME_ATTRIBUTES = {
+    "2.5.4.3": "CN",
+    "2.5.4.6": "C",
+    "2.5.4.7": "L",
+    "2.5.4.8": "ST",
+    "2.5.4.10": "O",
+    "2.5.4.11": "OU",
+    "1.2.840.113549.1.9.1": "emailAddress",
+}
+
+
+def _der_read(data, offset, end):
+    """Read one DER TLV. Returns (tag, content_start, content_end)."""
+    if offset >= end or offset + 2 > len(data):
+        raise ValueError("truncated DER")
+    tag = data[offset]
+    pos = offset + 1
+    if tag & 0x1F == 0x1F:  # multi-byte tag number
+        while pos < end and data[pos] & 0x80:
+            pos += 1
+        pos += 1
+    if pos >= end:
+        raise ValueError("truncated DER length")
+    first = data[pos]
+    pos += 1
+    if first & 0x80:
+        count = first & 0x7F
+        if count == 0 or count > 4 or pos + count > end:
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(data[pos:pos + count], "big")
+        pos += count
+    else:
+        length = first
+    content_end = pos + length
+    if content_end > end or content_end > len(data):
+        raise ValueError("DER length overruns buffer")
+    return tag, pos, content_end
+
+
+def _der_children(data, start, end):
+    """List of (tag, content_start, content_end) inside a container."""
+    children = []
+    pos = start
+    while pos < end:
+        tag, content_start, content_end = _der_read(data, pos, end)
+        children.append((tag, content_start, content_end))
+        pos = content_end
+    return children
+
+
+def _der_oid(data, start, end):
+    if start >= end:
+        return ""
+    first = data[start]
+    parts = [first // 40, first % 40]
+    value = 0
+    for byte in data[start + 1:end]:
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            parts.append(value)
+            value = 0
+    return ".".join(str(part) for part in parts)
+
+
+def _der_string(data, tag, start, end):
+    raw = data[start:end]
+    try:
+        if tag == 0x1E:  # BMPString
+            return raw.decode("utf-16-be", "replace")
+        if tag == 0x14:  # TeletexString: treat as latin-1
+            return raw.decode("latin-1", "replace")
+        return raw.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _der_name(data, start, end):
+    """RDNSequence -> (display string, {attribute: value})."""
+    attrs = {}
+    display = []
+    for _tag, rdn_start, rdn_end in _der_children(data, start, end):
+        for _atag, atv_start, atv_end in _der_children(
+                data, rdn_start, rdn_end):
+            pair = _der_children(data, atv_start, atv_end)
+            if len(pair) != 2:
+                continue
+            oid = _der_oid(data, pair[0][1], pair[0][2])
+            value = _der_string(data, pair[1][0], pair[1][1], pair[1][2])
+            label = _OID_NAME_ATTRIBUTES.get(oid, oid)
+            attrs.setdefault(label, value)
+            display.append("{}={}".format(label, value))
+    return ", ".join(display), attrs
+
+
+def _der_time(data, tag, start, end):
+    text = data[start:end].decode("ascii", "replace").strip()
+    try:
+        if tag == 0x17:  # UTCTime YYMMDDHHMMSSZ
+            year = int(text[0:2])
+            year += 2000 if year < 50 else 1900
+            moment = datetime(year, int(text[2:4]), int(text[4:6]),
+                              int(text[6:8]), int(text[8:10]),
+                              int(text[10:12]), tzinfo=timezone.utc)
+        else:  # GeneralizedTime YYYYMMDDHHMMSSZ
+            moment = datetime(int(text[0:4]), int(text[4:6]),
+                              int(text[6:8]), int(text[8:10]),
+                              int(text[10:12]), int(text[12:14]),
+                              tzinfo=timezone.utc)
+    except (ValueError, IndexError):
+        return None
+    return moment
+
+
+def parse_certificate_der(der) -> dict:
+    """Extract certificate fields from DER bytes; {} on any failure."""
+    if not isinstance(der, (bytes, bytearray)) or not der:
+        return {}
+    data = bytes(der)
+    try:
+        tag, cert_start, cert_end = _der_read(data, 0, len(data))
+        if tag != 0x30:
+            return {}
+        parts = _der_children(data, cert_start, cert_end)
+        if len(parts) < 3:
+            return {}
+        tbs_tag, tbs_start, tbs_end = parts[0]
+        if tbs_tag != 0x30:
+            return {}
+        # Outer signature algorithm.
+        sig_children = _der_children(data, parts[1][1], parts[1][2])
+        sig_oid = (_der_oid(data, sig_children[0][1], sig_children[0][2])
+                   if sig_children else "")
+        sig_name, sig_hash = _OID_SIGNATURE_ALGORITHMS.get(
+            sig_oid, (sig_oid or None, None))
+
+        fields = _der_children(data, tbs_start, tbs_end)
+        index = 0
+        if fields and fields[0][0] == 0xA0:  # [0] version
+            index = 1
+        serial_raw = data[fields[index][1]:fields[index][2]]
+        serial = serial_raw.hex().upper().lstrip("0") or "0"
+        if len(serial) % 2:
+            serial = "0" + serial
+        # fields: serial, signature, issuer, validity, subject, spki, ...
+        issuer_start, issuer_end = fields[index + 2][1], fields[index + 2][2]
+        subject_start, subject_end = (fields[index + 4][1],
+                                      fields[index + 4][2])
+        issuer_text, issuer_attrs = _der_name(data, issuer_start, issuer_end)
+        subject_text, subject_attrs = _der_name(
+            data, subject_start, subject_end)
+        validity = _der_children(
+            data, fields[index + 3][1], fields[index + 3][2])
+        not_before = (_der_time(data, validity[0][0], validity[0][1],
+                                validity[0][2]) if len(validity) > 0 else None)
+        not_after = (_der_time(data, validity[1][0], validity[1][1],
+                               validity[1][2]) if len(validity) > 1 else None)
+
+        # SubjectPublicKeyInfo.
+        spki = _der_children(data, fields[index + 5][1], fields[index + 5][2])
+        spki_alg = _der_children(data, spki[0][1], spki[0][2])
+        key_oid = _der_oid(data, spki_alg[0][1], spki_alg[0][2])
+        key_alg = _OID_PUBLIC_KEY_ALGORITHMS.get(key_oid, key_oid)
+        key_size = None
+        key_curve = None
+        if key_alg in ("RSA", "RSA-PSS") and len(spki) > 1:
+            bit_start = spki[1][1]
+            if data[bit_start] == 0:  # unused-bits byte
+                rsa_tag, rsa_start, rsa_end = _der_read(
+                    data, bit_start + 1, spki[1][2])
+                if rsa_tag == 0x30:
+                    rsa_parts = _der_children(data, rsa_start, rsa_end)
+                    if rsa_parts:
+                        modulus = data[rsa_parts[0][1]:rsa_parts[0][2]]
+                        modulus = modulus.lstrip(b"\x00")
+                        if modulus:
+                            key_size = (len(modulus) - 1) * 8 + \
+                                modulus[0].bit_length()
+        elif key_alg == "EC" and len(spki_alg) > 1:
+            curve_oid = _der_oid(data, spki_alg[1][1], spki_alg[1][2])
+            key_curve, key_size = _OID_EC_CURVES.get(
+                curve_oid, (curve_oid, None))
+        elif key_alg == "Ed25519":
+            key_size = 256
+        elif key_alg == "Ed448":
+            key_size = 448
+
+        # Extensions: SAN, basic constraints, CT SCT list.
+        sans_dns, sans_ip = [], []
+        is_ca = None
+        ct_sct_present = False
+        for field_tag, field_start, field_end in fields[index + 6:]:
+            if field_tag != 0xA3:  # [3] extensions
+                continue
+            wrapper = _der_children(data, field_start, field_end)
+            if not wrapper:
+                continue
+            for _etag, ext_start, ext_end in _der_children(
+                    data, wrapper[0][1], wrapper[0][2]):
+                ext = _der_children(data, ext_start, ext_end)
+                if len(ext) < 2:
+                    continue
+                ext_oid = _der_oid(data, ext[0][1], ext[0][2])
+                value = ext[-1]  # OCTET STRING (critical flag may precede)
+                if ext_oid == "1.3.6.1.4.1.11129.2.4.2":
+                    ct_sct_present = True
+                elif ext_oid == "2.5.29.17":  # subjectAltName
+                    inner_tag, inner_start, inner_end = _der_read(
+                        data, value[1], value[2])
+                    if inner_tag == 0x30:
+                        for name_tag, name_start, name_end in _der_children(
+                                data, inner_start, inner_end):
+                            if name_tag == 0x82:  # dNSName
+                                sans_dns.append(data[name_start:name_end]
+                                                .decode("ascii", "replace"))
+                            elif name_tag == 0x87:  # iPAddress
+                                raw_ip = data[name_start:name_end]
+                                try:
+                                    sans_ip.append(str(
+                                        ipaddress.ip_address(raw_ip)))
+                                except ValueError:
+                                    pass
+                elif ext_oid == "2.5.29.19":  # basicConstraints
+                    inner_tag, inner_start, inner_end = _der_read(
+                        data, value[1], value[2])
+                    if inner_tag == 0x30:
+                        is_ca = False
+                        for bc_tag, bc_start, bc_end in _der_children(
+                                data, inner_start, inner_end):
+                            if bc_tag == 0x01:  # BOOLEAN cA
+                                is_ca = data[bc_start:bc_end] != b"\x00"
+        return {
+            "subject": subject_text,
+            "subject_cn": subject_attrs.get("CN", ""),
+            "issuer": issuer_text,
+            "issuer_cn": issuer_attrs.get("CN", ""),
+            "issuer_org": issuer_attrs.get("O", ""),
+            "serial_number": serial,
+            "not_before": not_before.isoformat() if not_before else None,
+            "not_after": not_after.isoformat() if not_after else None,
+            "signature_algorithm": sig_name,
+            "signature_hash": sig_hash,
+            "public_key_algorithm": key_alg,
+            "public_key_size_bits": key_size,
+            "public_key_curve": key_curve,
+            "sans_dns": sans_dns,
+            "sans_ip": sans_ip,
+            "is_ca": is_ca,
+            "ct_sct_present": ct_sct_present,
+            "self_signed_name": bool(
+                data[issuer_start:issuer_end] == data[subject_start:subject_end]),
+        }
+    except Exception:
+        return {}
+
+
+# --- Certificate chain analysis --------------------------------------------
+
+
+def _chain_entry_from_der(der, role):
+    info = parse_certificate_der(der)
+    if not info:
+        return None
+    return {
+        "role": role,
+        "subject": info.get("subject") or "",
+        "subject_cn": info.get("subject_cn") or "",
+        "issuer": info.get("issuer") or "",
+        "issuer_cn": info.get("issuer_cn") or "",
+        "serial_number": info.get("serial_number"),
+        "not_before": info.get("not_before"),
+        "not_after": info.get("not_after"),
+        "is_ca": info.get("is_ca"),
+        "self_signed": bool(info.get("self_signed_name")),
+        "signature_algorithm": info.get("signature_algorithm"),
+        "public_key_algorithm": info.get("public_key_algorithm"),
+        "public_key_size_bits": info.get("public_key_size_bits"),
+    }
+
+
+def _entry_expired(entry, now=None):
+    raw = entry.get("not_after")
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) > moment
+
+
+def analyze_certificate_chain(entries, trust_ok, trust_error="",
+                              enumerated=False, leaf_self_signed=False):
+    """Judge the presented chain against the trust outcome.
+
+    ``entries`` is leaf-first. A server-supplied chain is never
+    treated as trusted: trust comes only from ``trust_ok``, the
+    verified handshake against the system trust store. When the
+    TLS API cannot enumerate the chain (``enumerated`` False) only
+    the leaf is listed and completeness is judged from the
+    verification outcome, with intermediate detail NOT TESTED.
+    """
+    entries = list(entries or [])
+    relationships = []
+    for position in range(len(entries) - 1):
+        child, parent = entries[position], entries[position + 1]
+        linked = bool(child.get("issuer")) and \
+            child.get("issuer") == parent.get("subject")
+        relationships.append({
+            "certificate": child.get("subject_cn") or child.get("subject"),
+            "issuer": child.get("issuer_cn") or child.get("issuer"),
+            "next_certificate": parent.get("subject_cn")
+            or parent.get("subject"),
+            "issuer_matches_next_subject": linked,
+        })
+    expired_intermediates = [
+        entry.get("subject_cn") or entry.get("subject")
+        for entry in entries[1:] if _entry_expired(entry) is True
+    ]
+    error_text = str(trust_error or "").lower()
+    missing_suspected = bool(
+        not trust_ok and not leaf_self_signed and (
+            "unable to get local issuer" in error_text
+            or "unable to verify the first certificate" in error_text
+            or "unknown issuer" in error_text))
+    relationship_broken = any(
+        not item["issuer_matches_next_subject"] for item in relationships)
+    if trust_ok:
+        status = "VERIFIED"
+        completeness = ("complete - chain verified to the system "
+                        "trust store")
+        detail = ("verified handshake against the system trust store; "
+                  "the server-supplied chain was validated, not "
+                  "trusted on its own")
+    elif leaf_self_signed:
+        status = "SELF_SIGNED"
+        completeness = "self-signed leaf; no CA chain to verify"
+        detail = "leaf subject and issuer are identical"
+    elif relationship_broken:
+        status = "INVALID_CHAIN"
+        completeness = "broken - an issuer does not match the next subject"
+        detail = "server-supplied chain is internally inconsistent"
+    elif missing_suspected:
+        status = "INCOMPLETE_SUSPECTED"
+        completeness = ("incomplete - an intermediate certificate "
+                        "appears to be missing")
+        detail = ("verification could not build a path to a trusted "
+                  "root ({})".format(trust_error or "unknown issuer"))
+    elif entries:
+        status = "UNTRUSTED"
+        completeness = ("not established - verification failed "
+                        "({})".format(trust_error or "untrusted chain"))
+        detail = ("server-supplied certificates are listed for "
+                  "inspection; they are not trusted")
+    else:
+        status = "NOT_TESTED"
+        completeness = "no certificate was presented"
+        detail = "chain could not be inspected"
+    return {
+        "status": status,
+        "completeness": completeness,
+        "detail": detail,
+        "trust_store": "system trust store",
+        "trust_verified": bool(trust_ok),
+        "enumerated": bool(enumerated),
+        "server_supplied_count": len(entries) if enumerated else None,
+        "certificates": entries,
+        "issuer_relationships": relationships,
+        "expired_intermediates": expired_intermediates,
+        "expired_intermediate_check": (
+            "tested" if enumerated and len(entries) > 1 else "NOT TESTED"),
+        "missing_intermediate_suspected": missing_suspected,
+    }
+
+
+# --- Pinned connection + certificate fetch ---------------------------------
+
+
+def _sni_hostname(host):
+    """SNI value for a host: the DNS name, or None for IP literals."""
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        return host
+
+
+def _connect_pinned(host, port, timeout, allow_private, context,
+                    ips=None, server_hostname="__host__", session=None):
+    """Connect to a validated IP; SNI/cert host stays the original.
+
+    Resolves exactly once through ``resolve_and_validate_host``
+    unless pre-validated ``ips`` are supplied, then pins the TCP
+    connection to one of those addresses (IPv4 or IPv6). Returns
+    ``(secure_socket, peer_ip, ascii_host)``.
+    """
+    if ips:
+        ascii_host, addresses = host, list(ips)
+    else:
+        ascii_host, addresses = resolve_and_validate_host(
+            host, allow_private=allow_private,
+            timeout=max(1.0, float(timeout)))
+    sni = _sni_hostname(ascii_host) if server_hostname == "__host__" \
+        else server_hostname
+    last_error = None
+    for ip in addresses:
+        try:
+            raw = socket.create_connection((ip, port), timeout=timeout)
+        except OSError as exc:
+            last_error = exc
+            continue
+        try:
+            if session is not None:
+                secure = context.wrap_socket(
+                    raw, server_hostname=sni, session=session)
+            else:
+                secure = context.wrap_socket(raw, server_hostname=sni)
+            return secure, ip, ascii_host
+        except Exception:
             try:
-                return socket.create_connection((ip, 443), timeout=timeout)
-            except OSError as exc:
-                last_error = exc
-        raise last_error
+                raw.close()
+            except Exception:
+                pass
+            raise
+    raise last_error or OSError("could not connect to any resolved address")
 
+
+def _pinned_tls_connect(host, port, timeout, allow_private, context,
+                        ips=None, server_hostname="__host__", session=None):
+    """Shared pinned TLS connector (tool 58 uses this same path)."""
+    secure, _ip, _host = _connect_pinned(
+        host, port, timeout, allow_private, context, ips=ips,
+        server_hostname=server_hostname, session=session)
+    return secure
+
+
+def _call_connector(connector, host, port, timeout, allow_private,
+                    context, ips=None, server_hostname="__host__",
+                    session=None):
+    """Invoke a connector, normalising to (secure, peer_ip)."""
+    if connector is None:
+        secure, peer_ip, _host = _connect_pinned(
+            host, port, timeout, allow_private, context, ips=ips,
+            server_hostname=server_hostname, session=session)
+        return secure, peer_ip
+    secure = connector(host, port, timeout, allow_private, context,
+                       ips=ips, server_hostname=server_hostname,
+                       session=session)
+    if isinstance(secure, tuple):
+        return secure[0], (secure[1] if len(secure) > 1 else None)
+    return secure, None
+
+
+def _peer_der(secure):
+    try:
+        der = secure.getpeercert(binary_form=True)
+    except Exception:
+        return None
+    return der if isinstance(der, (bytes, bytearray)) and der else None
+
+
+def _chain_ders(secure):
+    """Server-supplied chain DERs when the TLS API enumerates them."""
+    for method_name in ("get_unverified_chain", "get_verified_chain"):
+        method = getattr(secure, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            chain = method()
+        except Exception:
+            continue
+        ders = [item for item in (chain or [])
+                if isinstance(item, (bytes, bytearray))]
+        if ders:
+            return ders
+    return []
+
+
+def _handshake_facts(secure, peer_ip):
+    facts = {
+        "tls_version": None,
+        "cipher": None,
+        "peer_ip": peer_ip,
+        "alpn": {"status": "NOT TESTED",
+                 "detail": "ALPN result not exposed for this connection"},
+        "compression": {"status": "NOT TESTED",
+                        "detail": "compression result not exposed for "
+                                  "this connection"},
+        "session": None,
+        "session_reused": None,
+    }
+    try:
+        facts["tls_version"] = secure.version()
+    except Exception:
+        pass
+    try:
+        cipher = secure.cipher()
+        facts["cipher"] = tuple(cipher) if cipher else None
+    except Exception:
+        pass
+    selected_alpn = getattr(secure, "selected_alpn_protocol", None)
+    if callable(selected_alpn):
+        try:
+            chosen = selected_alpn()
+        except Exception:
+            chosen = None
+        if chosen:
+            facts["alpn"] = {"status": "SUPPORTED", "selected": chosen,
+                             "detail": "server selected ALPN {}".format(chosen)}
+        else:
+            facts["alpn"] = {
+                "status": "NOT SUPPORTED", "selected": None,
+                "detail": "server selected no ALPN protocol from "
+                          "h2, http/1.1"}
+    compression = getattr(secure, "compression", None)
+    if callable(compression):
+        try:
+            method = compression()
+        except Exception:
+            method = None
+        if method:
+            facts["compression"] = {
+                "status": "ENABLED", "method": method,
+                "detail": "TLS compression negotiated ({})".format(method)}
+        else:
+            facts["compression"] = {
+                "status": "NOT SUPPORTED", "method": None,
+                "detail": "no TLS compression negotiated"}
+    facts["session"] = getattr(secure, "session", None)
+    reused = getattr(secure, "session_reused", None)
+    facts["session_reused"] = bool(reused) if reused is not None else None
+    return facts
+
+
+def _offer_alpn(context):
+    setter = getattr(context, "set_alpn_protocols", None)
+    if callable(setter):
+        try:
+            setter(["h2", "http/1.1"])
+        except Exception:
+            pass
+
+
+def fetch_tls_certificate(host, port=443, timeout=10.0,
+                          allow_private=False, ips=None, connector=None):
+    """Primary certificate fetch with verification ON.
+
+    The first handshake verifies the chain against the system trust
+    store (hostname is judged separately so each check reports on
+    its own). Only when that fails with a certificate verification
+    error is the presented certificate read through a clearly
+    separated unverified inspection handshake; ``chain_ok`` stays
+    False and the original verification error is kept. One limited
+    retry with backoff covers a transient timeout/reset. Network
+    and handshake errors propagate to the caller.
+    """
+    last_error = None
+    for attempt in range(2):
+        try:
+            return _fetch_tls_once(host, port, timeout, allow_private,
+                                   ips, connector)
+        except (socket.timeout, TimeoutError, ConnectionResetError) as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(0.3)
+                continue
+            raise
+    raise last_error  # pragma: no cover - loop always returns/raises
+
+
+def _fetch_tls_once(host, port, timeout, allow_private, ips, connector):
     verify_ctx = ssl.create_default_context()
     verify_ctx.check_hostname = False
+    _offer_alpn(verify_ctx)
     try:
-        with _connect() as sock:
-            with verify_ctx.wrap_socket(sock, server_hostname=ascii_host) as secure:
-                return (
-                    secure.getpeercert(),
-                    secure.version(),
-                    secure.cipher(),
-                    True,
-                    "",
-                )
+        secure, peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, verify_ctx,
+            ips=ips)
+        with secure:
+            facts = _handshake_facts(secure, peer_ip)
+            cert = {}
+            try:
+                cert = secure.getpeercert() or {}
+            except Exception:
+                cert = {}
+            der = _peer_der(secure)
+            if not cert and der:
+                cert = _decode_peer_cert(secure)
+            chain_ders = _chain_ders(secure)
+            return dict(facts, cert=cert, cert_der=der,
+                        chain_ders=chain_ders, chain_ok=True,
+                        chain_error="", trust_status="verified",
+                        certificate_source="verified handshake")
     except ssl.SSLCertVerificationError as exc:
-        insecure_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        insecure_ctx.check_hostname = False
-        insecure_ctx.verify_mode = ssl.CERT_NONE
-        with _connect() as sock:
-            with insecure_ctx.wrap_socket(sock, server_hostname=ascii_host) as secure:
-                return (
-                    _decode_peer_cert(secure),
-                    secure.version(),
-                    secure.cipher(),
-                    False,
-                    str(exc),
-                )
+        inspect_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        inspect_ctx.check_hostname = False
+        inspect_ctx.verify_mode = ssl.CERT_NONE
+        _offer_alpn(inspect_ctx)
+        secure, peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, inspect_ctx,
+            ips=ips)
+        with secure:
+            facts = _handshake_facts(secure, peer_ip)
+            return dict(facts, cert=_decode_peer_cert(secure),
+                        cert_der=_peer_der(secure),
+                        chain_ders=_chain_ders(secure), chain_ok=False,
+                        chain_error=str(exc), trust_status="failed",
+                        certificate_source="unverified inspection "
+                                           "handshake (trust verdict "
+                                           "from the verified attempt)")
 
 
-def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
-    """[13] Fetch a website's SSL certificate, validate it and report expiry."""
-    raw = ctx.target or ctx.ask("\n[?] Enter domain (e.g. example.com): ", key="target")
+def _fetch_certificate(host, timeout, allow_private=False, port=443):
+    """Back-compatible tuple form of fetch_tls_certificate."""
+    fetched = fetch_tls_certificate(host, port, timeout, allow_private)
+    return (fetched.get("cert") or {}, fetched.get("tls_version"),
+            fetched.get("cipher"), bool(fetched.get("chain_ok")),
+            fetched.get("chain_error") or "")
+
+
+# --- Per-protocol probing ----------------------------------------------------
+
+_REJECTION_MARKERS = (
+    "protocol version", "protocol_version", "handshake failure",
+    "handshake_failure", "unsupported protocol", "no protocols available",
+    "wrong version number", "alert protocol", "tlsv1 alert",
+    "sslv3 alert", "no shared cipher", "protocol not supported",
+    "unsupported_protocol", "inappropriate fallback",
+)
+
+
+def _classify_handshake_error(exc):
+    """(status, category) for a failed probe handshake.
+
+    REJECTED only when the server's alert proves it refused the
+    offered protocol/ciphers. Timeouts, resets and ambiguous
+    errors are INCONCLUSIVE - they prove nothing about the server.
+    """
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "INCONCLUSIVE", "timeout"
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "INCONCLUSIVE", "certificate verification"
+    if isinstance(exc, ssl.SSLError):
+        text = str(exc).lower()
+        if any(marker in text for marker in _REJECTION_MARKERS):
+            return "REJECTED", "server alert"
+        if "eof" in text or "connection reset" in text:
+            return "INCONCLUSIVE", "connection closed"
+        return "INCONCLUSIVE", "tls error"
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+        return "INCONCLUSIVE", "connection reset"
+    if isinstance(exc, OSError):
+        return "INCONCLUSIVE", "network error"
+    return "INCONCLUSIVE", type(exc).__name__
+
+
+def _protocol_assessment(label, status, cipher_analysis=None):
+    legacy = label in _LEGACY_PROTOCOLS
+    if status == "SUPPORTED":
+        if legacy:
+            return "LEGACY PROTOCOL ENABLED - disable {}".format(label)
+        if cipher_analysis and cipher_analysis.get("assessment") == "WEAK":
+            return "supported with a weak cipher suite"
+        return "modern protocol supported"
+    if status == "REJECTED":
+        return ("legacy protocol rejected by the server" if legacy
+                else "server rejected this protocol")
+    if status == "NOT TESTABLE":
+        return "NOT TESTABLE with the local OpenSSL build"
+    return "inconclusive - no conclusion about server support"
+
+
+def probe_tls_protocol(host, port, label, timeout, allow_private=False,
+                       ips=None, connector=None):
+    """One real handshake pinned to exactly ``label`` protocol."""
+    entry = {
+        "protocol": label,
+        "legacy": label in _LEGACY_PROTOCOLS,
+        "attempted": False,
+        "status": "NOT TESTABLE",
+        "negotiated_version": None,
+        "cipher": None,
+        "cipher_analysis": None,
+        "failure_reason": None,
+        "evidence": "",
+        "assessment": "",
+    }
     try:
-        # A domain or an IP literal; anything else is refused before
-        # the authorization prompt and before any network contact.
-        candidate = normalize_domain(raw)
-        try:
-            host = validate_domain(candidate)
-        except ValueError:
-            host = validate_host((raw or "").strip().strip("[]"))
-    except ValueError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
-        return None
-    if not ctx.require_authorization(host):
-        return None
-    ctx.console.print("[cyan][*] Fetching SSL certificate for {} ...[/cyan]".format(escape_markup(host)))
+        context = _make_probe_context(label)
+    except _LocalTLSUnavailable as exc:
+        entry["failure_reason"] = str(exc)
+        entry["evidence"] = ("probe not attempted: {}; this says "
+                             "nothing about the server".format(exc))
+        entry["assessment"] = _protocol_assessment(label, "NOT TESTABLE")
+        return entry
+    entry["attempted"] = True
     try:
-        cert, tls_version, cipher, chain_ok, chain_error = _fetch_certificate(
-            host, ctx.timeout,
-            allow_private=bool(ctx.options.get("allow_private", False)),
-        )
-    except SSRFBlockedError as exc:
-        ctx.console.print("[red][!] {}[/red]".format(
-            escape_markup(describe_fetch_error(exc))))
-        return None
-    except socket.gaierror:
-        ctx.console.print("[red][!] Could not resolve domain.[/red]")
-        return None
-    except ConnectionRefusedError:
-        ctx.console.print("[red][!] Connection refused - port 443 may be closed.[/red]")
-        return None
+        secure, _peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, context,
+            ips=ips)
+        with secure:
+            negotiated = None
+            cipher = None
+            try:
+                negotiated = secure.version()
+            except Exception:
+                pass
+            try:
+                raw_cipher = secure.cipher()
+                cipher = tuple(raw_cipher) if raw_cipher else None
+            except Exception:
+                pass
+        entry["negotiated_version"] = negotiated
+        entry["cipher"] = list(cipher) if cipher else None
+        if negotiated == _TLS_NEGOTIATED_NAMES.get(label):
+            entry["status"] = "SUPPORTED"
+            entry["evidence"] = (
+                "handshake pinned to {} negotiated {} with cipher {}"
+                .format(label, negotiated,
+                        cipher[0] if cipher else "unknown"))
+            if cipher:
+                entry["cipher_analysis"] = analyze_cipher(
+                    cipher[0], protocol=label,
+                    bits=cipher[2] if len(cipher) > 2 else None)
+        else:
+            # The handshake completed at another version: that never
+            # proves support for the pinned protocol.
+            entry["status"] = "INCONCLUSIVE"
+            entry["failure_reason"] = (
+                "negotiated {} instead of {}".format(
+                    negotiated or "an unknown version", label))
+            entry["evidence"] = entry["failure_reason"]
+    except Exception as exc:
+        status, category = _classify_handshake_error(exc)
+        entry["status"] = status
+        entry["failure_reason"] = "{}: {}".format(category, exc)
+        entry["evidence"] = (
+            "{} handshake {} ({})".format(
+                label,
+                "rejected by the server" if status == "REJECTED"
+                else "inconclusive",
+                exc))
+    entry["assessment"] = _protocol_assessment(
+        label, entry["status"], entry.get("cipher_analysis"))
+    return entry
+
+
+def probe_tls_protocols(host, port, timeout, allow_private=False,
+                        ips=None, connector=None):
+    """Probe SSLv2..TLS 1.3, one pinned handshake each.
+
+    One failed handshake never stops the remaining probes.
+    """
+    probe_timeout = max(1.0, min(float(timeout), 8.0))
+    results = []
+    for label, _version, _has, _legacy in _TLS_PROTOCOL_SPECS:
+        results.append(probe_tls_protocol(
+            host, port, label, probe_timeout, allow_private,
+            ips=ips, connector=connector))
+    return results
+
+
+def _legacy_tls_probe(host, port, timeout, allow_private=False,
+                      ips=None, connector=None):
+    """Shared legacy-TLS (<=1.1) probe for tool 58.
+
+    One real capped handshake: accepted only when a legacy version
+    actually negotiated, rejected only on a server alert, and
+    inconclusive for network/local failures.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            context.minimum_version = ssl.TLSVersion.TLSv1
+            context.maximum_version = ssl.TLSVersion.TLSv1_1
+        context.set_ciphers("DEFAULT@SECLEVEL=0")
+    except Exception as exc:
+        return {"accepted": None, "negotiated_version": "",
+                "detail": "local TLS stack cannot offer legacy TLS "
+                          "({})".format(type(exc).__name__)}
+    try:
+        secure, _peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, context,
+            ips=ips)
+        with secure:
+            version = secure.version() or ""
+        if version in ("TLSv1", "TLSv1.1", "SSLv3"):
+            return {"accepted": True, "negotiated_version": version,
+                    "detail": "server completed a {} handshake".format(version)}
+        return {"accepted": False, "negotiated_version": version,
+                "detail": "negotiated {} instead of legacy TLS".format(
+                    version or "an unknown version")}
     except ssl.SSLError as exc:
-        ctx.console.print("[red][!] SSL error: {}[/red]".format(escape_markup(exc)))
-        return None
-    except (socket.timeout, OSError) as exc:
-        ctx.console.print("[red][!] Error: {}[/red]".format(escape_markup(exc)))
-        return None
+        status, _category = _classify_handshake_error(exc)
+        if status == "REJECTED":
+            return {"accepted": False, "negotiated_version": "",
+                    "detail": "server rejected the legacy TLS "
+                              "handshake ({})".format(exc)}
+        return {"accepted": None, "negotiated_version": "",
+                "detail": "legacy probe inconclusive ({})".format(exc)}
+    except Exception as exc:
+        return {"accepted": None, "negotiated_version": "",
+                "detail": "legacy probe inconclusive ({}: {})".format(
+                    type(exc).__name__, exc)}
+
+
+#: Weak suites offered on their own at TLS 1.2: if the server
+#: completes this handshake it accepts a weak suite, whatever the
+#: primary handshake negotiated.
+_WEAK_CIPHER_OFFER = (
+    "RC4-SHA:DES-CBC-SHA:DES-CBC3-SHA:EXP-RC4-MD5:NULL-SHA:"
+    "AES128-SHA:AES256-SHA:ECDHE-RSA-DES-CBC3-SHA:"
+    "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:@SECLEVEL=0")
+
+
+def _weak_cipher_probe(host, port, timeout, allow_private, ips, connector):
+    entry = {"attempted": False, "status": "NOT TESTABLE",
+             "cipher": None, "cipher_analysis": None,
+             "negotiated_version": None, "failure_reason": None,
+             "evidence": "", "assessment": ""}
+    try:
+        context = _make_probe_context("TLS 1.2")
+        context.set_ciphers(_WEAK_CIPHER_OFFER)
+    except _LocalTLSUnavailable as exc:
+        entry["failure_reason"] = str(exc)
+        entry["evidence"] = "weak-cipher probe not attempted: {}".format(exc)
+        entry["assessment"] = "NOT TESTABLE with the local OpenSSL build"
+        return entry
+    except Exception as exc:
+        entry["failure_reason"] = (
+            "local TLS stack cannot offer the weak cipher list "
+            "({}: {})".format(type(exc).__name__, exc))
+        entry["evidence"] = entry["failure_reason"]
+        entry["assessment"] = "NOT TESTABLE with the local OpenSSL build"
+        return entry
+    entry["attempted"] = True
+    try:
+        secure, _peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, context,
+            ips=ips)
+        with secure:
+            entry["negotiated_version"] = secure.version()
+            cipher = secure.cipher()
+            entry["cipher"] = list(cipher) if cipher else None
+        if cipher:
+            entry["cipher_analysis"] = analyze_cipher(
+                cipher[0], protocol="TLS 1.2",
+                bits=cipher[2] if len(cipher) > 2 else None)
+        if entry["cipher_analysis"] and \
+                entry["cipher_analysis"]["assessment"] == "WEAK":
+            entry["status"] = "WEAK CIPHER ACCEPTED"
+            entry["evidence"] = (
+                "server completed a TLS 1.2 handshake offering only "
+                "weak suites, negotiating {}".format(cipher[0]))
+            entry["assessment"] = "weak cipher suite accepted"
+        else:
+            entry["status"] = "INCONCLUSIVE"
+            entry["evidence"] = (
+                "weak-only offer negotiated {}; not classified weak"
+                .format(cipher[0] if cipher else "no cipher"))
+            entry["assessment"] = "inconclusive"
+    except Exception as exc:
+        status, category = _classify_handshake_error(exc)
+        entry["status"] = ("REJECTED" if status == "REJECTED"
+                           else "INCONCLUSIVE")
+        entry["failure_reason"] = "{}: {}".format(category, exc)
+        entry["evidence"] = (
+            "weak-only TLS 1.2 offer {} ({})".format(
+                "rejected by the server" if status == "REJECTED"
+                else "inconclusive", exc))
+        entry["assessment"] = (
+            "no weak suite accepted from the weak-only offer"
+            if status == "REJECTED" else "inconclusive")
+    return entry
+
+
+# --- Certificate summary, verdicts and findings ------------------------------
+
+
+def _expiry_warning(date_status, days_left):
+    if date_status == "expired":
+        return "expired"
+    if date_status != "valid":
+        return date_status
+    if days_left <= 7:
+        return "expires within 7 days"
+    if days_left <= 15:
+        return "expires within 15 days"
+    if days_left <= 30:
+        return "expires within 30 days"
+    return "none"
+
+
+def _certificate_summary(host, cert, der_info, chain_ok, chain_error):
+    """Merge getpeercert() facts with DER facts into one record."""
+    cert = cert or {}
+    der_info = der_info or {}
     subject = dict(item[0] for item in cert.get("subject", []) if item)
     issuer = dict(item[0] for item in cert.get("issuer", []) if item)
     not_before, not_after = _parse_cert_dates(cert)
+    if not_before is None and der_info.get("not_before"):
+        try:
+            not_before = datetime.fromisoformat(der_info["not_before"])
+            not_after = datetime.fromisoformat(der_info["not_after"])
+        except (ValueError, TypeError):
+            not_before = not_after = None
     date_status, days_left = _cert_date_status(not_before, not_after)
+    matched, match_kind, matched_name = _match_hostname(cert, host)
+    if not cert and der_info:
+        # Hostname judgement from DER SANs when the dict form is absent.
+        synthetic = {"subjectAltName": tuple(
+            [("DNS", name) for name in der_info.get("sans_dns", [])]
+            + [("IP Address", name) for name in der_info.get("sans_ip", [])]),
+            "subject": ((("commonName", der_info.get("subject_cn", "")),),)}
+        matched, match_kind, matched_name = _match_hostname(synthetic, host)
+    apex, apex_covered, apex_kind, apex_name = _covers_apex(cert, host)
+    sans_dns = _san_dns_names(cert) or list(der_info.get("sans_dns", []))
+    sans_ip = _san_ip_names(cert) or list(der_info.get("sans_ip", []))
+    self_signed = bool(der_info.get("self_signed_name")) or (
+        bool(subject) and subject == issuer)
+    signature_hash = der_info.get("signature_hash")
+    key_alg = der_info.get("public_key_algorithm")
+    key_size = der_info.get("public_key_size_bits")
+    weak_signature = signature_hash in ("MD5", "SHA1")
+    weak_key = bool(
+        (key_alg in ("RSA", "RSA-PSS") and key_size and key_size < 2048)
+        or (key_alg == "EC" and key_size and key_size < 224)
+        or key_alg == "DSA")
+    return {
+        "subject": der_info.get("subject") or subject.get("commonName", ""),
+        "subject_cn": subject.get("commonName")
+        or der_info.get("subject_cn", ""),
+        "issuer": der_info.get("issuer")
+        or issuer.get("organizationName", issuer.get("commonName", "")),
+        "issuer_cn": issuer.get("commonName")
+        or der_info.get("issuer_cn", ""),
+        "issuer_org": issuer.get("organizationName")
+        or der_info.get("issuer_org", ""),
+        "serial_number": str(cert.get("serialNumber")
+                             or der_info.get("serial_number") or "") or None,
+        "not_before": (not_before.isoformat() if not_before
+                       else str(cert.get("notBefore", "")) or None),
+        "not_after": (not_after.isoformat() if not_after
+                      else str(cert.get("notAfter", "")) or None),
+        "not_before_raw": str(cert.get("notBefore", "")),
+        "not_after_raw": str(cert.get("notAfter", "")),
+        "days_remaining": days_left if date_status != "unknown" else None,
+        "date_status": date_status,
+        "expiry_warning": _expiry_warning(date_status, days_left),
+        "sans_dns": sans_dns,
+        "sans_ip": sans_ip,
+        "hostname_matched": matched,
+        "hostname_match_kind": match_kind,
+        "hostname_matched_name": matched_name,
+        "apex_domain": apex,
+        "apex_covered": apex_covered,
+        "apex_match_kind": apex_kind,
+        "apex_matched_name": apex_name,
+        "signature_algorithm": der_info.get("signature_algorithm"),
+        "signature_hash": signature_hash,
+        "weak_signature": weak_signature,
+        "handshake_signature_algorithm": "NOT TESTED",
+        "handshake_signature_detail": (
+            "the handshake signature algorithm is not exposed by the "
+            "local TLS API; it is distinct from the certificate "
+            "signature algorithm and the cipher-suite hash"),
+        "public_key_algorithm": key_alg,
+        "public_key_size_bits": key_size,
+        "public_key_curve": der_info.get("public_key_curve"),
+        "weak_public_key": weak_key,
+        "is_ca": der_info.get("is_ca"),
+        "self_signed": self_signed,
+        "ct_sct_present": bool(der_info.get("ct_sct_present")),
+        "trust_verified": bool(chain_ok),
+        "trust_error": chain_error or "",
+        "der_parsed": bool(der_info),
+    }
+
+
+def _tls_verdicts(certificate, protocols, cipher_analyses,
+                  weak_probe, trust_status):
+    """Independent certificate / protocol verdicts + overall.
+
+    Certificate validity and protocol security never substitute
+    for each other, and an untested protocol is never reported as
+    disabled: SECURE CONFIGURATION OBSERVED requires TLS 1.0 and
+    TLS 1.1 to have been tested and rejected (SSLv2/SSLv3 may be
+    NOT TESTABLE on a modern local stack, which is listed, not
+    hidden), a modern protocol supported, no weak cipher observed
+    and a valid, trusted, hostname-matching certificate.
+    """
+    by_label = {entry["protocol"]: entry for entry in protocols}
+    legacy_enabled = [label for label in _LEGACY_PROTOCOLS
+                      if by_label.get(label, {}).get("status") == "SUPPORTED"]
+    modern_supported = [label for label in ("TLS 1.2", "TLS 1.3")
+                        if by_label.get(label, {}).get("status") == "SUPPORTED"]
+    weak_ciphers = [item for item in cipher_analyses
+                    if item.get("assessment") == "WEAK"]
+    weak_accepted = bool(weak_probe
+                         and weak_probe.get("status") == "WEAK CIPHER ACCEPTED")
+    date_status = certificate.get("date_status")
+    days_left = certificate.get("days_remaining")
+
     if date_status == "expired":
-        validity = "Certificate EXPIRED {} day(s) ago!".format(-days_left)
+        certificate_verdict = "CERTIFICATE EXPIRED"
+    elif not certificate.get("hostname_matched"):
+        certificate_verdict = "HOSTNAME MISMATCH"
+    elif trust_status == "failed":
+        certificate_verdict = "TRUST VERIFICATION FAILED"
+    elif trust_status != "verified":
+        certificate_verdict = "INCONCLUSIVE"
+    elif date_status == "valid" and days_left is not None and days_left <= 30:
+        certificate_verdict = "CERTIFICATE EXPIRING"
+    elif date_status == "valid":
+        certificate_verdict = "CERTIFICATE VALID"
+    else:
+        certificate_verdict = "INCONCLUSIVE"
+
+    if legacy_enabled:
+        protocol_verdict = "LEGACY TLS ENABLED"
+    elif weak_ciphers or weak_accepted:
+        protocol_verdict = "WEAK CIPHER DETECTED"
+    elif (modern_supported
+          and by_label.get("TLS 1.0", {}).get("status") == "REJECTED"
+          and by_label.get("TLS 1.1", {}).get("status") == "REJECTED"
+          and by_label.get("SSLv3", {}).get("status") in ("REJECTED",
+                                                          "NOT TESTABLE")
+          and by_label.get("SSLv2", {}).get("status") in ("REJECTED",
+                                                          "NOT TESTABLE")):
+        protocol_verdict = "SECURE CONFIGURATION OBSERVED"
+    else:
+        protocol_verdict = "INCONCLUSIVE"
+
+    verdicts = []
+    for verdict in (certificate_verdict, protocol_verdict):
+        if verdict not in verdicts:
+            verdicts.append(verdict)
+    if certificate_verdict == "CERTIFICATE VALID" \
+            and protocol_verdict == "SECURE CONFIGURATION OBSERVED":
+        overall = "SECURE CONFIGURATION OBSERVED"
+    elif certificate_verdict in ("CERTIFICATE EXPIRED", "HOSTNAME MISMATCH",
+                                 "TRUST VERIFICATION FAILED"):
+        overall = certificate_verdict
+    elif protocol_verdict in ("LEGACY TLS ENABLED", "WEAK CIPHER DETECTED"):
+        overall = protocol_verdict
+    elif certificate_verdict == "CERTIFICATE EXPIRING":
+        overall = "CERTIFICATE EXPIRING"
+    elif "INCONCLUSIVE" in (certificate_verdict, protocol_verdict):
+        overall = "INCONCLUSIVE"
+    else:
+        overall = certificate_verdict
+    return {
+        "verdict": overall,
+        "verdicts": verdicts,
+        "certificate_verdict": certificate_verdict,
+        "protocol_verdict": protocol_verdict,
+        "legacy_enabled": legacy_enabled,
+        "modern_supported": modern_supported,
+        "weak_cipher_names": sorted({item.get("name") for item in weak_ciphers
+                                     if item.get("name")}),
+        "not_testable_protocols": [
+            entry["protocol"] for entry in protocols
+            if entry["status"] == "NOT TESTABLE"],
+        "inconclusive_protocols": [
+            entry["protocol"] for entry in protocols
+            if entry["status"] == "INCONCLUSIVE"],
+    }
+
+
+def _tls_findings(host, certificate, protocols, cipher_analyses,
+                  weak_probe, chain, extras, trust_status):
+    findings = []
+    date_status = certificate.get("date_status")
+    days_left = certificate.get("days_remaining")
+    if date_status == "expired":
+        findings.append(make_finding(
+            "Expired certificate on {}".format(host),
+            severity="high", confidence=95,
+            evidence="Certificate expired {} day(s) ago (notAfter {})."
+                     .format(-(days_left or 0), certificate.get("not_after")),
+            remediation="Install a renewed certificate.",
+            status="confirmed"))
+    elif date_status == "valid" and days_left is not None and days_left <= 30:
+        severity = "medium" if days_left <= 7 else "low"
+        findings.append(make_finding(
+            "Certificate expiring soon on {}".format(host),
+            severity=severity, confidence=95,
+            evidence="{} day(s) left ({}).".format(
+                days_left, certificate.get("expiry_warning")),
+            remediation="Renew the certificate before it expires.",
+            status="configuration"))
+    elif date_status == "not_yet_valid":
+        findings.append(make_finding(
+            "Certificate not yet valid on {}".format(host),
+            severity="medium", confidence=95,
+            evidence="notBefore is {}.".format(certificate.get("not_before")),
+            remediation="Install a certificate whose validity period "
+                        "has started and check server time.",
+            status="configuration"))
+    if not certificate.get("hostname_matched"):
+        findings.append(make_finding(
+            "Certificate hostname mismatch on {}".format(host),
+            severity="medium", confidence=95,
+            evidence="SANs: {}".format(
+                ", ".join(certificate.get("sans_dns", [])
+                          + certificate.get("sans_ip", [])) or "none"),
+            remediation="Install a certificate covering {}.".format(host),
+            status="configuration"))
+    if trust_status == "failed":
+        findings.append(make_finding(
+            "Certificate trust verification failed on {}".format(host),
+            severity="medium", confidence=95,
+            evidence=certificate.get("trust_error")
+            or "chain could not be verified",
+            remediation="Serve a complete chain from a publicly "
+                        "trusted CA.",
+            status="configuration"))
+    if certificate.get("self_signed"):
+        findings.append(make_finding(
+            "Self-signed certificate on {}".format(host),
+            severity="medium", confidence=90,
+            evidence="Subject and issuer are identical ({}).".format(
+                certificate.get("subject")),
+            remediation="Use a certificate from a trusted CA for "
+                        "public services.",
+            status="configuration"))
+    if chain.get("missing_intermediate_suspected"):
+        findings.append(make_finding(
+            "Incomplete certificate chain on {}".format(host),
+            severity="medium", confidence=80,
+            evidence=chain.get("detail"),
+            remediation="Serve the intermediate certificate(s) with "
+                        "the leaf.",
+            status="configuration"))
+    if chain.get("expired_intermediates"):
+        findings.append(make_finding(
+            "Expired intermediate certificate on {}".format(host),
+            severity="high", confidence=95,
+            evidence="Expired intermediate(s): {}".format(
+                ", ".join(chain["expired_intermediates"])),
+            remediation="Replace the expired intermediate in the "
+                        "served chain.",
+            status="confirmed"))
+    if certificate.get("weak_signature"):
+        findings.append(make_finding(
+            "Weak certificate signature algorithm on {}".format(host),
+            severity="medium", confidence=95,
+            evidence="Certificate signature algorithm: {} ({}). This "
+                     "is the certificate signature, distinct from "
+                     "the handshake signature and cipher hash."
+                     .format(certificate.get("signature_algorithm"),
+                             certificate.get("signature_hash")),
+            remediation="Reissue the certificate with a SHA-256 or "
+                        "stronger signature.",
+            status="configuration"))
+    if certificate.get("weak_public_key"):
+        findings.append(make_finding(
+            "Weak certificate public key on {}".format(host),
+            severity="medium", confidence=95,
+            evidence="Public key: {} {} bits.".format(
+                certificate.get("public_key_algorithm"),
+                certificate.get("public_key_size_bits")),
+            remediation="Reissue with RSA 2048+ or EC P-256+ keys.",
+            status="configuration"))
+    for entry in protocols:
+        if entry["legacy"] and entry["status"] == "SUPPORTED":
+            findings.append(make_finding(
+                "Legacy protocol {} enabled on {}".format(
+                    entry["protocol"], host),
+                severity="medium", confidence=95,
+                evidence=entry.get("evidence"),
+                remediation="Disable {}; require TLS 1.2 or newer."
+                            .format(entry["protocol"]),
+                status="confirmed"))
+    seen_weak = set()
+    for item in cipher_analyses:
+        if item.get("assessment") != "WEAK" or item.get("name") in seen_weak:
+            continue
+        seen_weak.add(item.get("name"))
+        findings.append(make_finding(
+            "Weak cipher suite negotiated on {}: {}".format(
+                host, item.get("name")),
+            severity="medium", confidence=90,
+            evidence="{}; key exchange {}; flags: {}".format(
+                item.get("protocol"), item.get("key_exchange"),
+                ", ".join(item.get("weak_flags", []))),
+            remediation="Disable weak suites; prefer ECDHE/DHE with "
+                        "AES-GCM or ChaCha20-Poly1305.",
+            status="confirmed"))
+    if weak_probe and weak_probe.get("status") == "WEAK CIPHER ACCEPTED" \
+            and (weak_probe.get("cipher") or [None])[0] not in seen_weak:
+        findings.append(make_finding(
+            "Weak cipher suite accepted on {}: {}".format(
+                host, (weak_probe.get("cipher") or ["unknown"])[0]),
+            severity="medium", confidence=90,
+            evidence=weak_probe.get("evidence"),
+            remediation="Disable weak suites; prefer ECDHE/DHE with "
+                        "AES-GCM or ChaCha20-Poly1305.",
+            status="confirmed"))
+    compression = (extras or {}).get("compression") or {}
+    if compression.get("status") == "ENABLED":
+        findings.append(make_finding(
+            "TLS compression enabled on {}".format(host),
+            severity="medium", confidence=90,
+            evidence=compression.get("detail"),
+            remediation="Disable TLS compression.",
+            status="confirmed"))
+    return findings
+
+
+# --- Extras + full analysis --------------------------------------------------
+
+
+def _sni_probe(host, port, timeout, allow_private, ips, connector,
+               certificate):
+    """Compare the certificate served with and without SNI."""
+    if _sni_hostname(host) is None:
+        return {"status": "NOT TESTED",
+                "detail": "target is an IP literal; SNI does not apply"}
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        secure, _peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, context,
+            ips=ips, server_hostname=None)
+        with secure:
+            cert = _decode_peer_cert(secure)
+            der_info = parse_certificate_der(_peer_der(secure))
+            negotiated = secure.version()
+    except Exception as exc:
+        return {"status": "INCONCLUSIVE",
+                "detail": "handshake without SNI did not complete "
+                          "({}: {}); the server may require SNI"
+                          .format(type(exc).__name__, exc)}
+    no_sni_serial = str(cert.get("serialNumber")
+                        or der_info.get("serial_number") or "")
+    no_sni_subject = der_info.get("subject") or dict(
+        item[0] for item in cert.get("subject", []) if item).get(
+            "commonName", "")
+    same = bool(no_sni_serial) and \
+        no_sni_serial.upper() == str(
+            certificate.get("serial_number") or "").upper()
+    if not no_sni_serial:
+        same = bool(no_sni_subject) and no_sni_subject in (
+            certificate.get("subject"), certificate.get("subject_cn"))
+    return {
+        "status": "SAME CERTIFICATE" if same else "DIFFERENT CERTIFICATE",
+        "detail": ("handshake without SNI negotiated {} and presented "
+                   "{} (serial {})".format(
+                       negotiated, no_sni_subject or "an unnamed cert",
+                       no_sni_serial or "unknown")),
+        "without_sni_subject": no_sni_subject,
+        "without_sni_serial": no_sni_serial or None,
+        "without_sni_tls_version": negotiated,
+    }
+
+
+def _resumption_probe(host, port, timeout, allow_private, ips, connector,
+                      session, trust_status):
+    if session is None:
+        return {"status": "NOT TESTED",
+                "detail": "no session object was exposed by the "
+                          "primary handshake"}
+    try:
+        if trust_status == "verified":
+            context = ssl.create_default_context()
+            context.check_hostname = False
+        else:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        secure, _peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, context,
+            ips=ips, session=session)
+        with secure:
+            reused = getattr(secure, "session_reused", None)
+            negotiated = secure.version()
+    except Exception as exc:
+        return {"status": "INCONCLUSIVE",
+                "detail": "resumption handshake did not complete "
+                          "({}: {})".format(type(exc).__name__, exc)}
+    if reused:
+        return {"status": "SUPPORTED",
+                "detail": "second handshake reused the session ({})"
+                          .format(negotiated)}
+    return {"status": "NOT OBSERVED",
+            "detail": "second handshake ({}) did not reuse the "
+                      "session; TLS 1.3 tickets are issued "
+                      "asynchronously, so this is an observation, "
+                      "not a failure".format(negotiated)}
+
+
+def _inspection_fetch(host, port, timeout, allow_private, ips, connector,
+                      protocols, weak_probe):
+    """Read the certificate via a supported probe configuration.
+
+    Used when the primary (modern, verified) handshake cannot
+    complete - for example a legacy-only or weak-cipher-only
+    server. The fetch is unverified inspection only; the trust
+    verdict stays not verified.
+    """
+    context = None
+    source = None
+    for entry in protocols:
+        if entry["status"] == "SUPPORTED":
+            try:
+                context = _make_probe_context(entry["protocol"])
+                source = "{} inspection handshake".format(entry["protocol"])
+                break
+            except _LocalTLSUnavailable:
+                continue
+    if context is None and weak_probe \
+            and weak_probe.get("status") == "WEAK CIPHER ACCEPTED":
+        try:
+            context = _make_probe_context("TLS 1.2")
+            context.set_ciphers(_WEAK_CIPHER_OFFER)
+            source = "weak-cipher inspection handshake"
+        except Exception:
+            context = None
+    if context is None:
+        return None
+    _offer_alpn(context)
+    try:
+        secure, peer_ip = _call_connector(
+            connector, host, port, timeout, allow_private, context,
+            ips=ips)
+        with secure:
+            facts = _handshake_facts(secure, peer_ip)
+            return dict(facts, cert=_decode_peer_cert(secure),
+                        cert_der=_peer_der(secure),
+                        chain_ders=_chain_ders(secure), chain_ok=False,
+                        chain_error="",
+                        trust_status="not_verified",
+                        certificate_source="unverified " + source +
+                        " (primary verified handshake did not complete)")
+    except Exception:
+        return None
+
+
+def _error_category(exc):
+    if isinstance(exc, DNSResolutionError):
+        return "DNS_FAILURE"
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "TIMEOUT"
+    if isinstance(exc, ConnectionRefusedError):
+        return "CONNECTION_REFUSED"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS_FAILURE"
+    if isinstance(exc, socket.gaierror):
+        return "DNS_FAILURE"
+    return "CONNECTION_FAILURE"
+
+
+def analyze_tls_target(host, port=443, timeout=10.0, allow_private=False,
+                       connector=None):
+    """Full TLS analysis for one host:port.
+
+    Resolves and validates the host exactly once and pins every
+    handshake (primary, protocol, weak-cipher, SNI, resumption)
+    to the validated addresses, IPv4 and IPv6 alike. SSRF/scope
+    blocks raise; DNS/connection/TLS failures return an analysis
+    dict with ``status`` ERROR and verdict ERROR, including the
+    per-protocol results gathered before giving up.
+    """
+    analysis = {
+        "host": host,
+        "port": port,
+        "status": "SUCCESS",
+        "error": None,
+        "openssl": openssl_capabilities(),
+        "dns": {"addresses": [], "ipv4": [], "ipv6": [],
+                "sni": _sni_hostname(host)},
+        "certificate": {},
+        "chain": {},
+        "protocols": [],
+        "ciphers": [],
+        "weak_cipher_probe": {},
+        "extras": {},
+        "tls_version": None,
+        "cipher": None,
+        "peer_ip": None,
+        "trust_status": "not_verified",
+        "certificate_source": None,
+        "verdicts": {},
+        "findings": [],
+    }
+    try:
+        ascii_host, ips = resolve_and_validate_host(
+            host, allow_private=allow_private,
+            timeout=max(1.0, float(timeout)))
+    except DNSResolutionError as exc:
+        analysis["status"] = "ERROR"
+        analysis["error"] = {"category": "DNS_FAILURE", "detail": str(exc)}
+        analysis["verdicts"] = {"verdict": "ERROR", "verdicts": ["ERROR"],
+                                "certificate_verdict": "ERROR",
+                                "protocol_verdict": "ERROR"}
+        return analysis
+    analysis["host"] = ascii_host
+    analysis["dns"]["addresses"] = list(ips)
+    for ip in ips:
+        try:
+            version = ipaddress.ip_address(ip).version
+        except ValueError:
+            continue
+        analysis["dns"]["ipv4" if version == 4 else "ipv6"].append(ip)
+
+    probe_timeout = max(1.0, min(float(timeout), 8.0))
+    fetched = None
+    primary_error = None
+    try:
+        fetched = fetch_tls_certificate(
+            ascii_host, port, timeout, allow_private, ips=ips,
+            connector=connector)
+    except Exception as exc:  # one failed handshake must not crash
+        primary_error = exc
+
+    protocols = probe_tls_protocols(
+        ascii_host, port, timeout, allow_private, ips=ips,
+        connector=connector)
+    analysis["protocols"] = protocols
+    weak_probe = _weak_cipher_probe(
+        ascii_host, port, probe_timeout, allow_private, ips, connector)
+    analysis["weak_cipher_probe"] = weak_probe
+
+    if fetched is None:
+        fetched = _inspection_fetch(
+            ascii_host, port, probe_timeout, allow_private, ips,
+            connector, protocols, weak_probe)
+    if fetched is None:
+        exc = primary_error or OSError("TLS handshake did not complete")
+        analysis["status"] = "ERROR"
+        analysis["error"] = {"category": _error_category(exc),
+                             "detail": "{}: {}".format(
+                                 type(exc).__name__, exc)}
+        analysis["verdicts"] = {"verdict": "ERROR", "verdicts": ["ERROR"],
+                                "certificate_verdict": "ERROR",
+                                "protocol_verdict": "ERROR"}
+        return analysis
+
+    session = fetched.pop("session", None)
+    analysis["tls_version"] = fetched.get("tls_version")
+    analysis["cipher"] = (list(fetched["cipher"])
+                          if fetched.get("cipher") else None)
+    analysis["peer_ip"] = fetched.get("peer_ip")
+    analysis["trust_status"] = fetched.get("trust_status", "not_verified")
+    analysis["certificate_source"] = fetched.get("certificate_source")
+    cert = fetched.get("cert") or {}
+    der_info = parse_certificate_der(fetched.get("cert_der"))
+    certificate = _certificate_summary(
+        ascii_host, cert, der_info, bool(fetched.get("chain_ok")),
+        fetched.get("chain_error") or "")
+    analysis["certificate"] = certificate
+
+    chain_ders = fetched.get("chain_ders") or []
+    entries = []
+    enumerated = bool(chain_ders)
+    if enumerated:
+        for position, der in enumerate(chain_ders):
+            role = ("leaf" if position == 0 else
+                    "root" if position == len(chain_ders) - 1
+                    and len(chain_ders) > 1 else "intermediate")
+            entry = _chain_entry_from_der(der, role)
+            if entry:
+                entries.append(entry)
+    if not entries:
+        entries = [{
+            "role": "leaf",
+            "subject": certificate.get("subject") or "",
+            "subject_cn": certificate.get("subject_cn") or "",
+            "issuer": certificate.get("issuer") or "",
+            "issuer_cn": certificate.get("issuer_cn") or "",
+            "serial_number": certificate.get("serial_number"),
+            "not_before": certificate.get("not_before"),
+            "not_after": certificate.get("not_after"),
+            "is_ca": certificate.get("is_ca"),
+            "self_signed": certificate.get("self_signed"),
+            "signature_algorithm": certificate.get("signature_algorithm"),
+            "public_key_algorithm": certificate.get("public_key_algorithm"),
+            "public_key_size_bits": certificate.get("public_key_size_bits"),
+        }]
+        enumerated = False
+    chain = analyze_certificate_chain(
+        entries, bool(fetched.get("chain_ok")),
+        fetched.get("chain_error") or "", enumerated=enumerated,
+        leaf_self_signed=bool(certificate.get("self_signed")))
+    analysis["chain"] = chain
+
+    # Cipher analysis per version: primary + every supported
+    # protocol probe + the weak-cipher probe when it negotiated.
+    cipher_analyses = []
+    seen = set()
+
+    def _add_cipher(cipher, protocol_label):
+        if not cipher:
+            return
+        key = (protocol_label, cipher[0])
+        if key in seen:
+            return
+        seen.add(key)
+        cipher_analyses.append(analyze_cipher(
+            cipher[0], protocol=protocol_label,
+            bits=cipher[2] if len(cipher) > 2 else None))
+
+    primary_label = None
+    for label, negotiated in _TLS_NEGOTIATED_NAMES.items():
+        if negotiated == analysis["tls_version"]:
+            primary_label = label
+            break
+    _add_cipher(fetched.get("cipher"), primary_label or analysis["tls_version"])
+    for entry in protocols:
+        if entry.get("cipher_analysis"):
+            key = (entry["protocol"], entry["cipher_analysis"].get("name"))
+            if key not in seen:
+                seen.add(key)
+                cipher_analyses.append(entry["cipher_analysis"])
+    if weak_probe.get("cipher_analysis"):
+        key = ("TLS 1.2 (weak-only offer)",
+               weak_probe["cipher_analysis"].get("name"))
+        if key not in seen:
+            weak_item = dict(weak_probe["cipher_analysis"])
+            weak_item["protocol"] = "TLS 1.2 (weak-only offer)"
+            cipher_analyses.append(weak_item)
+    analysis["ciphers"] = cipher_analyses
+
+    extras = {
+        "alpn": fetched.get("alpn") or {"status": "NOT TESTED",
+                                        "detail": "not observed"},
+        "compression": fetched.get("compression")
+        or {"status": "NOT TESTED", "detail": "not observed"},
+        "secure_renegotiation": {
+            "status": "NOT TESTED",
+            "detail": "secure renegotiation support is not exposed "
+                      "by the local TLS API"},
+        "ocsp_stapling": {
+            "status": "NOT TESTED",
+            "detail": "OCSP stapling is not exposed by the local "
+                      "TLS API"},
+        "certificate_transparency": {
+            "status": "SCT PRESENT" if certificate.get("ct_sct_present")
+            else "NOT OBSERVED",
+            "detail": ("embedded Signed Certificate Timestamp "
+                       "extension present in the leaf certificate"
+                       if certificate.get("ct_sct_present") else
+                       "no embedded SCT extension in the leaf; CT "
+                       "delivery by OCSP or TLS extension is "
+                       "NOT TESTED")},
+        "session_resumption": _resumption_probe(
+            ascii_host, port, probe_timeout, allow_private, ips,
+            connector, session, analysis["trust_status"]),
+        "sni_behavior": _sni_probe(
+            ascii_host, port, probe_timeout, allow_private, ips,
+            connector, certificate),
+    }
+    analysis["extras"] = extras
+    analysis["verdicts"] = _tls_verdicts(
+        certificate, protocols, cipher_analyses, weak_probe,
+        analysis["trust_status"])
+    analysis["findings"] = _tls_findings(
+        ascii_host, certificate, protocols, cipher_analyses,
+        weak_probe, chain, extras, analysis["trust_status"])
+    return analysis
+
+
+def _ssl_error_result(host, port, analysis):
+    error = analysis.get("error") or {}
+    rows = [
+        {"label": "[Certificate Validation]", "value": ""},
+        {"label": "Target", "value": "{}:{}".format(host, port)},
+        {"label": "Overall verdict", "value": "ERROR"},
+        {"label": "Error category", "value": error.get("category", "ERROR")},
+        {"label": "Error detail", "value": error.get("detail", "")},
+        {"label": "[TLS Protocol Analysis]", "value": ""},
+        {"label": "Protocol | Status | Cipher | Assessment",
+         "value": "per-protocol results below"},
+    ]
+    for entry in analysis.get("protocols") or []:
+        rows.append({
+            "label": entry["protocol"],
+            "value": "{} | {} | {}".format(
+                entry["status"],
+                (entry.get("cipher") or ["-"])[0],
+                entry.get("assessment") or "")})
+    rows.append({"label": "[Security Findings]", "value": ""})
+    rows.append({"label": "Findings",
+                 "value": "none - the TLS analysis could not complete"})
+    summary = "SSL certificate for {}: ERROR - {} ({}).".format(
+        host, error.get("category", "ERROR"), error.get("detail", ""))
+    extra = {
+        "status": "ERROR",
+        "error": error,
+        "target": {"host": host, "port": port},
+        "dns": analysis.get("dns"),
+        "openssl": analysis.get("openssl"),
+        "protocols": analysis.get("protocols") or [],
+        "weak_cipher_probe": analysis.get("weak_cipher_probe") or {},
+        "verdict": "ERROR",
+        "verdicts": ["ERROR"],
+        "certificate_verdict": "ERROR",
+        "protocol_verdict": "ERROR",
+        "overall": "ERROR",
+    }
+    return ToolResult("ssl-info", "SSL Certificate Info", host, rows,
+                      summary, extra)
+
+
+def run_ssl_info(ctx: ToolContext) -> Optional[ToolResult]:
+    """[19] Professional TLS & SSL Security Analyzer.
+
+    Certificate validation, per-protocol handshake testing
+    (SSLv2-TLS 1.3), cipher analysis, chain analysis and extras,
+    behind the shared authorization gate and SSRF/IP pinning.
+    Accepts a domain, URL or host:port; --port overrides.
+    """
+    raw = ctx.target or ctx.ask(
+        "\n[?] Enter domain or host:port (e.g. example.com): ",
+        key="target")
+    try:
+        host, port = parse_tls_target(raw, ctx.options.get("port"))
+    except ValueError as exc:
+        ctx.console.print("[red][!] {}[/red]".format(escape_markup(exc)))
+        return None
+    auth_target = host if port == 443 else "{}:{}".format(host, port)
+    if not ctx.require_authorization(auth_target):
+        return None
+    ctx.console.print(
+        "[cyan][*] Analyzing TLS for {}:{} ...[/cyan]".format(
+            escape_markup(host), port))
+    try:
+        analysis = analyze_tls_target(
+            host, port, float(ctx.timeout),
+            allow_private=bool(ctx.options.get("allow_private", False)))
+    except SSRFBlockedError as exc:
+        # Scope/SSRF blocks (never a DNS failure, which analyze
+        # reports as an ERROR result) stop before any connection.
+        ctx.console.print("[red][!] {}[/red]".format(
+            escape_markup(describe_fetch_error(exc))))
+        return None
+    if analysis.get("status") == "ERROR":
+        return _ssl_error_result(host, port, analysis)
+
+    certificate = analysis["certificate"]
+    chain = analysis["chain"]
+    verdicts = analysis["verdicts"]
+    date_status = certificate["date_status"]
+    days_left = certificate["days_remaining"]
+    if date_status == "expired":
+        validity = "Certificate EXPIRED {} day(s) ago!".format(
+            -(days_left or 0))
     elif date_status == "not_yet_valid":
         validity = "Not yet valid - valid from {}.".format(
-            cert.get("notBefore", "N/A")
-        )
+            certificate.get("not_before_raw") or certificate.get("not_before"))
     elif date_status == "unknown":
         validity = "Validity dates missing or unreadable."
-    elif days_left <= 30:
-        validity = "Expires soon: {} day(s) left.".format(days_left)
+    elif days_left is not None and days_left <= 30:
+        validity = "Expires soon: {} day(s) left ({}).".format(
+            days_left, certificate["expiry_warning"])
     else:
         validity = "Valid for {} more day(s).".format(days_left)
-    sans = _san_dns_names(cert) + _san_ip_names(cert)
-    matched, match_kind, matched_name = _match_hostname(cert, host)
-    apex, apex_covered, apex_kind, apex_name = _covers_apex(cert, host)
-    if matched:
+    sans = certificate["sans_dns"] + certificate["sans_ip"]
+    if certificate["hostname_matched"]:
         hostname_check = "PASS - matches SAN {} ({} match)".format(
-            matched_name, match_kind
-        )
+            certificate["hostname_matched_name"],
+            certificate["hostname_match_kind"])
     else:
         hostname_check = "FAIL - no SAN in this certificate matches {}".format(host)
     try:
         ipaddress.ip_address(host)
         apex_check = "N/A - target is an IP address, not a domain"
     except ValueError:
-        apex_check = None
-    if apex_check is not None:
-        pass
-    elif apex_covered:
-        apex_check = "PASS - {} is covered by SAN {} ({} match)".format(
-            apex, apex_name, apex_kind
-        )
-    else:
-        apex_check = (
-            "FAIL - {} is NOT covered "
-            "(a wildcard such as *.{} does not match the apex)".format(apex, apex)
-        )
-    if chain_ok:
+        if certificate["apex_covered"]:
+            apex_check = "PASS - {} is covered by SAN {} ({} match)".format(
+                certificate["apex_domain"], certificate["apex_matched_name"],
+                certificate["apex_match_kind"])
+        else:
+            apex_check = (
+                "FAIL - {} is NOT covered "
+                "(a wildcard such as *.{} does not match the apex)".format(
+                    certificate["apex_domain"], certificate["apex_domain"]))
+    if analysis["trust_status"] == "verified":
         chain_check = "PASS - verified against the system trust store"
+    elif analysis["trust_status"] == "failed":
+        chain_check = "FAIL - {}".format(
+            certificate.get("trust_error") or "untrusted chain")
     else:
-        chain_check = "FAIL - {}".format(chain_error or "untrusted chain")
+        chain_check = ("NOT VERIFIED - primary verified handshake did "
+                       "not complete; certificate read by inspection")
     reasons = []
-    if not matched:
+    if not certificate["hostname_matched"]:
         reasons.append("hostname does not match any SAN")
     if date_status != "valid":
         reasons.append("certificate dates are {}".format(date_status))
-    if not chain_ok:
+    if analysis["trust_status"] != "verified":
         reasons.append("trust chain could not be verified")
     overall = "VALID" if not reasons else "INVALID"
-    if cipher:
-        cipher_text = "{} ({} bits, {})".format(cipher[0], cipher[2], cipher[1])
-    else:
-        cipher_text = "N/A"
+    cipher = analysis.get("cipher")
+    cipher_text = ("{} ({} bits, {})".format(
+        cipher[0], cipher[2] if len(cipher) > 2 else "?",
+        analysis.get("tls_version") or "TLS") if cipher else "N/A")
+    key_text = certificate.get("public_key_algorithm") or "not available"
+    if certificate.get("public_key_size_bits"):
+        key_text += " {} bits".format(certificate["public_key_size_bits"])
+    if certificate.get("public_key_curve"):
+        key_text += " ({})".format(certificate["public_key_curve"])
+
     rows = [
-        {"label": "Subject", "value": subject.get("commonName", "N/A")},
-        {"label": "Issuer", "value": issuer.get("organizationName", issuer.get("commonName", "N/A"))},
-        {"label": "Issued on", "value": str(cert.get("notBefore", "N/A"))},
-        {"label": "Expires on", "value": str(cert.get("notAfter", "N/A"))},
+        {"label": "[Certificate Validation]", "value": ""},
+        {"label": "Target", "value": "{}:{}".format(host, port)},
+        {"label": "Subject",
+         "value": certificate.get("subject_cn") or "N/A"},
+        {"label": "Issuer",
+         "value": certificate.get("issuer_org")
+         or certificate.get("issuer_cn") or "N/A"},
+        {"label": "Serial",
+         "value": certificate.get("serial_number") or "N/A"},
+        {"label": "Issued on",
+         "value": certificate.get("not_before_raw")
+         or certificate.get("not_before") or "N/A"},
+        {"label": "Expires on",
+         "value": certificate.get("not_after_raw")
+         or certificate.get("not_after") or "N/A"},
         {"label": "Validity", "value": validity},
-        {"label": "TLS version", "value": tls_version or "N/A"},
+        {"label": "Days remaining",
+         "value": str(days_left) if days_left is not None else "unknown"},
+        {"label": "Signature algorithm",
+         "value": certificate.get("signature_algorithm")
+         or "not available"},
+        {"label": "Public key", "value": key_text},
+        {"label": "Self-signed",
+         "value": "yes" if certificate.get("self_signed") else "no"},
+        {"label": "TLS version", "value": analysis.get("tls_version") or "N/A"},
         {"label": "Cipher suite", "value": cipher_text},
         {"label": "Hostname check", "value": hostname_check},
         {"label": "Apex domain", "value": apex_check},
         {"label": "Trust chain", "value": chain_check},
+        {"label": "Certificate verdict",
+         "value": verdicts["certificate_verdict"]},
+        {"label": "Protocol verdict", "value": verdicts["protocol_verdict"]},
+        {"label": "TLS verdict", "value": verdicts["verdict"]},
         {"label": "Overall verdict",
-         "value": overall if not reasons else "INVALID - " + "; ".join(reasons)},
+         "value": overall if not reasons
+         else "INVALID - " + "; ".join(reasons)},
     ]
     if sans:
         shown = ", ".join(sans[:10])
         if len(sans) > 10:
-            shown += " (+{} more - full list in the report)".format(len(sans) - 10)
+            shown += " (+{} more - full list in the report)".format(
+                len(sans) - 10)
         rows.append({"label": "Alt names", "value": shown})
     else:
         rows.append({"label": "Alt names", "value": "None"})
-    summary = "SSL certificate for {}: {}.".format(
+
+    rows.append({"label": "[TLS Protocol Analysis]", "value": ""})
+    rows.append({"label": "Protocol | Status | Cipher | Assessment",
+                 "value": "one pinned handshake per protocol"})
+    for entry in analysis["protocols"]:
+        rows.append({
+            "label": entry["protocol"],
+            "value": "{} | {} | {}".format(
+                entry["status"],
+                (entry.get("cipher") or ["-"])[0],
+                entry.get("assessment") or "")})
+    weak_probe = analysis.get("weak_cipher_probe") or {}
+    rows.append({
+        "label": "Weak-cipher offer (TLS 1.2)",
+        "value": "{} | {} | {}".format(
+            weak_probe.get("status", "NOT TESTED"),
+            (weak_probe.get("cipher") or ["-"])[0],
+            weak_probe.get("assessment") or "")})
+
+    rows.append({"label": "[Cipher Analysis]", "value": ""})
+    if analysis["ciphers"]:
+        for item in analysis["ciphers"]:
+            rows.append({
+                "label": "{} cipher".format(item.get("protocol") or "TLS"),
+                "value": "{} - {}; key exchange {}; encryption {} {}; "
+                         "hash {} ({}); forward secrecy {}; flags: {}"
+                         .format(
+                             item.get("name"), item.get("assessment"),
+                             item.get("key_exchange"),
+                             item.get("encryption"), item.get("mode"),
+                             item.get("cipher_hash") or "unknown",
+                             item.get("hash_role") or "unknown role",
+                             item.get("forward_secrecy"),
+                             ", ".join(item.get("weak_flags", []))
+                             or "none")})
+    else:
+        rows.append({"label": "Cipher analysis",
+                     "value": "no cipher suite was negotiated"})
+
+    rows.append({"label": "[Certificate Chain]", "value": ""})
+    rows.append({"label": "Chain status", "value": chain.get("status", "")})
+    rows.append({"label": "Chain completeness",
+                 "value": chain.get("completeness", "")})
+    for entry in chain.get("certificates", []):
+        rows.append({
+            "label": "Chain {} ({})".format(
+                entry.get("role"), entry.get("subject_cn")
+                or entry.get("subject") or "unnamed"),
+            "value": "issuer {}; expires {}; CA: {}".format(
+                entry.get("issuer_cn") or entry.get("issuer") or "unknown",
+                entry.get("not_after") or "unknown",
+                entry.get("is_ca"))})
+    if not chain.get("enumerated"):
+        rows.append({
+            "label": "Intermediate certificates",
+            "value": "NOT TESTED - chain enumeration not exposed by "
+                     "the local TLS API; completeness judged from "
+                     "the verification outcome"})
+
+    rows.append({"label": "[Extras]", "value": ""})
+    extra_labels = (
+        ("alpn", "ALPN"), ("compression", "Compression"),
+        ("secure_renegotiation", "Secure renegotiation"),
+        ("session_resumption", "Session resumption"),
+        ("ocsp_stapling", "OCSP stapling"),
+        ("certificate_transparency", "Certificate Transparency"),
+        ("sni_behavior", "SNI behavior"),
+    )
+    for key, label in extra_labels:
+        item = analysis["extras"].get(key) or {}
+        rows.append({"label": label,
+                     "value": "{} - {}".format(item.get("status", "NOT TESTED"),
+                                               item.get("detail", ""))})
+
+    rows.append({"label": "[Security Findings]", "value": ""})
+    if analysis["findings"]:
+        for finding in analysis["findings"]:
+            rows.append({
+                "label": "Finding ({})".format(finding.get("severity")),
+                "value": "{} - {}".format(finding.get("title"),
+                                          finding.get("evidence"))})
+    else:
+        rows.append({"label": "Findings",
+                     "value": "none observed in the checks performed"})
+
+    summary = "SSL certificate for {}: {}. TLS verdict: {}.".format(
         host,
         "VALID - hostname, dates and trust chain all pass"
         if overall == "VALID"
         else "INVALID - " + "; ".join(reasons),
-    )
+        verdicts["verdict"])
     extra = {
+        "status": "SUCCESS",
+        "target": {"host": host, "port": port},
+        "dns": analysis["dns"],
+        "openssl": analysis["openssl"],
+        "peer_ip": analysis.get("peer_ip"),
+        "certificate_source": analysis.get("certificate_source"),
+        "trust_status": analysis["trust_status"],
+        "certificate": certificate,
+        "chain": chain,
+        "protocols": analysis["protocols"],
+        "ciphers": analysis["ciphers"],
+        "weak_cipher_probe": weak_probe,
+        "extras": analysis["extras"],
         "subject_alt_names": sans,
         "hostname_check": {
-            "matched": matched,
-            "kind": match_kind,
-            "matched_name": matched_name,
+            "matched": certificate["hostname_matched"],
+            "kind": certificate["hostname_match_kind"],
+            "matched_name": certificate["hostname_matched_name"],
         },
         "apex": {
-            "domain": apex,
-            "covered": apex_covered,
-            "kind": apex_kind,
-            "matched_name": apex_name,
+            "domain": certificate["apex_domain"],
+            "covered": certificate["apex_covered"],
+            "kind": certificate["apex_match_kind"],
+            "matched_name": certificate["apex_matched_name"],
         },
         "date_check": {
             "status": date_status,
-            "days_left": days_left,
-            "not_before": str(cert.get("notBefore", "")),
-            "not_after": str(cert.get("notAfter", "")),
+            "days_left": days_left if days_left is not None else -1,
+            "not_before": certificate.get("not_before_raw") or "",
+            "not_after": certificate.get("not_after_raw") or "",
+            "expiry_warning": certificate["expiry_warning"],
         },
-        "chain_check": {"ok": chain_ok, "detail": chain_error},
-        "tls_version": tls_version,
+        "chain_check": {
+            "ok": analysis["trust_status"] == "verified",
+            "detail": certificate.get("trust_error") or "",
+            "status": chain.get("status"),
+        },
+        "tls_version": analysis.get("tls_version"),
         "cipher": list(cipher) if cipher else None,
         "overall": overall,
+        "verdict": verdicts["verdict"],
+        "verdicts": verdicts["verdicts"],
+        "certificate_verdict": verdicts["certificate_verdict"],
+        "protocol_verdict": verdicts["protocol_verdict"],
+        "legacy_enabled": verdicts["legacy_enabled"],
+        "modern_supported": verdicts["modern_supported"],
+        "weak_cipher_names": verdicts["weak_cipher_names"],
+        "not_testable_protocols": verdicts["not_testable_protocols"],
+        "inconclusive_protocols": verdicts["inconclusive_protocols"],
     }
-    return ToolResult("ssl-info", "SSL Certificate Info", host, rows, summary, extra)
+    return ToolResult("ssl-info", "SSL Certificate Info", host, rows,
+                      summary, extra, analysis["findings"])
+
 
 
 PLUGINS = [
@@ -1642,6 +3851,7 @@ PLUGINS = [
            "crt.sh + wordlist subdomains with source attribution, A/AAAA/CNAME validation and wildcard detection. --http-check adds an active HTTP/HTTPS reachability probe.",
            run_subdomain_finder, ["-t/--target", "--wordlist", "--http-check"], requires_authorization=True),
     Plugin("ssl-info", "SSL Certificate Info", "Web Utilities",
-           "Validate a certificate: SAN hostname match, apex coverage, dates, trust chain, TLS version and cipher.",
-           run_ssl_info, ["-t/--target"], requires_authorization=True),
+           "Professional TLS & SSL analyzer: certificate validation, per-protocol handshake testing (SSLv2-TLS 1.3), cipher and chain analysis (--port).",
+           run_ssl_info, ["-t/--target", "--port"],
+           requires_authorization=True),
 ]

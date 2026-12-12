@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 from isf.android import (
+    INCONCLUSIVE,
     MAX_CONNECTIONS_FILE_BYTES,
     grade_risk,
     read_text_capped,
@@ -102,14 +103,15 @@ def check_domain(domain: str, ioc_domains: list[str] | None = None) -> dict[str,
     domain = domain.strip().lower()
     findings: list[dict[str, Any]] = []
     score = 0
-    ioc_domains = [d.lower() for d in (ioc_domains or [])]
+    ioc_domains = [d.strip().lower() for d in (ioc_domains or [])
+                   if isinstance(d, str)]
     if domain in ioc_domains:
         score += 40
         findings.append({"type": "ioc", "detail": "Domain matches a known IOC: {}".format(domain), "weight": 40})
     if not is_valid_domain(domain):
         findings.append({"type": "format", "detail": "Domain is not syntactically valid: {}".format(domain), "weight": 0})
         return {"domain": domain, "valid": False, "score": score,
-                "grade": grade_risk(score), "verdict": verdict_for_score(score),
+                "grade": INCONCLUSIVE, "verdict": INCONCLUSIVE,
                 "findings": findings, "entropy": 0.0}
     labels = domain.split(".")
     tld = labels[-1]
@@ -145,6 +147,8 @@ def parse_connection(record: str | dict[str, Any]) -> dict[str, Any]:
         state = str(record.get("state") or "").strip().upper()
         if not host:
             raise ValueError("Connection record has no host: {!r}".format(record))
+        if isinstance(port, bool):
+            raise ValueError("Invalid port in connection record: {!r}".format(record))
         try:
             port_int = int(port) if port is not None else 0
         except (TypeError, ValueError) as exc:
@@ -161,11 +165,19 @@ def parse_connection(record: str | dict[str, Any]) -> dict[str, Any]:
             r"^(?:(tcp|udp)\s+)?([A-Za-z0-9.\-:]+):(\d{1,5})(?:\s+(\S+))?$",
             text, re.IGNORECASE,
         )
-        if not match:
-            raise ValueError("Cannot parse connection record: {!r}".format(text))
-        protocol, host, port, state = match.groups()
-        return {"host": host, "port": int(port),
-                "protocol": (protocol or "tcp").lower(), "state": (state or "").upper()}
+        if match:
+            protocol, host, port, state = match.groups()
+            if int(port) > 65535:
+                raise ValueError("Port out of range in connection record: {!r}".format(text))
+            return {"host": host, "port": int(port),
+                    "protocol": (protocol or "tcp").lower(),
+                    "state": (state or "").upper()}
+        # A bare domain or IP is a connection target with no port,
+        # not a parse error.
+        bare = text.strip().rstrip(".")
+        if is_valid_domain(bare) or is_valid_ip(bare):
+            return {"host": bare, "port": 0, "protocol": "tcp", "state": ""}
+        raise ValueError("Cannot parse connection record: {!r}".format(text))
     raise TypeError("Connection record must be a string or a dict")
 
 
@@ -182,56 +194,82 @@ def analyze_connections(
     """
     if not isinstance(connections, list):
         raise TypeError("connections must be a list")
-    ioc_domains = [d.lower() for d in (ioc_domains or [])]
-    ioc_ips = list(ioc_ips or [])
+    if len(connections) > 100_000:
+        raise ValueError("Too many connection records (over the 100000 limit)")
+    ioc_domains = [d.strip().lower() for d in (ioc_domains or [])
+                   if isinstance(d, str)]
+    ioc_ips = [i for i in (ioc_ips or []) if isinstance(i, str)]
     findings: list[dict[str, Any]] = []
+    seen_findings: set[tuple[str, str]] = set()
+    seen_connections: set[tuple[str, int, str, str]] = set()
     suspicious = 0
     errors = 0
     score = 0
+
+    def add(finding: dict[str, Any]) -> None:
+        nonlocal score
+        key = (finding["type"], finding["detail"])
+        if key in seen_findings:
+            return
+        seen_findings.add(key)
+        findings.append(finding)
+        score += finding["weight"]
+
     for raw in connections:
         try:
             conn = parse_connection(raw)
         except (ValueError, TypeError) as exc:
             errors += 1
-            findings.append({"type": "error", "detail": str(exc), "weight": 0})
+            add({"type": "error", "detail": str(exc), "weight": 0})
             continue
+        key = (conn["host"].lower(), conn["port"],
+               conn["protocol"], conn["state"])
+        if key in seen_connections:
+            continue
+        seen_connections.add(key)
         host = conn["host"]
         port = conn["port"]
         matched = False
-        if host.lower() in ioc_domains or host in ioc_ips:
-            score += 30
-            findings.append({"type": "ioc", "detail": "Connection to known IOC {}:{}".format(host, port), "weight": 30})
+        ioc_hit = host.lower() in ioc_domains or host in ioc_ips
+        if ioc_hit:
+            add({"type": "ioc", "detail": "Connection to known IOC {}:{}".format(host, port), "weight": 30})
             matched = True
         if port in SUSPICIOUS_PORTS:
-            score += 12
-            findings.append({"type": "port", "detail": "Suspicious port {} ({}): {}:{}".format(port, SUSPICIOUS_PORTS[port], host, port), "weight": 12})
+            add({"type": "port", "detail": "Suspicious port {} ({}): {}:{}".format(port, SUSPICIOUS_PORTS[port], host, port), "weight": 12})
             matched = True
         if _IPV4_RE.match(host):
             try:
                 addr = ipaddress.ip_address(host)
                 if addr.is_global:
-                    score += 5
-                    findings.append({"type": "direct-ip", "detail": "Direct connection to public IP {}:{} (no DNS)".format(host, port), "weight": 5})
+                    add({"type": "direct-ip", "detail": "Direct connection to public IP {}:{} (no DNS)".format(host, port), "weight": 5})
                     matched = True
             except ValueError:
-                pass
-        if is_valid_domain(host):
+                errors += 1
+                add({"type": "error", "detail": "Invalid IP address: {}".format(host), "weight": 0})
+        if is_valid_domain(host) and not ioc_hit:
+            # IOC domains already scored above; scoring the domain
+            # check too would double-count one indicator.
             domain_result = check_domain(host, ioc_domains)
             if domain_result["score"] >= 15:
-                score += domain_result["score"]
                 for finding in domain_result["findings"]:
-                    findings.append({"type": "domain", "detail": "{}: {}".format(host, finding["detail"]), "weight": finding["weight"]})
+                    add({"type": "domain", "detail": "{}: {}".format(host, finding["detail"]), "weight": finding["weight"]})
                 matched = True
+        elif not is_valid_domain(host) and not is_valid_ip(host):
+            errors += 1
+            add({"type": "error", "detail": "Invalid host: {}".format(host), "weight": 0})
         if matched:
             suspicious += 1
     score = max(0, min(100, score))
+    incomplete = bool(errors) or not connections
     result = {
         "total": len(connections),
+        "unique_total": len(seen_connections),
         "suspicious": suspicious,
         "errors": errors,
         "score": score,
-        "grade": grade_risk(score),
-        "verdict": verdict_for_score(score),
+        "grade": INCONCLUSIVE if incomplete else grade_risk(score),
+        "verdict": INCONCLUSIVE if incomplete else verdict_for_score(score),
+        "incomplete": incomplete,
         "findings": findings,
     }
     logger.info("Network monitor: %s/%s connections suspicious, score %s",

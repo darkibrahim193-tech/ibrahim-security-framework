@@ -3,13 +3,20 @@
 Detection only, for authorized testing. This module never submits a
 form or triggers a state change; it inspects forms, links and
 Set-Cookie headers already collected by the crawler.
+
+Passive inspection can never confirm CSRF (header-based tokens and
+Origin checks are invisible here), so findings are probable or
+possible POTENTIAL CANDIDATEs. Forms and cookies on blocked/error
+pages, login/search forms, and forms posting to another origin are
+not reported.
 """
 
 import re
 from urllib.parse import urlsplit
 
 from ..core.finding import Finding
-from ..core.utils import extract_forms, extract_links, params_of
+from ..core.utils import (extract_forms, extract_links,
+                          is_blocked_response, params_of, same_host)
 
 NAME = "csrf"
 TITLE = "Cross-Site Request Forgery (CSRF)"
@@ -38,9 +45,19 @@ _GET_REMEDIATION = (
 )
 
 
+_AUTH_SEARCH_RE = re.compile(
+    r"(login|log-in|signin|sign-in|auth|search|query)",
+    re.IGNORECASE)
+_SESSION_COOKIE_RE = re.compile(
+    r"(session|auth|token|sid|jwt|remember)", re.IGNORECASE)
+
+
 def _pages(ctx):
+    """Collected application pages (not blocked/error pages)."""
     return [p for p in (getattr(ctx, "pages", []) or [])
-            if getattr(p, "body", None)]
+            if getattr(p, "body", None)
+            and int(getattr(p, "status", 0) or 0) < 400
+            and not is_blocked_response(p)]
 
 
 def _has_token(form):
@@ -72,6 +89,15 @@ def _form_findings(ctx):
                 action = form.get("action") or page.url
                 if method not in ("post", "put", "patch", "delete"):
                     continue
+                # A form posting to another origin is outside the
+                # declared scope and not this site's CSRF surface.
+                if not same_host(action, page.url):
+                    continue
+                haystack = " ".join(
+                    [urlsplit(action).path]
+                    + list(form.get("inputs") or []))
+                if _AUTH_SEARCH_RE.search(haystack):
+                    continue  # login/search form, not a state change
                 key = (method, action)
                 if key in seen:
                     continue
@@ -79,15 +105,21 @@ def _form_findings(ctx):
                 if _has_token(form):
                     continue  # token present: no finding for this form
                 inputs = ", ".join(form.get("inputs") or []) or "(none)"
+                state_changing = any(
+                    word in haystack.lower()
+                    for word in _STATE_CHANGE_WORDS)
                 findings.append(Finding(
                     module=NAME,
                     title="State-changing form without anti-CSRF token",
                     severity="medium",
-                    confidence="likely",
+                    confidence="probable",
+                    confidence_score=62 if state_changing else 52,
                     url=action,
                     parameter="",
-                    evidence="%s form at %s (fields: %s) has no hidden "
-                             "csrf/token input."
+                    evidence="POTENTIAL CANDIDATE: %s form at %s "
+                             "(fields: %s) has no hidden csrf/token "
+                             "input. Header-based tokens cannot be "
+                             "seen passively."
                              % (method.upper(), page.url, inputs),
                     description="A state-changing form carries no "
                                 "anti-CSRF token, so a cross-site page "
@@ -137,15 +169,22 @@ def _cookie_findings(ctx):
                              else "Secure missing")
                 notes.append("HttpOnly present" if "httponly" in attrs
                              else "HttpOnly missing")
+                session_cookie = bool(
+                    _SESSION_COOKIE_RE.search(cookie_name))
                 findings.append(Finding(
                     module=NAME,
                     title="Cookie without SameSite protection",
-                    severity="low",
-                    confidence="likely",
+                    severity="low" if session_cookie else "info",
+                    confidence="probable" if session_cookie
+                    else "informational",
+                    confidence_score=65 if session_cookie else 25,
                     url=page.url,
                     parameter="",
-                    evidence="Set-Cookie '%s' at %s: %s."
-                             % (cookie_name, page.url, "; ".join(notes)),
+                    evidence="%sSet-Cookie '%s' at %s: %s."
+                             % ("POTENTIAL CANDIDATE: "
+                                if session_cookie else "",
+                                cookie_name, page.url,
+                                "; ".join(notes)),
                     description="A cookie is set without an effective "
                                 "SameSite attribute, so browsers may send "
                                 "it on cross-site requests.",
@@ -185,6 +224,9 @@ def _get_state_change_findings(ctx):
         try:
             if url in seen or not _is_state_change_path(url):
                 continue
+            if not same_host(url, source_page):
+                continue  # outside the declared scope
+
             params = params_of(url)
             if kind == "link" and not params:
                 continue  # plain navigation to e.g. a password page
@@ -195,9 +237,11 @@ def _get_state_change_findings(ctx):
                 title="State change possible over GET",
                 severity="medium",
                 confidence="possible",
+                confidence_score=42,
                 url=url,
                 parameter="",
-                evidence="%s on %s targets %s with parameter(s): %s."
+                evidence="POTENTIAL CANDIDATE: %s on %s targets %s "
+                         "with parameter(s): %s."
                          % (kind.capitalize(), source_page, url, param_names),
                 description="A state-changing action appears reachable "
                             "through a GET request with parameters, which "

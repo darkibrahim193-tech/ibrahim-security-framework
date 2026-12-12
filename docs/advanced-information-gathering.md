@@ -118,9 +118,11 @@ isf --tool osint-export --mode html --output report.html
   (pinned, original hostname kept for SNI and certificate
   checks), reports subject, issuer, serial, SANs, expiry, TLS
   version and cipher, checks whether legacy TLS (1.1 and below)
-  is accepted, and lists CT-log names from crt.sh. `--port`
-  selects a non-443 TLS port; `--allow-private` is for your own
-  local services only.
+  is accepted, and lists CT-log names from crt.sh. It shares the
+  TLS engine with tool 19 (`ssl-info`, the full TLS & SSL
+  Security Analyzer) and accepts a domain, URL or `host:port`;
+  `--port` selects a non-443 TLS port and `--allow-private` is
+  for your own local services only.
 - **OSINT Report Generator** runs tools 53–58, or the subset
   named by `--modules subdomain,dns,whois,ip,email,ssl`, against
   one target and aggregates rows, findings and per-module detail

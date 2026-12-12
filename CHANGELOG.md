@@ -1,5 +1,172 @@
 # Changelog
 
+## [Unreleased] - Stabilization batches 1-9 (v8.0.0, no version change)
+
+60 tools, menu 01-60 + Exit 61 unchanged. Tests: **1530 passed**.
+
+- **Batch 1**: web-security pack HTTP client opens http/https URLs
+  only, on entry and every redirect hop, with no file/ftp/data
+  handler; evidence redaction consumes full inline header values,
+  compound secret names, escaped-JSON assignments and multi-word
+  password values without redacting innocuous names.
+- **Batch 2**: a WAF-blocked (403) baseline scan reports
+  incomplete/inconclusive with per-module attempted/completed/
+  blocked accounting; pack modules confirm only with control/
+  canary differential evidence and honest per-finding confidence;
+  tool 43 XSS classes are Confirmed / Probable / Possible /
+  Informational; redirects stay inside the declared origin and
+  credentials are never sent cross-origin/port.
+- **Batch 3**: the SQLi/XSS engine probes GET / query parameters
+  only by default — POST forms and JSON inputs need the explicit
+  `--probe-post-forms` opt-in, and state-changing or
+  hidden-field-heavy forms are skipped with reasons; XSS
+  reflection requires the unescaped marker in an executable
+  script context; coverage is keyed by endpoint + parameter.
+- **Batch 4 (Android resource safety)**: AXML string-pool
+  amplification and APK double-decompress/read-before-cap
+  bounds; v1 duplicate entries, weak digests and corrupt deflate
+  handling; quarantine move/symlink/permissions; ADB bounded
+  capture with UNKNOWN verdicts; plugin crash isolation, verdict
+  parsing and duplicate-indicator handling.
+- **Batch 5 (DNS/WHOIS completion)**: shared DNS engine outcomes
+  classified and reported exactly (answered vs not checked),
+  WHOIS transport reliability, and subdomain/DNS tool reporting
+  aligned with the engine statuses.
+- **Batch 6 (findings accuracy)**: header grading treats CSP
+  nonce/hash policies as strong, excludes not-applicable headers
+  from the score denominator (a perfect applicable set scores
+  100) and reports HSTS preload as optional/informational; an
+  all-403 Admin Finder scan is WAF-inconclusive instead of
+  access-restricted candidates; Open Redirect reports
+  inconclusive when every payload request fails and recognises
+  backslash / triple-slash external redirects; AXFR with zero
+  records is inconclusive, a DKIM record without `p=` is not
+  revoked, and takeover CNAME matching is label-boundary exact;
+  legacy TLS distinguishes server rejection from inconclusive
+  probes, and tool 58 reports certificate checks separately
+  from actual protocol negotiation; the vulnerability scanner
+  never presents an incomplete check (NVD unavailable or unknown
+  version) as 100/SAFE/current; EXIF parsing survives crafted
+  GPS offsets and reads the Exif sub-IFD.
+- **Batch 6 (safety/robustness)**: IP Pinger enforces scope
+  before pinging; external-plugin enablement is bound to the
+  approved file SHA-256 (changed files need re-approval) with
+  strict `"false"` parsing; `safe_fetch` has one total deadline
+  across DNS, redirect hops, pinned addresses and the body read,
+  and non-idempotent POSTs are never retried automatically; API
+  mode returns 401 for a non-ASCII token and caps handler
+  threads; engine config rejects NaN/Inf and clamps absurd rate
+  limits; report/log/config files are written 0600 in 0700
+  directories without following symlinks.
+- **Batch 6 (tool 13 + Low list)**: Google dorking de-duplicates
+  queries, sanitises custom keywords, adds file-extension
+  templates, validates search URLs and records generated
+  queries as not verified (a query alone never proves a file
+  exists); exact overall-status labels (scope-blocked/NXDOMAIN),
+  PTR NXDOMAIN reported as answered, qualified SPF mechanisms
+  counted, DMARC `sp=` never read as `p=`, public-IP fallback
+  answers validated as public, malformed CWE / NaN CVSS handled
+  without crashes or invalid JSON, `threads: 0` config clamped,
+  sessions closed, non-finite password length rejected cleanly,
+  reverse DNS bounded by a timeout, and PEP 668
+  virtual-environment install hints.
+- **Batch 6 (packaging/CI)**: bundled IOC rules ship as package
+  data so `pip install .` includes them; `PyYAML` and
+  `phonenumbers` are optional extras (`pip install ".[full]"`,
+  inside a virtual environment) with built-in fallbacks, so a
+  core install does not depend on them; CI lint covers `tests/`
+  and coverage is scoped to the shipped `isf/` package.
+
+- **Batch 7 (Technology Detector, tool 20)**: evidence-based
+  detection across 37 technologies (servers, CDN/WAF, frontend,
+  backend, CMS, analytics, libraries) with category,
+  CONFIRMED/POSSIBLE/NOT DETECTED/ERROR status, confidence 0-100
+  with High/Medium/Low bands, exact evidence with source
+  (header/HTML/JS/cookie/URL) and resource path, and versions only
+  from reliable metadata (exact vs estimated, never guessed).
+  Google Tag Manager and Google Analytics are judged
+  independently; a single weak signal stays POSSIBLE with
+  insufficient evidence; conflicting evidence and unknown
+  server/generator values are reported, repeated fingerprints are
+  de-duplicated, and one broken rule never stops the catalog.
+  Version disclosure, missing security headers and debug metadata
+  are passive configuration observations, separate from any
+  vulnerability claim. Fetch failures are classified (DNS, TLS,
+  timeout with one retry, redirect, invalid URL, blocked) behind
+  the existing authorization gate and `safe_fetch` SSRF/IP-pinning;
+  the output table is Technology|Category|Status|Version|
+  Confidence|Evidence with summary counts, and the full
+  per-technology structure rides in report `extra` for
+  JSON/HTML/TXT/PDF/SARIF/evidence.
+
+
+- **Batch 8 (Professional CORS Security Analyzer, tool 21)**:
+  controlled-origin GET probes (unrelated, `null`, same-origin and
+  an optional `--expected-origin`) plus a safe OPTIONS preflight,
+  with no credentials ever sent, behind the existing authorization
+  gate and `safe_fetch`/`safe_options` SSRF/IP-pinning with TLS
+  verification on. Full parsing of allow-origin (missing /
+  wildcard / exact / reflected / `null` / multiple-malformed),
+  allow-credentials, allow-methods/headers, max-age,
+  expose-headers and `Vary: Origin`; reflection is distinguished
+  from a fixed allowlist across probes, the preflight is compared
+  with the actual GET response, redirect hops record their CORS
+  headers, and failures are classified (DNS, TLS, timeout with one
+  limited retry, redirect, invalid URL, blocked) without one
+  failed probe stopping the rest. Verdicts are exactly
+  POTENTIAL MISCONFIGURATION / REFLECTED ORIGIN DETECTED /
+  WILDCARD ORIGIN DETECTED / CREDENTIALS CONFIGURATION RISK /
+  NO CORS PERMISSION OBSERVED / CONFIGURATION APPEARS RESTRICTIVE /
+  INCONCLUSIVE / ERROR, shown in a Field|Value table with
+  confidence, evidence and reason per probe; findings stay
+  configuration / potential-candidate observations in every
+  report format (JSON/HTML/TXT/PDF/SARIF/evidence), with the full
+  per-probe structure in report `extra`.
+
+- **Batch 9 (Professional TLS & SSL Security Analyzer, tool 19)**:
+  one shared TLS engine for tool 19 (`ssl-info`) and tool 58
+  (`ssl-discovery`) with target normalisation (domain, URL,
+  `host:port`, IPv4/IPv6, `--port` override) behind the existing
+  authorization gate and SSRF/IP pinning (resolve once, every
+  handshake pinned, SNI preserved). Real per-protocol handshake
+  testing for SSLv2/SSLv3/TLS 1.0/1.1/1.2/1.3: SUPPORTED only on
+  successful negotiation of that exact protocol, REJECTED only on
+  a server alert, INCONCLUSIVE for timeouts/resets, and NOT
+  TESTABLE when the local OpenSSL build cannot offer the
+  protocol — never reported as a server rejection or as disabled.
+  Legacy flagging, a weak-cipher-only TLS 1.2 offer, and
+  per-version cipher analysis (key exchange, authentication,
+  AES-GCM/CBC, ChaCha20-Poly1305, hash role MAC/PRF/HKDF, key
+  size, forward secrecy; certificate signature, handshake
+  signature and cipher hash kept as separate fields).
+  Certificate validation (subject/issuer/serial/validity and
+  days remaining with 30/15/7-day and expired warnings, exact vs
+  wildcard SAN hostname matching, signature algorithm, public-key
+  algorithm/size, self-signed) and chain analysis
+  (leaf/intermediate/root where enumerated, issuer
+  relationships, completeness, expired intermediates,
+  missing-intermediate suspicion; server-supplied never trusted,
+  trust only from the verified handshake against the system
+  trust store, unverified inspection clearly separated). Extras
+  report ALPN, compression, secure renegotiation, session
+  resumption, OCSP stapling, Certificate Transparency and SNI
+  behavior as SUPPORTED / NOT SUPPORTED / NOT TESTED, with a
+  missing optional feature never a finding. Certificate and
+  protocol verdicts are judged independently (SECURE
+  CONFIGURATION OBSERVED / LEGACY TLS ENABLED / WEAK CIPHER
+  DETECTED / CERTIFICATE EXPIRED / CERTIFICATE EXPIRING /
+  CERTIFICATE VALID / HOSTNAME MISMATCH / TRUST VERIFICATION
+  FAILED / INCONCLUSIVE / ERROR) in Certificate Validation, TLS
+  Protocol Analysis (Protocol|Status|Cipher|Assessment), Cipher
+  Analysis, Certificate Chain and Security Findings sections,
+  with the full structure in report `extra` for
+  JSON/HTML/TXT/PDF/SARIF/evidence. IPv6 SAN matching compares
+  addresses, not text. Tests use real loopback TLS fixtures with
+  in-test generated certificates (legacy-only, weak-cipher,
+  expired, self-signed, wildcard, missing-intermediate, SNI,
+  IPv6 servers) plus classification tests for SSLv2/SSLv3 and
+  expired intermediates, which the local OpenSSL cannot serve.
+
 ## [8.0.0] - 2026-12-10 - NEXT GENERATION SECURITY FRAMEWORK
 
 All six roadmap phases are built and tested. ISF stays free

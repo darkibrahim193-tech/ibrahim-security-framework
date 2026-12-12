@@ -166,31 +166,31 @@ Name Server: B.IANA-SERVERS.NET
 class TestCorsVerdicts:
     ORIGIN = "https://evil.example.com"
 
-    def test_reflected_origin_with_credentials_is_vulnerable(self):
+    def test_reflected_origin_with_credentials_is_credentials_risk(self):
         verdict, _ = check_cors(self.ORIGIN, "true", self.ORIGIN)
-        assert verdict == "VULNERABLE"
+        assert verdict == "CREDENTIALS CONFIGURATION RISK"
 
-    def test_wildcard_with_credentials_is_risky_not_vulnerable(self):
+    def test_wildcard_with_credentials_is_credentials_risk(self):
         # Browsers refuse credentialed reads with a wildcard origin,
-        # so this is a misconfiguration, not a confirmed leak.
+        # so this is a configuration risk, not a confirmed leak.
         verdict, _ = check_cors("*", "true", self.ORIGIN)
-        assert verdict == "RISKY"
+        assert verdict == "CREDENTIALS CONFIGURATION RISK"
 
-    def test_reflected_origin_without_credentials_is_risky(self):
+    def test_reflected_origin_without_credentials_is_reflected(self):
         verdict, _ = check_cors(self.ORIGIN, None, self.ORIGIN)
-        assert verdict == "RISKY"
+        assert verdict == "REFLECTED ORIGIN DETECTED"
 
-    def test_wildcard_without_credentials_is_risky(self):
+    def test_wildcard_without_credentials_is_wildcard(self):
         verdict, _ = check_cors("*", None, self.ORIGIN)
-        assert verdict == "RISKY"
+        assert verdict == "WILDCARD ORIGIN DETECTED"
 
-    def test_no_header_is_safe(self):
+    def test_no_header_is_no_permission_observed(self):
         verdict, _ = check_cors(None, None, self.ORIGIN)
-        assert verdict == "SAFE"
+        assert verdict == "NO CORS PERMISSION OBSERVED"
 
-    def test_other_origin_is_safe(self):
+    def test_other_origin_appears_restrictive(self):
         verdict, _ = check_cors("https://good.example.com", None, self.ORIGIN)
-        assert verdict == "SAFE"
+        assert verdict == "CONFIGURATION APPEARS RESTRICTIVE"
 
 
 class TestOpenRedirect:

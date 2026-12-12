@@ -159,7 +159,9 @@ def run_password_gen(ctx: ToolContext) -> Optional[ToolResult]:
         try:
             # Accept whole-number decimals such as "16.0".
             length = int(float(str(raw).strip()))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: int(float("inf")) — a non-finite
+            # length is a clean input error, never a crash.
             ctx.console.print("[red][!] Length must be a whole number.[/red]")
             return None
     if length < 8:

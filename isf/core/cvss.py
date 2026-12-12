@@ -115,6 +115,9 @@ def base_score(vector: str) -> float:
 def severity_band(score: float) -> str:
     """CVSS v3.1 qualitative severity rating for a base score."""
     value = float(score)
+    if not math.isfinite(value) or not 0.0 <= value <= 10.0:
+        raise ValueError(
+            "CVSS base score must be a finite number from 0.0 to 10.0")
     if value <= 0.0:
         return "none"
     if value < 4.0:

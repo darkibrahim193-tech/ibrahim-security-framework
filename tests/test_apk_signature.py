@@ -286,7 +286,6 @@ def test_v1_tampered_entry_fails(tmp_path):
 
 
 def test_v1_unsigned_entry_fails(tmp_path):
-    entries = dict(ENTRIES)
     data = build_v1_apk()
     buffer = io.BytesIO(data)
     out = io.BytesIO()

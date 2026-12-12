@@ -1,4 +1,12 @@
-"""Console, JSON and HTML reporting with secret redaction."""
+"""Console, JSON and HTML reporting with secret redaction.
+
+A no-findings result is only described as matching the expected
+secure behaviour when the scan coverage record proves full
+coverage (baseline reachable and not blocked, every module
+completed without blocked or failed requests). Incomplete or
+unrecorded coverage is reported as inconclusive, never as a clean
+result.
+"""
 
 import html
 import json
@@ -7,6 +15,7 @@ import re
 from datetime import datetime, timezone
 
 from .. import VERSION
+from .coverage import coverage_complete, coverage_dict
 from .finding import SEVERITIES, SEVERITY_ORDER, Finding
 from .utils import redact
 
@@ -47,6 +56,45 @@ def summary(findings):
     return counts
 
 
+def _coverage_of(findings, coverage):
+    """Explicit coverage wins; else the record run_scan attached."""
+    if coverage is not None:
+        return coverage_dict(coverage)
+    return coverage_dict(getattr(findings, "coverage", None))
+
+
+def _coverage_line(data):
+    if not data:
+        return ""
+    return ("Coverage: {attempted} request(s) attempted, "
+            "{completed} completed, {blocked} blocked, {failed} "
+            "failed; baseline HTTP {baseline}; {pages} page(s) "
+            "collected; coverage {state}.").format(
+                attempted=data.get("attempted", 0),
+                completed=data.get("completed", 0),
+                blocked=data.get("blocked", 0),
+                failed=data.get("failed", 0),
+                baseline=data.get("baseline_status") or "none",
+                pages=data.get("pages_collected", 0),
+                state="complete" if data.get("complete")
+                else "INCOMPLETE - results inconclusive")
+
+
+def _no_findings_message(data):
+    if coverage_complete(data):
+        return ("No findings. The scanned surface matched the "
+                "expected secure behaviour.")
+    if data:
+        reasons = "; ".join(data.get("reasons") or [])
+        return ("No findings, but scan coverage was incomplete, so "
+                "the result is inconclusive and is not a clean "
+                "result." + (" Reasons: {0}.".format(reasons)
+                              if reasons else ""))
+    return ("No findings. Scan coverage was not recorded for this "
+            "result, so it is inconclusive and is not a clean "
+            "result.")
+
+
 def _sorted(findings):
     return sorted(
         findings or [],
@@ -67,8 +115,8 @@ def _clean_console(text):
     return _ANSI_RE.sub("", str(text or "")).replace("\r", " ")
 
 
-def render_console(findings, color=True, secrets=None):
-    # type: (List[Finding], bool, Optional[List[str]]) -> str
+def render_console(findings, color=True, secrets=None, coverage=None):
+    coverage_data = _coverage_of(findings, coverage)
     findings = redact_findings(_sorted(findings), secrets)
     counts = summary(findings)
     lines = []
@@ -79,17 +127,27 @@ def render_console(findings, color=True, secrets=None):
         "Findings: {total}  (critical: {critical}, high: {high}, "
         "medium: {medium}, low: {low}, info: {info})".format(**counts)
     )
+    coverage_line = _coverage_line(coverage_data)
+    if coverage_line:
+        lines.append(coverage_line)
     lines.append("")
     if not findings:
-        message = "No findings. The scanned surface matched the expected secure behaviour."
-        lines.append(("{0}{1}{2}".format(_GREEN, message, _RESET)) if color else message)
+        message = _no_findings_message(coverage_data)
+        if coverage_complete(coverage_data):
+            lines.append(("{0}{1}{2}".format(_GREEN, message, _RESET))
+                         if color else message)
+        else:
+            lines.append(message)
         return "\n".join(lines)
     for index, finding in enumerate(findings, 1):
         label = "[{0}]".format(finding.severity.upper())
         if color:
             label = "{0}{1}{2}".format(_COLORS.get(finding.severity, ""), label, _RESET)
         lines.append("{0}. {1} {2} ({3})".format(index, label, _clean_console(finding.title), _clean_console(finding.module)))
-        lines.append("   Confidence : {0}".format(_clean_console(finding.confidence)))
+        lines.append("   Confidence : {0} ({1}/100, {2})".format(
+            _clean_console(finding.confidence),
+            finding.confidence_score,
+            _clean_console(finding.status)))
         if _clean_console(finding.url):
             lines.append("   URL        : {0}".format(_clean_console(finding.url)))
         if _clean_console(finding.parameter):
@@ -124,8 +182,8 @@ def _open_report(path):
     return os.fdopen(fd, "w", encoding="utf-8")
 
 
-def write_json(findings, path, secrets=None):
-    # type: (List[Finding], str, Optional[List[str]]) -> str
+def write_json(findings, path, secrets=None, coverage=None):
+    coverage_data = _coverage_of(findings, coverage)
     findings = redact_findings(_sorted(findings), secrets)
     payload = {
         "tool": "ISF Advanced Web Security",
@@ -135,6 +193,17 @@ def write_json(findings, path, secrets=None):
         "telegram": "@Hunter_1B4H14",
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": summary(findings),
+        "coverage": coverage_data,
+        "verdict": ("no_findings_full_coverage"
+                    if not findings and coverage_complete(coverage_data)
+                    else "inconclusive_incomplete_coverage"
+                    if not findings
+                    else "findings_reported_incomplete_coverage"
+                    if coverage_data
+                    and not coverage_complete(coverage_data)
+                    else "findings_reported_coverage_unknown"
+                    if not coverage_data
+                    else "findings_reported"),
         "findings": [finding.to_dict() for finding in findings],
     }
     with _open_report(path) as handle:
@@ -143,8 +212,8 @@ def write_json(findings, path, secrets=None):
     return path
 
 
-def write_html(findings, path, secrets=None):
-    # type: (List[Finding], str, Optional[List[str]]) -> str
+def write_html(findings, path, secrets=None, coverage=None):
+    coverage_data = _coverage_of(findings, coverage)
     findings = redact_findings(_sorted(findings), secrets)
     counts = summary(findings)
     esc = html.escape
@@ -161,7 +230,10 @@ def write_html(findings, path, secrets=None):
         for index, finding in enumerate(findings, 1):
             rows = [
                 ("Module", _clean_console(finding.module)),
-                ("Confidence", _clean_console(finding.confidence)),
+                ("Confidence", "{0} ({1}/100, {2})".format(
+                    _clean_console(finding.confidence),
+                    finding.confidence_score,
+                    _clean_console(finding.status))),
                 ("URL", _clean_console(finding.url)),
                 ("Parameter", _clean_console(finding.parameter)),
                 ("Evidence", _clean_console(finding.evidence)),
@@ -185,9 +257,26 @@ def write_html(findings, path, secrets=None):
     else:
         findings_html = (
             '<section class="finding"><h2>No findings</h2>'
-            "<p>The scanned surface matched the expected secure behaviour.</p>"
+            "<p>{0}</p>"
             "</section>"
-        )
+        ).format(esc(_no_findings_message(coverage_data)))
+
+    coverage_html = ""
+    if coverage_data:
+        module_rows = "".join(
+            "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td>"
+            "<td>{4}</td><td>{5}</td></tr>".format(
+                esc(str(entry.get("module", ""))),
+                entry.get("attempted", 0), entry.get("completed", 0),
+                entry.get("blocked", 0), entry.get("failed", 0),
+                esc(str(entry.get("status", ""))))
+            for entry in coverage_data.get("modules") or [])
+        coverage_html = (
+            "<h2>Coverage</h2><p>{0}</p>"
+            "<table><tr><th>Module</th><th>Attempted</th>"
+            "<th>Completed</th><th>Blocked</th><th>Failed</th>"
+            "<th>Status</th></tr>{1}</table>"
+        ).format(esc(_coverage_line(coverage_data)), module_rows)
 
     document = """<!DOCTYPE html>
 <html lang="en">
@@ -228,6 +317,7 @@ Telegram: @Hunter_1B4H14 &middot; Generated: {generated}</p>
 <h2>Summary</h2>
 <p>Total findings: {total}</p>
 <table>{summary_rows}</table>
+{coverage_html}
 <h2>Findings</h2>
 {findings_html}
 <footer>Generated by ISF Advanced Web Security v{version} - DARK IBRAHIM.
@@ -236,7 +326,8 @@ For authorized security testing only.</footer>
 </html>
 """.format(
         version=esc(VERSION), generated=esc(generated), total=counts["total"],
-        summary_rows=summary_rows, findings_html=findings_html,
+        summary_rows=summary_rows, coverage_html=coverage_html,
+        findings_html=findings_html,
     )
     with _open_report(path) as handle:
         handle.write(document)

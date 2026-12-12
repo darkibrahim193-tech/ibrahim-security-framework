@@ -7,10 +7,7 @@ test_apk_signature plus hand-built debug/expired certificates and a
 v3 proof-of-rotation lineage.
 """
 
-import hashlib
-import io
 import struct
-import zipfile
 from datetime import date
 
 import pytest

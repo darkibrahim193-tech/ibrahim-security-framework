@@ -30,8 +30,12 @@ def setup_logger(name: str = "isf") -> logging.Logger:
     logger.setLevel(logging.INFO)
     logger.propagate = False
     try:
+        from isf.core.secure_io import open_private_append
+
         log_path = get_config_dir() / "isf.log"
-        handler = logging.FileHandler(log_path, encoding="utf-8")
+        # 0600, no symlink following (a planted isf.log symlink
+        # must not redirect log writes to another file).
+        handler = logging.StreamHandler(open_private_append(log_path))
         handler.setFormatter(
             logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
         )
@@ -48,7 +52,6 @@ def log_run(tool: str, target: str = "", log_path: Optional[Path] = None) -> Non
     """
     try:
         path = log_path or (get_config_dir() / "history.log")
-        path.parent.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # Redact secrets in the target (query tokens, userinfo,
         # cookies) and strip CR/LF from both fields so a crafted
@@ -56,7 +59,9 @@ def log_run(tool: str, target: str = "", log_path: Optional[Path] = None) -> Non
         safe_tool = str(tool or "-").replace("\r", " ").replace("\n", " ")
         safe_target = redact_text(target or "-") \
             .replace("\r", " ").replace("\n", " ")
-        with path.open("a", encoding="utf-8") as handle:
+        from isf.core.secure_io import open_private_append
+
+        with open_private_append(path) as handle:
             handle.write("{} | {} | {}\n".format(
                 stamp, safe_tool, safe_target))
     except OSError:

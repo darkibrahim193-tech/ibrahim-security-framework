@@ -8,7 +8,9 @@ network is mocked so the tests run offline and deterministically.
 import socket
 import subprocess
 
-import pytest
+import dns.exception
+
+from isf.core.dns_engine import DnsResult
 
 from isf.plugins.network import (
     check_family_reachable,
@@ -38,7 +40,7 @@ class _FakeResolver:
 
     def resolve(self, domain, rdtype):
         if self.fail:
-            raise Exception("NXDOMAIN")
+            raise dns.exception.Timeout()
         return ["93.184.216.34"]
 
 
@@ -196,8 +198,11 @@ def test_check_family_reachable_false_when_both_refused(monkeypatch):
 
 def test_run_ip_version_dual_stack(monkeypatch):
     monkeypatch.setattr(
-        "isf.plugins.network.resolve_hostname",
-        lambda host, timeout=5: ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"],
+        "isf.plugins.network.query_dns",
+        lambda host, rtype, timeout=5: DnsResult(
+            host, rtype, "SUCCESS",
+            ["93.184.216.34"] if rtype == "A"
+            else ["2606:2800:220:1:248:1893:25c8:1946"]),
     )
     monkeypatch.setattr(
         "isf.plugins.network.socket.create_connection",
@@ -215,8 +220,11 @@ def test_run_ip_version_dual_stack(monkeypatch):
 
 def test_run_ip_version_ipv4_only_unreachable(monkeypatch):
     monkeypatch.setattr(
-        "isf.plugins.network.resolve_hostname",
-        lambda host, timeout=5: ["93.184.216.34"],
+        "isf.plugins.network.query_dns",
+        lambda host, rtype, timeout=5: DnsResult(
+            host, rtype,
+            "SUCCESS" if rtype == "A" else "NO_DATA",
+            ["93.184.216.34"] if rtype == "A" else []),
     )
     monkeypatch.setattr(
         "isf.plugins.network.socket.create_connection",
@@ -230,7 +238,10 @@ def test_run_ip_version_ipv4_only_unreachable(monkeypatch):
 
 
 def test_run_ip_version_unresolvable(monkeypatch):
-    monkeypatch.setattr("isf.plugins.network.resolve_hostname", lambda host, timeout=5: [])
+    monkeypatch.setattr(
+        "isf.plugins.network.query_dns",
+        lambda host, rtype, timeout=5: DnsResult(
+            host, rtype, "NO_DATA", []))
     result = run_ip_version(make_ctx(target="nonexistent.invalid"))
     assert result is not None
     assert "Could not resolve" in result.summary

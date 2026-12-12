@@ -24,8 +24,9 @@ def test_all_headers_good_scores_100_grade_a():
     header_findings = [f for f in findings if f["header"] != "HSTS Preload"]
     assert all(f["status"] == "good" for f in header_findings)
     preload = next(f for f in findings if f["header"] == "HSTS Preload")
-    # ALL_GOOD has no preload directive, but that costs no points.
-    assert preload["status"] == "missing"
+    # ALL_GOOD has no preload directive: preload is optional and
+    # informational only, never a missing-header finding.
+    assert preload["status"] == "optional"
     assert preload["points"] == 0
 
 
@@ -33,9 +34,11 @@ def test_no_headers_scores_0_grade_f():
     score, grade, findings = grade_headers({})
     assert score == 0
     assert grade == "F"
-    assert all(f["status"] == "missing" for f in findings)
+    header_findings = [f for f in findings
+                       if f["header"] != "HSTS Preload"]
+    assert all(f["status"] == "missing" for f in header_findings)
     # Every missing header must carry a fix suggestion.
-    assert all(f["fix"] for f in findings)
+    assert all(f["fix"] for f in header_findings)
 
 
 def test_header_names_are_case_insensitive():
@@ -213,8 +216,10 @@ def test_hsts_preload_is_a_separate_finding():
 def test_hsts_on_plain_http_is_not_applicable():
     """On plain HTTP, HSTS is n/a (not missing) — browsers ignore it there."""
     score, grade, findings = grade_headers(ALL_GOOD, is_https=False)
-    assert score == 75  # HSTS 25 not scored; everything else good
-    assert grade == "C"
+    # HSTS is n/a on plain HTTP: excluded from the denominator
+    # and scaled, so a perfect applicable set scores 100.
+    assert score == 100
+    assert grade == "A"
     hsts = next(f for f in findings if f["header"] == "HSTS")
     assert hsts["status"] == "n/a"
     assert hsts["points"] == 0
@@ -233,8 +238,10 @@ def test_xfo_not_applicable_when_csp_frame_ancestors():
         "Permissions-Policy": "camera=()",
     }
     score, grade, findings = grade_headers(headers)
-    assert score == 85  # 25 + 30 + 10 + 10 + 10; XFO not scored
-    assert grade == "B"
+    # XFO is n/a (frame-ancestors covers it): excluded and
+    # scaled, so this perfect applicable set scores 100.
+    assert score == 100
+    assert grade == "A"
     xfo = next(f for f in findings if f["header"] == "X-Frame-Options")
     assert xfo["status"] == "n/a"
 

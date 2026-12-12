@@ -41,15 +41,21 @@ Plugin("my-tool", "My Tool", "Web Utilities",
 - If your tool declares CLI flags in its `Plugin` entry, make sure the
   argument parser in `isf/main.py` defines them (`validate_plugin_cli_flags`
   checks this and warns on drift).
-- Only these libraries: `rich`, `pyfiglet`, `requests`, `dnspython`,
-  `phonenumbers`, `PyYAML` (plus the standard library).
+- Only these libraries: `rich`, `pyfiglet`, `requests`, `dnspython`
+  (core), plus optional `phonenumbers` / `PyYAML` with built-in
+  fallbacks (plus the standard library).
 - Keep the DARK IBRAHIM branding and the authorized-testing-only
   disclaimer. No hardcoded secrets.
 
 ## Running the tests
 
+Use a virtual environment (modern Kali/Debian refuse a bare
+`pip install` — PEP 668):
+
 ```bash
-pip install pytest
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 

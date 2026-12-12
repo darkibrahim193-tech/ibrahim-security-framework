@@ -24,6 +24,7 @@ always the right scope.
 from __future__ import annotations
 
 import json
+import math
 import posixpath
 import re
 import threading
@@ -137,6 +138,7 @@ BUILTIN_PROFILES: dict[str, ScanProfile] = {
 def _int_field(data: dict, key: str, default: int, lo: int, hi: int) -> int:
     value = data.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(float(value)) \
             or int(value) != value:
         raise EngineError(
             "Profile field '{}' must be a whole number.".format(key))
@@ -156,11 +158,13 @@ def _float_field(data: dict, key: str, default, lo: float, hi: float):
         raise EngineError(
             "Field '{}' must be a number.".format(key))
     value = float(value)
-    if not lo < value <= hi:
+    if not math.isfinite(value) or value <= lo:
         raise EngineError(
-            "Field '{}' must be greater than {} and at most {} (got {})."
-            .format(key, lo, hi, value))
-    return value
+            "Field '{}' must be a finite number greater than {} "
+            "(got {}).".format(key, lo, value))
+    # An absurd finite rate is clamped to the documented maximum
+    # instead of being honoured (or crashing the run).
+    return min(value, hi)
 
 
 def profile_from_dict(data: Any, default_name: str = "custom") -> ScanProfile:
@@ -196,6 +200,7 @@ def profile_from_dict(data: Any, default_name: str = "custom") -> ScanProfile:
     min_delay = data.get("min_delay", 0.3)
     if isinstance(min_delay, bool) or \
             not isinstance(min_delay, (int, float)) or \
+            not math.isfinite(float(min_delay)) or \
             not 0 <= float(min_delay) <= 10:
         raise EngineError(
             "Profile field 'min_delay' must be a number from 0 to 10.")
@@ -227,8 +232,12 @@ def _load_json_file(path: str, what: str) -> Any:
         raise EngineError(
             "Could not read {} file {!r}: {}".format(what, path, exc)
         ) from exc
+    def _reject_constant(name):
+        raise ValueError(
+            "non-finite number {!r} is not allowed".format(name))
+
     try:
-        return json.loads(text)
+        return json.loads(text, parse_constant=_reject_constant)
     except ValueError as exc:
         raise EngineError(
             "{} file {!r} is not valid JSON: {}".format(what, path, exc)
@@ -355,6 +364,19 @@ class Scope:
     excluded_paths: tuple[str, ...] = ()
     max_requests: Optional[int] = None
     rate_limit_per_sec: Optional[float] = None
+    def __post_init__(self):
+        if self.rate_limit_per_sec is not None:
+            rate = float(self.rate_limit_per_sec)
+            if not math.isfinite(rate) or rate <= 0:
+                raise EngineError(
+                    "Scope 'rate_limit_per_sec' must be a finite "
+                    "positive number.")
+            self.rate_limit_per_sec = min(rate, 100.0)
+        if self.max_requests is not None:
+            if not math.isfinite(float(self.max_requests)):
+                raise EngineError(
+                    "Scope 'max_requests' must be finite.")
+
     _count: int = field(default=0, repr=False)
     _next_slot: float = field(default=0.0, repr=False)
     _lock: threading.Lock = field(
@@ -528,6 +550,7 @@ def scope_from_dict(data: Any) -> Scope:
     if max_requests is not None:
         if isinstance(max_requests, bool) or not isinstance(
                 max_requests, (int, float)) or \
+                not math.isfinite(float(max_requests)) or \
                 int(max_requests) != max_requests or \
                 not 1 <= int(max_requests) <= 100000:
             raise EngineError(

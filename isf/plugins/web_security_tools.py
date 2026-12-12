@@ -40,7 +40,14 @@ from isf.web_security.runner import run_scan
 
 CATEGORY = "Advanced Web Security"
 
-_CONFIDENCE_SCORE = {"confirmed": 95, "likely": 70, "possible": 40}
+# Fallback only: modules assign an evidence-specific
+# confidence_score to every finding (confirmed requires a
+# control/canary differential); this class map is used solely for
+# a finding that carries no score of its own.
+_CONFIDENCE_SCORE = {
+    "confirmed": 90, "probable": 70, "likely": 70,
+    "possible": 45, "informational": 25,
+}
 
 # The per-request guard temporarily wraps HttpClient.request (the
 # pack's only network path); serialise adv runs so the wrap can
@@ -84,9 +91,10 @@ def _guarded_pack_requests(scope, allow_private: bool,
     then the local ``--max-requests``/profile cap is counted.
     A refused request is never sent; the module sees the same
     status-0 error response the pack client returns for a network
-    failure. Redirect hops inside the pack client cannot be
-    re-checked without editing the pack, so the starting URL of
-    every request is what is validated here.
+    failure. The starting URL of every request is validated here;
+    redirect hops are scope-checked inside the pack client itself,
+    which blocks cross-host/cross-port/downgrade redirects without
+    sending them.
     """
     original = HttpClient.request
     state = {"sent": 0}
@@ -224,41 +232,64 @@ def _run_module(ctx: ToolContext, module: str, slug: str,
         ctx.console.print(
             "[red][!] {}[/red]".format(escape_markup(str(exc))))
         return None
+    coverage = getattr(findings, "coverage", None)
+    coverage_data = coverage.to_dict() \
+        if coverage is not None and hasattr(coverage, "to_dict") \
+        else coverage if isinstance(coverage, dict) else None
+    coverage_complete = bool(
+        coverage_data and coverage_data.get("complete"))
     rows = [{
         "severity": f.severity,
         "confidence": f.confidence,
+        "confidence_score": getattr(f, "confidence_score", None),
         "finding": f.title,
         "parameter": f.parameter or "-",
         "url": f.url,
     } for f in findings]
     if not rows:
         rows = [{"label": "Result",
-                 "value": "No findings for this analyzer on the target."}]
+                 "value": "No findings for this analyzer on the "
+                          "target (full coverage)."
+                          if coverage_complete else
+                          "No findings, but coverage was incomplete "
+                          "or unrecorded; the result is inconclusive "
+                          "and is not a clean result."}]
     incomplete = [f for f in findings
                   if f.module == "scan" and "incomplete" in f.title]
-    if incomplete:
-        summary = ("Scan incomplete: {} could not be scanned "
+    if incomplete or (coverage_data and not coverage_complete):
+        detail = incomplete[0].title if incomplete \
+            else "coverage incomplete"
+        summary = ("Scan incomplete: {} could not be fully scanned "
                    "({}). This is not a clean result.").format(
-                       target, incomplete[0].title)
+                       target, detail)
     else:
         summary = "{} finding(s) from {} on {}".format(
             len(findings), title, target)
     finding_dicts = [{
         "title": f.title,
         "severity": f.severity,
-        "confidence": _CONFIDENCE_SCORE.get(f.confidence, 40),
+        # Per-finding evidence score assigned by the module;
+        # the class map is only a fallback for a scoreless finding.
+        "confidence": getattr(f, "confidence_score", None)
+        if getattr(f, "confidence_score", None) is not None
+        else _CONFIDENCE_SCORE.get(f.confidence, 45),
+        "confidence_class": f.confidence,
         "evidence": f.evidence,
         "remediation": f.remediation,
-        "status": "candidate" if f.confidence != "confirmed"
-                  else "confirmed",
+        "status": getattr(f, "status", "") or (
+            "confirmed" if f.confidence == "confirmed"
+            else "informational" if f.confidence == "informational"
+            else "potential_candidate"),
         "module": f.module,
         "url": f.url,
         "parameter": f.parameter,
         "description": f.description,
     } for f in findings]
+    extra = {"module": module, "pack_version": PACK_VERSION}
+    if coverage_data is not None:
+        extra["coverage"] = coverage_data
     return ToolResult(slug, title, target, rows, summary,
-                      {"module": module, "pack_version": PACK_VERSION},
-                      finding_dicts)
+                      extra, finding_dicts)
 
 
 def _make(module: str, slug: str, title: str):
@@ -274,7 +305,8 @@ _TOOLS = [
      "(confirmed twice with a control request)."),
     ("xss", "adv-xss", "XSS Analyzer",
      "Reflected (context-aware), stored re-fetch and DOM "
-     "source-to-sink XSS analysis."),
+     "source-to-sink XSS analysis with Confirmed, Probable, "
+     "Possible and Informational confidence classes."),
     ("csrf", "adv-csrf", "CSRF Checker",
      "Missing form tokens, SameSite cookie flags and state change "
      "over GET."),

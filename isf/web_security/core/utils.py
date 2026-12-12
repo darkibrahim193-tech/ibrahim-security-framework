@@ -207,3 +207,120 @@ def similarity(a, b):
     if not a or not b:
         return 0.0
     return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+# ---------------------------------------------------------------------------
+# Blocked / WAF / challenge response recognition.
+#
+# A response produced by a web application firewall, a bot challenge
+# or a rate limiter never reached the application logic under test.
+# Evidence taken from such a page (an echoed payload, an error phrase,
+# two accounts receiving the same block page) must never be reported
+# as a confirmed finding, and coverage accounting treats the request
+# as blocked rather than completed. An ordinary application 403/404
+# is not a block page: the application answered, which is itself a
+# result. Only a blocked *baseline* (the target page itself) or a
+# page carrying explicit block/challenge markers counts here.
+# ---------------------------------------------------------------------------
+
+_WAF_BODY_MARKERS = (
+    "attention required",
+    "checking your browser",
+    "cf-challenge",
+    "challenge-platform",
+    "verify you are human",
+    "are you a robot",
+    "complete the captcha",
+    "solve the captcha",
+    "request blocked",
+    "your request has been blocked",
+    "blocked by the web application firewall",
+    "web application firewall",
+    "mod_security",
+    "modsecurity",
+    "incapsula incident",
+    "sucuri website firewall",
+    "access denied - sucuri",
+    "this request was blocked",
+    "blocked for security reasons",
+    "unusual traffic from your computer",
+    "automated access to this page is not allowed",
+    "complete the security check",
+    "denied by waf",
+    "waf blocked",
+    "blocked by waf",
+)
+
+_WAF_HEADER_MARKERS = (
+    ("cf-mitigated", "challenge"),
+    ("x-sucuri-block", ""),
+    ("x-iinfo", ""),  # Imperva/Incapsula incident header
+)
+
+
+def _header_pairs(headers):
+    pairs = []
+    if not headers:
+        return pairs
+    if isinstance(headers, dict):
+        headers = list(headers.items())
+    for item in headers or []:
+        try:
+            name, value = item
+        except (TypeError, ValueError):
+            continue
+        pairs.append((str(name or "").strip().lower(),
+                      str(value or "").strip().lower()))
+    return pairs
+
+
+def waf_block_reason(status, body, headers=None):
+    # type: (object, str, object) -> str
+    """Why this response is a WAF/challenge/rate-limit block, or ''.
+
+    ``status`` is the HTTP status (0 for a transport failure, which
+    is handled by the caller, not here). Body markers are matched on
+    a bounded prefix so a large page stays cheap to classify.
+    """
+    try:
+        code = int(status or 0)
+    except (TypeError, ValueError):
+        code = 0
+    if code == 429:
+        return "rate limited (HTTP 429)"
+    if code == 407:
+        return "proxy authentication required (HTTP 407)"
+    for name, value in _header_pairs(headers):
+        for marker_name, marker_value in _WAF_HEADER_MARKERS:
+            if name == marker_name and (
+                    not marker_value or marker_value in value):
+                return "WAF/challenge header {0}".format(marker_name)
+    text = str(body or "")[:20000].lower()
+    if text:
+        for marker in _WAF_BODY_MARKERS:
+            if marker in text:
+                return "WAF/challenge page marker {0!r}".format(marker)
+    return ""
+
+
+def response_block_reason(resp):
+    # type: (object) -> str
+    """Block reason for a Response/Page-like object, or ''."""
+    if resp is None:
+        return "no response"
+    return waf_block_reason(
+        getattr(resp, "status", 0), getattr(resp, "body", ""),
+        getattr(resp, "headers", None))
+
+
+def is_blocked_response(resp):
+    # type: (object) -> bool
+    return bool(response_block_reason(resp))
+
+
+def is_error_status(status):
+    # type: (object) -> bool
+    try:
+        return int(status or 0) >= 400
+    except (TypeError, ValueError):
+        return False

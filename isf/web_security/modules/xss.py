@@ -5,13 +5,22 @@ quote/angle characters is reflected back and checked for unescaped
 output; escaped reflection is not a finding. Stored checks run only
 when submit/view URLs are explicitly supplied in the config, and the
 stored value is the same harmless marker.
+
+Confidence classes: Confirmed only for an unescaped marker in HTML
+context on a successful application response with a clean baseline
+(or the stored before/after differential); Probable for attribute/
+script context reflection and same-block DOM source-to-sink;
+Possible for a marker echoed by a blocked/error page, a non-HTML
+response, or separated DOM source/sink; Informational for unsafe
+JavaScript APIs alone, which are never confirmed XSS by themselves.
 """
 
 import re
 from urllib.parse import urlsplit
 
 from ..core.finding import Finding
-from ..core.utils import params_of, replace_param, same_host
+from ..core.utils import (is_blocked_response, params_of, replace_param,
+                          response_block_reason, same_host)
 
 NAME = "xss"
 TITLE = "Cross-Site Scripting (XSS)"
@@ -103,6 +112,56 @@ def _context(body, index):
     return "html"
 
 
+def _content_type(resp):
+    header = getattr(resp, "header", None)
+    if callable(header):
+        try:
+            return str(header("Content-Type") or "").lower()
+        except Exception:
+            return ""
+    for name, value in getattr(resp, "headers", None) or []:
+        if str(name).lower() == "content-type":
+            return str(value).lower()
+    return ""
+
+
+def _classify_reflection(resp, context, stored=False):
+    """(confidence, score, severity, note) for a reflected marker.
+
+    Confirmed requires a successful HTML response from the
+    application with the marker unescaped in HTML context. A
+    blocked/error page echoing the marker, a redirect, or a
+    non-HTML body is only a POTENTIAL CANDIDATE; attribute and
+    script contexts are probable because breakout depends on the
+    exact quoting around the reflection.
+    """
+    status = int(getattr(resp, "status", 0) or 0)
+    block_reason = response_block_reason(resp)
+    if block_reason or status >= 400:
+        return ("possible", 35, "medium",
+                "echoed by a blocked/error page (HTTP {0}{1}), which "
+                "did not prove application output encoding".format(
+                    status, "; " + block_reason if block_reason else ""))
+    if not 200 <= status < 300:
+        return ("possible", 40, "medium",
+                "reflected on a non-success response (HTTP {0})"
+                .format(status))
+    content_type = _content_type(resp)
+    if content_type and "html" not in content_type:
+        return ("possible", 40, "medium",
+                "reflected in a non-HTML response ({0})".format(
+                    content_type.split(";")[0]))
+    if context == "html":
+        return ("confirmed", 94 if stored else 92, "high", "")
+    if context == "script":
+        return ("probable", 75, "high",
+                "script-context reflection; breakout depends on the "
+                "surrounding JavaScript quoting")
+    return ("probable", 72, "high",
+            "attribute-context reflection; breakout depends on the "
+            "surrounding attribute quoting")
+
+
 def _reflected(ctx):
     findings = []
     client = ctx.client
@@ -120,16 +179,22 @@ def _reflected(ctx):
                 # correctly encoded output, no finding.
                 continue
             context = _context(body, body.index(PAYLOAD))
+            confidence, score, severity, note = _classify_reflection(
+                resp, context)
+            prefix = "" if confidence == "confirmed" \
+                else "POTENTIAL CANDIDATE: "
             findings.append(Finding(
                 module=NAME,
                 title="Reflected cross-site scripting",
-                severity="high",
-                confidence="confirmed",
+                severity=severity,
+                confidence=confidence,
+                confidence_score=score,
                 url=url,
                 parameter=param,
-                evidence="Marker %r was reflected unescaped in %s context "
-                         "in the response for parameter '%s'."
-                         % (PAYLOAD, context, param),
+                evidence="%sMarker %r was reflected unescaped in %s "
+                         "context in the response for parameter '%s'%s."
+                         % (prefix, PAYLOAD, context, param,
+                            " (" + note + ")" if note else ""),
                 description="User input is returned in the page without "
                             "context-appropriate encoding, allowing script "
                             "injection via a crafted link.",
@@ -161,16 +226,22 @@ def _stored(ctx):
         if getattr(after, "status", 0) == 0 or STORED_PAYLOAD not in body:
             return []
         context = _context(body, body.index(STORED_PAYLOAD))
+        confidence, score, severity, note = _classify_reflection(
+            after, context, stored=True)
+        prefix = "" if confidence == "confirmed" \
+            else "POTENTIAL CANDIDATE: "
         return [Finding(
             module=NAME,
             title="Stored cross-site scripting",
-            severity="high",
-            confidence="confirmed",
+            severity=severity,
+            confidence=confidence,
+            confidence_score=score,
             url=view_url,
             parameter=param,
-            evidence="Harmless marker submitted via field '%s' to %s was "
-                     "later served unescaped in %s context at %s."
-                     % (param, submit_url, context, view_url),
+            evidence="%sHarmless marker submitted via field '%s' to %s "
+                     "was later served unescaped in %s context at %s%s."
+                     % (prefix, param, submit_url, context, view_url,
+                        " (" + note + ")" if note else ""),
             description="Submitted content is stored and displayed to "
                         "visitors without context-appropriate encoding.",
             remediation=_REMEDIATION,
@@ -188,11 +259,17 @@ def _snippet(text, match, width=90):
 def _dom(ctx):
     findings = []
     seen = set()
+    informational = 0
     for page in getattr(ctx, "pages", []) or []:
         try:
             body = getattr(page, "body", "") or ""
             url = getattr(page, "url", "") or ""
             if not body or url in seen:
+                continue
+            # A blocked/error page's scripts are not the
+            # application's DOM surface.
+            if int(getattr(page, "status", 0) or 0) >= 400 \
+                    or is_blocked_response(page):
                 continue
             scripts = _SCRIPT_RE.findall(body)
             same_block = None
@@ -204,34 +281,75 @@ def _dom(ctx):
                     break
             if same_block is not None:
                 script, source, sink = same_block
-                confidence = "likely"
-                evidence = ("Source %r flows toward sink %r in one script "
-                            "block: %s"
-                            % (source.group(0), sink.group(0).strip(),
-                               _snippet(script, sink)))
-            else:
-                source = _SOURCE_RE.search(body)
-                sink = _SINK_RE.search(body)
-                if not (source and sink):
-                    continue
-                confidence = "possible"
-                evidence = ("Page contains source %r and sink %r: %s"
-                            % (source.group(0), sink.group(0).strip(),
-                               _snippet(body, sink)))
-            seen.add(url)
-            findings.append(Finding(
-                module=NAME,
-                title="DOM-based cross-site scripting",
-                severity="medium",
-                confidence=confidence,
-                url=url,
-                parameter="",
-                evidence=evidence,
-                description="Client-side code reads attacker-controllable "
-                            "data (URL/referrer) and writes it into the "
-                            "DOM through a dangerous sink.",
-                remediation=_DOM_REMEDIATION,
-            ))
+                # Static source-to-sink in one block is probable,
+                # never confirmed: no data flow was executed.
+                seen.add(url)
+                findings.append(Finding(
+                    module=NAME,
+                    title="DOM-based cross-site scripting",
+                    severity="medium",
+                    confidence="probable",
+                    confidence_score=58,
+                    url=url,
+                    parameter="",
+                    evidence="POTENTIAL CANDIDATE: source %r and sink "
+                             "%r appear in one script block (data "
+                             "flow not executed): %s"
+                             % (source.group(0), sink.group(0).strip(),
+                                _snippet(script, sink)),
+                    description="Client-side code reads "
+                                "attacker-controllable data "
+                                "(URL/referrer) near a dangerous DOM "
+                                "sink; verify the data flow manually.",
+                    remediation=_DOM_REMEDIATION,
+                ))
+                continue
+            source = _SOURCE_RE.search(body)
+            sink = _SINK_RE.search(body)
+            if source and sink:
+                seen.add(url)
+                findings.append(Finding(
+                    module=NAME,
+                    title="DOM-based cross-site scripting",
+                    severity="medium",
+                    confidence="possible",
+                    confidence_score=42,
+                    url=url,
+                    parameter="",
+                    evidence="POTENTIAL CANDIDATE: page contains "
+                             "source %r and sink %r in separate "
+                             "places: %s"
+                             % (source.group(0), sink.group(0).strip(),
+                                _snippet(body, sink)),
+                    description="Client-side code contains an "
+                                "attacker-controllable source and a "
+                                "dangerous DOM sink; whether data "
+                                "flows between them was not proven.",
+                    remediation=_DOM_REMEDIATION,
+                ))
+            elif sink and informational < 3:
+                # An unsafe JavaScript API alone is informational,
+                # never confirmed XSS.
+                seen.add(url)
+                informational += 1
+                findings.append(Finding(
+                    module=NAME,
+                    title="Unsafe JavaScript API usage",
+                    severity="info",
+                    confidence="informational",
+                    confidence_score=20,
+                    url=url,
+                    parameter="",
+                    evidence="Page uses sink %r with no "
+                             "attacker-controllable source found: %s"
+                             % (sink.group(0).strip(),
+                                _snippet(body, sink)),
+                    description="A dangerous DOM sink is present. On "
+                                "its own this is not cross-site "
+                                "scripting; it matters only if "
+                                "untrusted data reaches it.",
+                    remediation=_DOM_REMEDIATION,
+                ))
         except Exception:
             continue
     return findings

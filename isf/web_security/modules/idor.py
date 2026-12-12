@@ -5,14 +5,20 @@ crawler (plus ids explicitly supplied in the config) are fetched as
 the primary account, as a second account when supplied, and without
 any cookie. No id enumeration beyond discovered/supplied ids, and
 cookie values never appear in evidence.
+
+Confirmed requires the full differential: the second account
+receives the same sensitive object as the primary account while an
+unauthenticated request does not, on application responses that are
+not WAF/block/login pages. The same body for everyone (a public or
+generic page) and weak field names alone are POTENTIAL CANDIDATEs.
 """
 
 import re
 from urllib.parse import urlsplit, urlunsplit
 
 from ..core.finding import Finding
-from ..core.utils import (extract_links, params_of, replace_param,
-                          same_host, similarity)
+from ..core.utils import (extract_links, is_blocked_response, params_of,
+                          replace_param, same_host, similarity)
 
 NAME = "idor"
 TITLE = "Insecure Direct Object Reference (IDOR)"
@@ -28,6 +34,20 @@ _SENSITIVE_FIELDS = (
     "date_of_birth", "private", "salary", "iban",
 )
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Fields whose presence is strong evidence of a private object.
+# Weak names (owner, username, private) appear on generic pages
+# too and can only support a candidate.
+_STRONG_FIELDS = {
+    "email", "phone", "address", "balance", "account_number",
+    "password_hash", "ssn", "date_of_birth", "salary", "iban",
+}
+_GENERIC_PAGE_MARKERS = (
+    'type="password"', "type='password'", "please sign in",
+    "please log in", "sign in to continue", "login required",
+    "authentication required", "session expired",
+    "access denied", "forbidden", "not authorized",
+    "unauthorized",
+)
 
 _REMEDIATION = (
     "Enforce object-level authorization on the server for every "
@@ -130,8 +150,17 @@ def _sensitive_fields(body):
     return found
 
 
+def _generic_page(resp):
+    """WAF/block/login/error page served identically to everyone."""
+    if resp is None or is_blocked_response(resp):
+        return True
+    text = (getattr(resp, "body", "") or "").lower()
+    return any(marker in text for marker in _GENERIC_PAGE_MARKERS)
+
+
 def _ok(resp):
-    return 200 <= (getattr(resp, "status", 0) or 0) < 300
+    return (200 <= (getattr(resp, "status", 0) or 0) < 300
+            and not _generic_page(resp))
 
 
 def _check_template(ctx, entry):
@@ -176,25 +205,45 @@ def _check_template(ctx, entry):
         if not cross_account and not unauth_access:
             continue  # 401/403 or clearly different body: authorization held
 
-        if cross_account:
-            confidence = "confirmed"
+        strong = bool(_STRONG_FIELDS.intersection(fields))
+        if cross_account and not unauth_access and strong:
+            # Full differential: account B reads account A's
+            # sensitive object, anonymous access is refused.
+            confidence, score, severity = "confirmed", 88, "high"
             detail = ("a second account received the same object "
-                      "(similarity %.2f)" % sim_second)
-        else:
-            confidence = "likely"
+                      "(similarity %.2f) while unauthenticated "
+                      "access was refused or differed" % sim_second)
+        elif cross_account and strong:
+            confidence, score, severity = "probable", 72, "high"
+            detail = ("a second account and an unauthenticated "
+                      "request both received the same object "
+                      "(similarity %.2f); a public object cannot "
+                      "be ruled out" % sim_second)
+        elif unauth_access and strong:
+            confidence, score, severity = "probable", 75, "high"
             detail = ("the object was returned without any session "
                       "(similarity %.2f to the authenticated view)"
                       % sim_unauth)
+        else:
+            confidence, score, severity = "possible", 42, "medium"
+            detail = ("a matching response was returned to another "
+                      "account or without a session, but only weak "
+                      "field names were present")
+        prefix = "" if confidence == "confirmed" \
+            else "POTENTIAL CANDIDATE: "
         return Finding(
             module=NAME,
             title="Broken object-level authorization (IDOR)",
-            severity="high",
+            severity=severity,
             confidence=confidence,
+            confidence_score=score,
             url=url,
             parameter="id",
-            evidence="Object id %s: %s. Sensitive field(s) present: %s. "
+            evidence="%sObject id %s: %s. Sensitive field(s) "
+                     "present: %s. "
                      "Statuses: primary=%s, second=%s, unauthenticated=%s."
-                     % (id_value, detail, ", ".join(sorted(fields)),
+                     % (prefix, id_value, detail,
+                        ", ".join(sorted(fields)),
                         getattr(auth, "status", 0),
                         getattr(second, "status", "-") if second else "-",
                         getattr(unauth, "status", 0)),

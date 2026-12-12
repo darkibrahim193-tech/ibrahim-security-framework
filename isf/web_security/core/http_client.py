@@ -12,11 +12,18 @@ a DNS answer that changes after validation (rebinding) cannot move
 the connection to a different address. Redirect hops are resolved,
 validated and pinned the same way, one hop at a time.
 
-Redirect safety: authentication headers are stripped when a redirect
-crosses to a different host (or port) or downgrades https -> http, and a
-redirect to a private/loopback/link-local address different from the
-original host is blocked without sending the request. Response bodies
-are capped and every request has a total deadline.
+Redirect safety: a redirect may only stay within the declared
+scope of the original request -- the same scheme, host and
+effective port, or an http -> https upgrade on the same host with
+default ports. A redirect to a different host or port, or an
+https -> http downgrade, is blocked without sending the request
+and reported as a blocked redirect, so credentials are never sent
+cross-origin or to another port; a redirect to a private/loopback/
+link-local address different from the original host is likewise
+blocked. Only http and https URLs are ever opened: the scheme is
+checked on entry and on every redirect hop, and the opener is
+assembled by hand from the handlers this client needs. Response
+bodies are capped and every request has a total deadline.
 """
 
 import http.client
@@ -35,6 +42,10 @@ from typing import List, Tuple
 USER_AGENT = "ISF-Advanced-Web-Security/2.0.2 (DARK IBRAHIM)"
 
 MAX_BODY_BYTES = 5 * 1024 * 1024
+
+# The only URL schemes this client opens, on entry and on every
+# redirect hop.
+ALLOWED_SCHEMES = frozenset(("http", "https"))
 # Total wall-clock budget for one request (redirects + body), as a
 # multiple of the per-socket timeout.
 _DEADLINE_FACTOR = 3.0
@@ -77,6 +88,11 @@ def _host_key(url):
     if port is None:
         port = 443 if parts.scheme.lower() == "https" else 80
     return host, port
+
+
+def _url_scheme(url):
+    """Lowercase scheme of ``url`` ('' when it has none)."""
+    return urllib.parse.urlparse(str(url or "").strip()).scheme.lower()
 
 
 def _is_private_host(host):
@@ -321,40 +337,116 @@ class Response:
         return [str(v) for k, v in (self.headers or []) if str(k).lower() == wanted]
 
 
+def _origin_key(url):
+    """(scheme, hostname, effective port) for a URL."""
+    parts = urllib.parse.urlparse(url or "")
+    host, port = _host_key(url)
+    return parts.scheme.lower(), host, port
+
+
+def _redirect_in_scope(original_url, current_url, new_url):
+    """True when a redirect hop stays inside the declared scope.
+
+    Scope is the original request's origin. Each hop must match
+    the original host, and either keep the same scheme and
+    effective port or be a plain http -> https upgrade on default
+    ports (80 -> 443). Anything else -- a different host, a
+    different port, an https -> http downgrade -- leaves the
+    declared scope and is blocked, so no request (and no
+    credential) is ever sent there.
+    """
+    original = _origin_key(original_url or current_url)
+    current = _origin_key(current_url)
+    new = _origin_key(new_url)
+    if not new[1] or new[1] != original[1]:
+        return False
+    if new == current:
+        return True
+    # http://host[:80] -> https://host[:443] upgrade only.
+    if (current[0] == "http" and new[0] == "https"
+            and current[2] == 80 and new[2] == 443
+            and original[0] == "http"):
+        return True
+    # After an upgrade, further hops must stay on the https origin.
+    if (original[0] == "http" and current[0] == "https"
+            and new[0] == "https" and new[2] == current[2]):
+        return True
+    return False
+
+
 class _RedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow at most 5 redirects, with auth-strip / private-host rules."""
+    """Follow at most 5 redirects, staying inside the declared scope."""
 
     max_redirections = 5
     max_repeats = 5
 
     def __init__(self, original_url="", deadline=None):
         urllib.request.HTTPRedirectHandler.__init__(self)
+        self._original_url = original_url
         self._original_key = _host_key(original_url)
         self._deadline = deadline
+
+    @staticmethod
+    def _check_redirect_scheme(newurl):
+        # Scheme allowlist on every hop: a target answering 302 to
+        # a non-http(s) URL is never followed. The URL itself is
+        # not echoed into the error, so nothing from it reaches
+        # evidence.
+        new_scheme = _url_scheme(newurl)
+        if new_scheme not in ALLOWED_SCHEMES:
+            raise _BlockedRedirect(
+                "redirect to unsupported URL scheme {0!r} blocked: "
+                "only http and https are allowed".format(
+                    new_scheme or "(none)"))
+        return new_scheme
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Check the Location scheme before the standard handler:
+        # it would otherwise surface a file:/data: redirect as an
+        # HTTPError carrying the redirect code and target URL.
+        location = None
+        if headers is not None:
+            location = headers.get("location") or headers.get("uri")
+        if location:
+            self._check_redirect_scheme(
+                urllib.parse.urljoin(req.full_url, location))
+        return urllib.request.HTTPRedirectHandler.http_error_302(
+            self, req, fp, code, msg, headers)
+
+    # The standard handler aliases every redirect code to its
+    # http_error_302; point them at the checked version above.
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if self._deadline is not None and time.time() > self._deadline:
             raise _BlockedRedirect("request deadline exceeded")
+        new_scheme = self._check_redirect_scheme(newurl)
         new_req = urllib.request.HTTPRedirectHandler.redirect_request(
             self, req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
-        old_scheme = urllib.parse.urlparse(req.full_url).scheme.lower()
-        new_parts = urllib.parse.urlparse(newurl)
-        new_scheme = new_parts.scheme.lower()
         new_key = _host_key(newurl)
+        # Declared-scope rule: the hop must stay on the original
+        # origin (same host/port, or an http -> https upgrade on
+        # default ports). Cross-host, cross-port and downgrade
+        # redirects are blocked and reported, never followed, so
+        # credentials cannot leak to another origin or service.
+        # Only the destination host/port is named, never the full
+        # URL, so no query value reaches evidence.
+        if not _redirect_in_scope(self._original_url, req.full_url,
+                                  newurl):
+            raise _BlockedRedirect(
+                "redirect outside declared scope blocked: "
+                "{0}://{1}:{2} is not the target origin".format(
+                    new_scheme, new_key[0], new_key[1]))
         # Block redirects into private space away from the original host
         # (a different port on a private host is a different service).
         if new_key != self._original_key and _is_private_host(new_key[0]):
             raise _BlockedRedirect(
                 "redirect to private host blocked: {0}".format(new_key[0]))
-        cross_host = _host_key(req.full_url) != new_key
-        downgrade = old_scheme == "https" and new_scheme == "http"
-        if cross_host or downgrade:
-            for store in (new_req.headers, new_req.unredirected_hdrs):
-                for key in list(store):
-                    if is_auth_header(key):
-                        del store[key]
         return new_req
 
 
@@ -389,15 +481,28 @@ class HttpClient(object):
         return _host_key(url) == _host_key(target)
 
     def _opener(self, url, deadline):
-        return urllib.request.build_opener(
-            # No proxy: a proxy would resolve the name itself and
-            # defeat pinning.
-            urllib.request.ProxyHandler({}),
-            _RedirectHandler(url, deadline=deadline),
-            _PinnedHTTPHandler(allow_private_for=self._allow_private_for),
-            _PinnedHTTPSHandler(context=self._ssl_context,
-                                allow_private_for=self._allow_private_for),
-        )
+        # Assembled by hand from exactly the handlers this client
+        # needs. build_opener() would also install the default
+        # FileHandler, FTPHandler and DataHandler, which must never
+        # be reachable from a scan request or a redirect hop.
+        opener = urllib.request.OpenerDirector()
+        for handler in (
+                # No proxy: a proxy would resolve the name itself
+                # and defeat pinning.
+                urllib.request.ProxyHandler({}),
+                # Anything without a pinned http/https handler is
+                # refused as an unknown URL type.
+                urllib.request.UnknownHandler(),
+                urllib.request.HTTPDefaultErrorHandler(),
+                _RedirectHandler(url, deadline=deadline),
+                _PinnedHTTPHandler(
+                    allow_private_for=self._allow_private_for),
+                _PinnedHTTPSHandler(
+                    context=self._ssl_context,
+                    allow_private_for=self._allow_private_for),
+                urllib.request.HTTPErrorProcessor()):
+            opener.add_handler(handler)
+        return opener
 
     # -- public API -----------------------------------------------------
     def get(self, url, headers=None, cookie=None, unauthenticated=False):
@@ -420,6 +525,19 @@ class HttpClient(object):
         timeout = _finite_positive(getattr(self.config, "timeout", 10.0), 10.0)
         deadline = started + timeout * _DEADLINE_FACTOR
 
+        # Scheme allowlist on entry: only http/https URLs are ever
+        # opened, whatever a module or a target-supplied link asks
+        # for. The refused URL is not echoed into the error.
+        scheme = _url_scheme(url)
+        if scheme not in ALLOWED_SCHEMES:
+            self._last_request_at = time.time()
+            return Response(
+                url=str(url or ""), status=0, headers=[], body="",
+                elapsed=time.time() - started,
+                error="BlockedConnection: unsupported URL scheme {0!r}: "
+                      "only http and https are allowed".format(
+                          scheme or "(none)"))
+
         merged = {}
         for key, value in (getattr(self.config, "headers", {}) or {}).items():
             merged[str(key)] = str(value)
@@ -433,10 +551,18 @@ class HttpClient(object):
         if not any(k.lower() == "accept" for k in merged):
             merged["Accept"] = "*/*"
 
+        # Credentials stay inside the declared scope: a request to
+        # an origin other than the configured target (different
+        # host or port, or a downgrade) is sent without the cookie
+        # and without any auth header, whatever asked for it.
+        target_url = str(getattr(self.config, "target", "") or "")
+        cross_origin = bool(target_url) and not _redirect_in_scope(
+            target_url, target_url, url)
+
         # cookie=None -> configured cookie; cookie="" (or
         # unauthenticated=True) -> no credentials at all: strip the
         # cookie and every configured/per-request auth header.
-        if unauthenticated or cookie == "":
+        if unauthenticated or cookie == "" or cross_origin:
             for existing in list(merged):
                 if is_auth_header(existing):
                     del merged[existing]

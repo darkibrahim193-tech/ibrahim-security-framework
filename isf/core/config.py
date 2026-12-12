@@ -66,7 +66,9 @@ def get_config_dir() -> Path:
     """Return the ISF home directory (``~/.isf``), creating it if possible."""
     path = _safe_home() / ".isf"
     try:
-        path.mkdir(parents=True, exist_ok=True)
+        from isf.core.secure_io import ensure_private_dir
+
+        ensure_private_dir(path)
     except OSError:
         pass
     return path
@@ -162,11 +164,11 @@ def _coerce(config: dict[str, Any]) -> dict[str, Any]:
         merged["theme"] = DEFAULTS["theme"]
     try:
         merged["timeout"] = max(3, min(120, int(merged.get("timeout", 10))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         merged["timeout"] = DEFAULTS["timeout"]
     try:
         merged["threads"] = max(1, min(100, int(merged.get("threads", 20))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         merged["threads"] = DEFAULTS["threads"]
     merged["consent_accepted"] = _parse_bool(
         merged.get("consent_accepted", False), False)
@@ -219,7 +221,9 @@ def save_config(config: dict[str, Any], path: Path | str | None = None) -> bool:
         return False
     tmp_path: Path | None = None
     try:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
+        from isf.core.secure_io import ensure_private_dir
+
+        ensure_private_dir(config_path.parent)
         clean = _coerce(config)
         if yaml is not None:
             text = yaml.safe_dump(clean, sort_keys=False, allow_unicode=True)
@@ -229,6 +233,10 @@ def save_config(config: dict[str, Any], path: Path | str | None = None) -> bool:
             prefix=config_path.name + ".", dir=str(config_path.parent)
         )
         tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
@@ -240,7 +248,14 @@ def save_config(config: dict[str, Any], path: Path | str | None = None) -> bool:
             except OSError:
                 pass
             raise
+        # os.replace swaps the directory entry itself, so a
+        # planted symlink at config_path is replaced, never
+        # followed to its target.
         os.replace(tmp_path, config_path)
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
         return True
     except (OSError, UnicodeError):
         if tmp_path is not None:

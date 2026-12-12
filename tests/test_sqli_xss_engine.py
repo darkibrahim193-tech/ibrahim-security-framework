@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 
-from isf.core.report import ToolResult, render_html, render_json, render_txt, save_report
+from isf.core.report import ToolResult, render_html, render_txt, save_report
 from isf.plugins.ethical_tools import run_sqli_xss
 from isf.plugins.sqli_engine import (
     BOOLEAN_FALSE_PROBE,
@@ -28,7 +28,6 @@ from isf.plugins.sqli_engine import (
     XSS_TOKEN,
     assess_url,
     classify_fetch_error,
-    detect_sqli_errors,
     discover_forms,
     discover_inputs,
     discover_json_inputs,
@@ -248,8 +247,14 @@ def test_reflection_found_requires_adjacent_payload():
     assert reflection_context(unrelated)["context"] == "escaped_or_unrelated"
     far = "{}".format(XSS_TOKEN) + ("x" * 200) + "<script>alert(1)</script>"
     assert reflection_found(far) is False
+    # M-20: the page's own script next to the token is not our
+    # payload, and an escaped payload next to a real script tag is
+    # correctly encoded output -- neither is a reflection.
     near = "{}<script>console.log(1)</script>".format(XSS_TOKEN)
-    assert reflection_found(near) is True
+    assert reflection_found(near) is False
+    escaped = ("{}&lt;script&gt;alert(1)&lt;/script&gt;"
+               '<script src="/app.js"></script>').format(XSS_TOKEN)
+    assert reflection_found(escaped) is False
 
 
 def test_assess_xss_unrelated_script_is_not_a_finding():
@@ -671,22 +676,41 @@ def test_lab_xss_reflection_on_real_server(lab_base):
 
 
 def test_lab_form_discovery_and_post_assessment(lab_base):
-    result = assess_url("{}/form".format(lab_base), mode="both",
-                        allow_private=True, min_delay=0.0)
-    assert result["forms_found"] == 3
-    names = {i["name"] for i in result["discovered_inputs"]}
-    assert {"q", "user", "pass"} <= names
-    assert result["verdict"] == "potential_candidate"
-    # The external form was skipped, so coverage is not complete.
-    assert result["coverage"]["coverage_complete"] is False
-    assert any("out of scope" in s["reason"] for s in result["skipped_inputs"])
-    post_findings = [f for f in result["findings"] if f["input_source"] == "form-post"]
-    assert post_findings, "POST form inputs must be assessed, not only GET"
+    # H-4: the POST form on this page is a login form. It is never
+    # submitted -- not by default, and not even with the POST
+    # opt-in -- and the skip is reported with its reason. The GET
+    # search form is still assessed.
+    for opt_in in (False, True):
+        result = assess_url("{}/form".format(lab_base), mode="both",
+                            allow_private=True, min_delay=0.0,
+                            probe_post_forms=opt_in)
+        assert result["forms_found"] == 3
+        names = {i["name"] for i in result["discovered_inputs"]}
+        assert {"q", "user", "pass"} <= names
+        assert result["verdict"] == "potential_candidate"
+        # Skipped forms mean coverage is not complete.
+        assert result["coverage"]["coverage_complete"] is False
+        assert any("out of scope" in s["reason"] for s in result["skipped_inputs"])
+        assert [f for f in result["findings"]
+                if f["input_source"] == "form-post"] == []
+        assert any("login" in s["reason"] for s in result["skipped_inputs"])
+        assert any(form["endpoint"].endswith("/login")
+                   for form in result["skipped_forms"])
 
 
 def test_lab_json_inputs_are_discovered_and_assessed(lab_base):
+    # H-4: JSON inputs are probed with a POST, so they need the
+    # same explicit opt-in as POST forms. Default: discovered,
+    # reported skipped, nothing submitted, scan incomplete.
     result = assess_url("{}/json".format(lab_base), mode="sqli",
                         allow_private=True, min_delay=0.0)
+    assert set(result["json_keys"]) == {"id", "name"}
+    assert result["verdict"] == "scan_incomplete"
+    assert result["findings"] == []
+    assert any("opt-in" in s["reason"] for s in result["skipped_inputs"])
+    result = assess_url("{}/json".format(lab_base), mode="sqli",
+                        allow_private=True, min_delay=0.0,
+                        probe_post_forms=True)
     assert set(result["json_keys"]) == {"id", "name"}
     assert result["verdict"] == "potential_candidate"
     assert any(f["input_source"] == "json" for f in result["findings"])

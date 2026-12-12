@@ -68,8 +68,10 @@ def test_lab_scan_all_modules():
     for name in ("sqli", "xss", "csrf", "idor", "ssrf", "ssti",
                  "traversal", "misconfig", "api"):
         assert name in modules, name
-    assert all(f.confidence in ("confirmed", "likely", "possible")
+    assert all(f.confidence in ("confirmed", "probable", "likely",
+                                "possible", "informational")
                for f in findings)
+    assert all(0 <= f.confidence_score <= 100 for f in findings)
 
 
 def test_permission_refusal_zero_requests():
@@ -86,7 +88,6 @@ def test_permission_refusal_zero_requests():
 
 # --- Regression tests: redirect/auth/redaction/report hardening ---
 
-import json as _json
 import math as _math
 import os as _os
 import stat as _stat
@@ -165,19 +166,25 @@ def _client(base, **kwargs):
     return _HttpClient(ScanConfig(**kwargs))
 
 
-def test_redirect_cross_host_and_downgrade_strip_auth():
+def test_redirect_cross_host_and_downgrade_blocked():
+    # Batch 2 (M-18): a redirect outside the declared origin
+    # (different host/port, or an https -> http downgrade) is
+    # blocked and reported, never followed, so credentials are
+    # never sent cross-origin.
     req = _urlrequest.Request(
         "https://example.com/a",
         headers={"Cookie": "s=abc123", "Authorization": "Bearer t",
                  "X-Api-Key": "k", "X-Custom-Auth": "z", "X-Keep": "1"})
     handler = _RedirectHandler("https://example.com/a")
-    for new_url in ("https://other.example/b", "http://example.com/b"):
-        new_req = handler.redirect_request(req, None, 302, "Found", {},
-                                           new_url)
-        names = {k.lower() for k in new_req.headers}
-        assert not (names & {"cookie", "authorization", "x-api-key",
-                             "x-custom-auth"}), new_url
-        assert "x-keep" in names
+    for new_url in ("https://other.example/b", "http://example.com/b",
+                    "https://example.com:8443/b"):
+        try:
+            handler.redirect_request(req, None, 302, "Found", {},
+                                     new_url)
+            raise AssertionError(
+                "out-of-scope redirect not blocked: " + new_url)
+        except _BlockedRedirect:
+            pass
     same = handler.redirect_request(req, None, 302, "Found", {},
                                     "https://example.com/b")
     assert "cookie" in {k.lower() for k in same.headers}

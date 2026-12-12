@@ -61,7 +61,7 @@ def make_finding(title, severity="info", confidence=50, evidence="",
         status_text = "informational"
     try:
         confidence_value = int(round(float(confidence)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         confidence_value = 50
     finding: dict[str, Any] = {
         "title": str(title),
@@ -193,7 +193,7 @@ def report_filename(tool: str, fmt: str, when: Optional[datetime] = None) -> str
 def render_json(result: ToolResult) -> str:
     """Render a result as pretty-printed JSON text."""
     return json.dumps(result.to_dict(), indent=2, ensure_ascii=False,
-                      default=str) + "\n"
+                      default=str, allow_nan=False) + "\n"
 
 
 def render_txt(result: ToolResult) -> str:
@@ -424,19 +424,22 @@ def save_report(
         raise ValueError(
             "Unknown report format '{}'. Use json, html, txt, pdf, "
             "sarif or evidence.".format(fmt))
+    from isf.core.secure_io import ensure_private_dir, write_private_file
+
     directory = Path(report_dir) if report_dir else Path.home() / ".isf" / "reports"
-    directory.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(directory)
     when = _utc_now()
     extension = "evidence.json" if fmt == "evidence" else fmt
     path = directory / report_filename(result.tool, extension, when)
+    # Owner-only (0600) and symlink-safe: a pre-planted symlink at
+    # the report path is refused, never followed.
     if fmt == "pdf":
-        path.write_bytes(render_pdf(result))
+        write_private_file(path, render_pdf(result))
     else:
-        path.write_text(_RENDERERS[fmt](result), encoding="utf-8")
+        write_private_file(path, _RENDERERS[fmt](result))
     if result.findings and fmt != "evidence":
         # Evidence bundle saved alongside every report.
         bundle_path = directory / report_filename(
             result.tool, "evidence.json", when)
-        bundle_path.write_text(render_evidence(result),
-                               encoding="utf-8")
+        write_private_file(bundle_path, render_evidence(result))
     return path

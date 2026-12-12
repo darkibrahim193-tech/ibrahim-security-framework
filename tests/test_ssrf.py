@@ -8,7 +8,6 @@ no real network access.
 """
 
 import socket
-from datetime import timedelta
 
 import pytest
 

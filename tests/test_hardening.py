@@ -347,7 +347,6 @@ def test_plugin_wrappers_missing_input_return_none(tmp_path):
         run_device_audit,
         run_forensic_log,
         run_net_monitor,
-        run_quarantine,
         run_rat_detect,
     )
 

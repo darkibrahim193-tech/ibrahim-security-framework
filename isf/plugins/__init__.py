@@ -93,18 +93,23 @@ class ToolContext:
 
     @property
     def timeout(self) -> int:
-        """Configured network timeout in seconds."""
+        """Configured network timeout in seconds (clamped 1-120)."""
         try:
-            return int(self.config.get("timeout", 10))
-        except (TypeError, ValueError):
+            return max(1, min(120, int(self.config.get("timeout", 10))))
+        except (TypeError, ValueError, OverflowError):
             return 10
 
     @property
     def threads(self) -> int:
-        """Configured thread count for parallel scans."""
+        """Configured thread count for parallel scans (clamped 1-100).
+
+        A hand-edited ``threads: 0`` (or negative / non-finite)
+        config must never reach ThreadPoolExecutor, which raises
+        on max_workers < 1.
+        """
         try:
-            return int(self.config.get("threads", 20))
-        except (TypeError, ValueError):
+            return max(1, min(100, int(self.config.get("threads", 20))))
+        except (TypeError, ValueError, OverflowError):
             return 20
 
     def ask(self, prompt: str, key: Optional[str] = None, default: str = "") -> str:

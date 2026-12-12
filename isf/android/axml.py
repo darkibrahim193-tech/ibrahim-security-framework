@@ -57,6 +57,10 @@ NO_STRING = 0xFFFFFFFF
 MAX_AXML_SIZE = 32 * 1024 * 1024
 MAX_STRINGS = 200000
 MAX_STRING_CHARS = 1024 * 1024
+# Cumulative decoded characters across the whole pool.  Per-string
+# caps alone let many offsets alias one long string and amplify a
+# small input into tens of millions of decoded characters.
+MAX_TOTAL_STRING_CHARS = 8 * 1024 * 1024
 MAX_CHUNKS = 200000
 MAX_ELEMENTS = 100000
 MAX_ATTRIBUTES_PER_ELEMENT = 4096
@@ -192,8 +196,23 @@ def _parse_string_pool(data: bytes, start: int, header_size: int,
     if string_count:
         if strings_start == 0 or start + strings_start >= end:
             raise AXMLError("String-pool data offset out of range")
+    # Cache by pool offset so aliased offsets share one decoded
+    # string object instead of decoding a fresh copy each time.
+    # The cumulative cap still counts every entry, so a pool that
+    # logically expands past the cap is refused cleanly.
+    cache: dict[int, str] = {}
+    total_chars = 0
     for index in range(string_count):
         rel = _u32(data, offsets_start + 4 * index)
+        cached = cache.get(rel)
+        if cached is not None:
+            total_chars += len(cached)
+            if total_chars > MAX_TOTAL_STRING_CHARS:
+                raise AXMLError(
+                    "String pool decoded size exceeds the {}-character "
+                    "cap".format(MAX_TOTAL_STRING_CHARS))
+            strings.append(cached)
+            continue
         pos = start + strings_start + rel
         if pos >= end:
             raise AXMLError("String {} offset out of range".format(index))
@@ -206,7 +225,7 @@ def _parse_string_pool(data: bytes, start: int, header_size: int,
                 raise AXMLError("String {} runs past the chunk".format(index))
             raw = data[pos:pos + byte_len]
             try:
-                strings.append(raw.decode("utf-8"))
+                decoded = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise AXMLError("String {} is not valid UTF-8".format(index)) from exc
         else:
@@ -217,9 +236,18 @@ def _parse_string_pool(data: bytes, start: int, header_size: int,
                 raise AXMLError("String {} runs past the chunk".format(index))
             raw = data[pos:pos + 2 * char_len]
             try:
-                strings.append(raw.decode("utf-16-le"))
+                decoded = raw.decode("utf-16-le")
             except UnicodeDecodeError as exc:
                 raise AXMLError("String {} is not valid UTF-16".format(index)) from exc
+        if len(decoded) > MAX_STRING_CHARS:
+            raise AXMLError("String {} exceeds the size cap".format(index))
+        total_chars += len(decoded)
+        if total_chars > MAX_TOTAL_STRING_CHARS:
+            raise AXMLError(
+                "String pool decoded size exceeds the {}-character "
+                "cap".format(MAX_TOTAL_STRING_CHARS))
+        cache[rel] = decoded
+        strings.append(decoded)
     if style_count and styles_start:
         # Styles are tolerated, not decoded; their offsets must still
         # land inside the chunk.
@@ -505,6 +533,9 @@ def extract_strings(data: bytes) -> list[str]:
     if not isinstance(data, (bytes, bytearray)):
         raise AXMLError("AXML input must be bytes")
     data = bytes(data)
+    if len(data) > MAX_AXML_SIZE:
+        raise AXMLError("AXML input exceeds the {} MB cap".format(
+            MAX_AXML_SIZE // (1024 * 1024)))
     if len(data) < 8:
         raise AXMLError("Truncated AXML file header")
     file_type, file_header_size, file_size = struct.unpack_from("<HHI", data, 0)

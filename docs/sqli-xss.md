@@ -20,8 +20,8 @@ existing imports keep working.
 | Source | How it is found |
 |---|---|
 | GET query parameters | Parsed from the URL; duplicate names are preserved and each name is tested once with all occurrences replaced by the probe value. |
-| HTML forms | Parsed with the standard-library `html.parser` (no new dependency). GET and POST forms on the same host. |
-| JSON inputs | Top-level keys of a JSON response (depth ≤ 2), probed by POSTing a JSON body. |
+| HTML forms | Parsed with the standard-library `html.parser` (no new dependency). GET and POST forms on the same host. Probing is GET / query-parameter only by default: POST forms are submitted only with the explicit `--probe-post-forms` opt-in (menu prompt, default no), and state-changing forms (login, password, transfer/payment, delete/remove, logout, register, checkout) plus hidden-field-heavy forms are always skipped and reported with the reason. Hidden fields are never probed directly. |
+| JSON inputs | Top-level keys of a JSON response (depth ≤ 2). Probing sends a POST, so JSON inputs follow the same `--probe-post-forms` opt-in as POST forms. |
 | No inputs at all | One synthetic default parameter `q` is tested and **labelled as invented** — never presented as a real parameter. |
 
 Every discovered input carries its source (`url-query`, `form-get`,
@@ -48,13 +48,15 @@ recorded reason — never probed silently.
   sent. A probe much slower than the baseline (3× and at least
   2 s slower) is recorded as **inconclusive**, never as a finding.
 - **XSS** — the unique token `isfxss7d3` inside a `<script>` tag.
-  A finding needs the token **and** an unencoded `<script>` tag
-  reflected **in the same reflection** — the exact payload, or a
-  `<script` tag within 64 characters after the token (P0 fix B1).
-  A token echoed as plain text on a page that merely contains an
-  unrelated `<script>` elsewhere is not a finding; an encoded
-  `&lt;script&gt;` is not a finding. The reflection context
-  (`html` / `tag_attribute`) is recorded in the finding.
+  A finding needs the marker reflected **unescaped in an
+  executable script context**: the exact payload
+  (`isfxss7d3<script>alert(1)</script>`), or the token immediately
+  followed by that same unescaped script element, and the payload
+  must not already be present on the baseline page. An escaped
+  reflection (`&lt;script&gt;`) next to the page's own `<script>`
+  tag, or a token echoed as plain text, is not a finding. The
+  reflection context (`html` / `tag_attribute` / `script`) is
+  recorded in the finding.
 
 Confidence: DB error **70**, reflected token **65**, boolean
 differential **55** (0–100). Severity is **Medium at most** —
@@ -76,7 +78,14 @@ bypasses authentication. Every finding is a POTENTIAL CANDIDATE.
 ### 4. Scope and safety
 
 - Authorization is required before any request
-  (`ToolContext.require_authorization()`).
+  (`ToolContext.require_authorization()`). Authorization covers
+  the target, not every form on it: POST form probing is a
+  separate explicit opt-in (`--probe-post-forms`), and
+  state-changing / hidden-field-heavy forms are skipped and
+  reported even with the opt-in. Skipped forms appear in the
+  report (`skipped_forms` with endpoint, fields and reason), and
+  a scan where no discovered input was probed is
+  `scan_incomplete`, never clean.
 - Every form action and every redirect hop must stay on the target
   host. An out-of-scope redirect stops the scan; out-of-scope
   forms are skipped and reported.
@@ -127,6 +136,7 @@ server only: `docs/sqli-xss-examples/`.
 ```
 isf --tool sqli-xss -t 'https://example.com/search?q=1' --authorize
 isf --tool sqli-xss -t 'https://example.com/search?q=1' --authorize --mode sqli
+isf --tool sqli-xss -t 'https://example.com/search' --authorize --probe-post-forms
 isf --tool sqli-xss -t 'https://example.com/search?q=1' --authorize --max-params 6 --max-requests 40 --json
 isf --tool sqli-xss -t 'http://127.0.0.1:8000/search?q=1' --authorize --allow-private
 ```
@@ -134,6 +144,12 @@ isf --tool sqli-xss -t 'http://127.0.0.1:8000/search?q=1' --authorize --allow-pr
 `--mode` is `sqli`, `xss` or `both` (in the menu: 1 / 2 / 3;
 the digits 1 / 2 / 3 also work in CLI mode).
 `--max-params` is 1–20 (default 4). `--max-requests` defaults to 60.
+`--probe-post-forms` opts in to probing discovered POST forms and
+JSON inputs (search/filter shapes; state-changing and
+hidden-field-heavy forms are always skipped and reported). Without
+it, probing is GET / query-parameter only. Coverage is tracked per
+endpoint + parameter, so the same parameter name on two endpoints
+counts as two inputs.
 
 ## P0 fixes (2026-12-04 audit, before upload)
 

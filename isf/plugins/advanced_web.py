@@ -18,7 +18,8 @@ Safety contract (every check family):
   before any function here is called.
 * Every request goes through ``safe_fetch`` — SSRF validation,
   connection pinning, redirect control, capped bodies. Requests are
-  GET only, same-host only, rate-limited and capped per family.
+  GET only, same-origin only (scheme/host/port), rate-limited and
+  capped per family.
 * Probes are non-destructive: SSTI uses a harmless arithmetic
   expression, XSS uses a unique marker with context characters (no
   script tag, no cookie/session access), CSRF analysis is passive
@@ -169,9 +170,26 @@ def validate_http_url(raw: Any) -> str:
     return url
 
 
+def _origin(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(url or "")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if parsed.scheme.lower() == "https" else 80
+    return (parsed.scheme.lower(),
+            (parsed.hostname or "").lower(), port)
+
+
 def _same_host(url_a: str, url_b: str) -> bool:
-    return ((urlparse(url_a).hostname or "").lower()
-            == (urlparse(url_b).hostname or "").lower())
+    """Same origin: scheme, host and effective port must all match.
+
+    A different port is a different service, so account headers and
+    other credentials must never be sent there; an https -> http
+    downgrade is likewise a different origin.
+    """
+    return _origin(url_a) == _origin(url_b)
 
 
 def parse_header_spec(spec: Any) -> dict[str, str]:
@@ -737,9 +755,12 @@ def check_idor(object_urls: Any, account_a_headers: Any,
     host_url = base_url or urls[0]
     for url in urls:
         if not _same_host(url, host_url):
+            # Checked before the fetcher exists, so no account
+            # header is ever sent cross-origin or to another port.
             result.update(status="error", error=(
-                "Object URL {} is not on the target host; cross-host "
-                "IDOR checks are refused.".format(url)))
+                "Object URL {} is not on the target origin "
+                "(scheme/host/port); cross-origin IDOR checks are "
+                "refused and no account header was sent.".format(url)))
             return result
     result["target"] = host_url
     fetcher = _Fetcher(session=session, timeout=timeout,

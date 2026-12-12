@@ -3,12 +3,19 @@
 Detection only: harmless traversal variants pointing at a marker file
 are tried on file-like parameters. Evidence never stores sensitive file
 content; a passwd-style pattern is reported redacted.
+
+Confirmed requires the marker/passwd pattern on a successful
+application response, absent from the baseline and absent from a
+plain control request for the same file name without any traversal
+sequence. A marker served without traversal, or on a blocked/error
+page, is a POTENTIAL CANDIDATE at most.
 """
 
 import re
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 from ..core.finding import Finding
+from ..core.utils import is_blocked_response
 
 NAME = "traversal"
 TITLE = "Path Traversal"
@@ -71,6 +78,9 @@ def run(ctx):
 
     for url, param in targets:
         baseline = ctx.client.get(url)
+        if not baseline or int(baseline.status or 0) == 0 \
+                or is_blocked_response(baseline):
+            continue
         baseline_body = baseline.body if baseline else ""
         if MARKER in baseline_body or PASSWD_RE.search(baseline_body):
             continue
@@ -79,31 +89,63 @@ def run(ctx):
             resp = ctx.client.get(probe_url)
             if not resp or resp.status == 0 or not resp.body:
                 continue
-            if resp.status >= 400:
+            if resp.status >= 400 or is_blocked_response(resp):
                 continue
             marker_hit = MARKER in resp.body
             passwd_hit = bool(PASSWD_RE.search(resp.body))
             if not marker_hit and not passwd_hit:
                 continue
+            # Control differential: the same file name with no
+            # traversal sequence must not return the marker. If it
+            # does, the file is simply served from the base
+            # directory and traversal is not proven.
+            control = ctx.client.get(
+                _raw_replace(url, param, "secret.txt"))
+            control_hit = bool(
+                control and control.body
+                and (MARKER in control.body
+                     or PASSWD_RE.search(control.body)))
+            control_done = bool(
+                control and int(control.status or 0) != 0
+                and not is_blocked_response(control))
+            if control_hit:
+                confidence, score, severity = "possible", 40, "medium"
+                note = ("; the plain control request without "
+                        "traversal returned it too, so traversal "
+                        "is not proven")
+            elif not control_done:
+                confidence, score, severity = "probable", 65, "high"
+                note = "; the plain control request did not complete"
+            else:
+                confidence = "confirmed"
+                score = 94 if marker_hit else 90
+                severity = "high"
+                note = ("; absent from the baseline and from the "
+                        "plain control request")
+            prefix = "" if confidence == "confirmed" \
+                else "POTENTIAL CANDIDATE: "
             if marker_hit:
                 idx = resp.body.find(MARKER)
                 snippet = resp.body[max(0, idx - 40):idx + 80]
                 evidence = (
-                    "Variant %s returned the traversal marker: %s"
-                    % (variant, snippet.replace("\n", " ").strip()[:160])
+                    "%sVariant %s returned the traversal marker: %s%s"
+                    % (prefix, variant,
+                       snippet.replace("\n", " ").strip()[:160], note)
                 )
             else:
                 # Never store sensitive file content in evidence.
                 evidence = (
-                    "Variant %s returned a passwd-file pattern "
-                    "(content redacted, not stored)" % variant
+                    "%sVariant %s returned a passwd-file pattern "
+                    "(content redacted, not stored)%s"
+                    % (prefix, variant, note)
                 )
             findings.append(
                 Finding(
                     module=NAME,
                     title="Path Traversal",
-                    severity="high",
-                    confidence="confirmed",
+                    severity=severity,
+                    confidence=confidence,
+                    confidence_score=score,
                     url=url,
                     parameter=param,
                     evidence=evidence[:300],

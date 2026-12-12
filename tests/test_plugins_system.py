@@ -7,7 +7,6 @@ crash when the user has no passwd entry.
 All network access is mocked.
 """
 
-import pytest
 
 from isf.plugins.system import _safe_username, run_sysinfo, run_vpn_check
 from tests.conftest import make_ctx
@@ -23,7 +22,6 @@ def test_sysinfo_runs(monkeypatch):
 
 
 def test_safe_username_falls_back_when_no_passwd_entry(monkeypatch):
-    import getpass
 
     def boom():
         raise KeyError("getpwuid(): uid not found")

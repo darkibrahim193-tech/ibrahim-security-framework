@@ -20,6 +20,7 @@ import hashlib
 import logging
 import re
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Optional
 from xml.etree import ElementTree
@@ -739,7 +740,52 @@ def analyze_manifest_deep(manifest: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
+def _read_entry_capped(zf: zipfile.ZipFile, info: zipfile.ZipInfo,
+                       cap: int) -> bytes:
+    """Stream one entry under a hard cap (declared size checked
+    first, cap enforced again while reading)."""
+    if info.file_size > cap:
+        raise ValueError("entry exceeds the {}-byte cap".format(cap))
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info) as handle:
+        while True:
+            chunk = handle.read(min(1024 * 1024, cap + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError("entry exceeds the {}-byte cap".format(cap))
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _check_zip_integrity_capped(zf: zipfile.ZipFile,
+                                infos: list[zipfile.ZipInfo]) -> Optional[str]:
+    """Opt-in full integrity pass, streamed under the total cap.
+
+    Returns the first corrupt entry name, or None.  Reading each
+    entry to its end makes zipfile verify its CRC; the running
+    total is capped while reading, never after allocation.
+    """
+    total = 0
+    for info in infos:
+        if info.is_dir():
+            continue
+        try:
+            with zf.open(info) as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    total += len(chunk)
+                    if total > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                        return info.filename
+        except (zipfile.BadZipFile, zlib.error, EOFError, OSError,
+                RuntimeError, NotImplementedError):
+            return info.filename
+    return None
+
+
+def analyze_apk(apk_path: str | Path,
+                verify_zip_integrity: bool = False) -> dict[str, Any]:
     """Analyse an APK file without executing it (pure file analysis).
 
     Returns file metadata (size, SHA-256), ZIP integrity, the file
@@ -748,6 +794,10 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
     signer certificates, a risk score
     and findings.
     Raises FileNotFoundError / ValueError for missing or bad input.
+    Full ZIP integrity inflation is opt-in
+    (``verify_zip_integrity=True``); by default the archive
+    structure is checked without decompressing every entry, and
+    signature verification streams only the entries it digests.
     """
     path = Path(apk_path)
     if not str(apk_path):
@@ -770,6 +820,7 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
         "size_bytes": size,
         "sha256": sha256_file(path),
         "zip_ok": False,
+        "zip_integrity_checked": bool(verify_zip_integrity),
         "manifest": None,
         "manifest_source": "missing",
         "files": [],
@@ -792,14 +843,26 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
                 raise ValueError(
                     "APK decompresses over the {}-byte limit "
                     "(possible ZIP bomb)".format(MAX_TOTAL_UNCOMPRESSED_BYTES))
-            bad = zf.testzip()
-            if bad is not None:
-                findings.append({"type": "integrity", "detail": "Corrupt entry in APK: {}".format(bad), "weight": 25})
-                score += 25
+            if verify_zip_integrity:
+                bad = _check_zip_integrity_capped(zf, infos)
+                if bad is not None:
+                    findings.append({"type": "integrity", "detail": "Corrupt entry in APK: {}".format(bad), "weight": 25})
+                    score += 25
+                else:
+                    result["zip_ok"] = True
             else:
+                # Structure (central directory) is readable and
+                # within caps; entries are not inflated here.
                 result["zip_ok"] = True
             names = zf.namelist()
             result["files"] = names
+            if len(set(names)) != len(names):
+                duplicates = sorted({n for n in names
+                                       if names.count(n) > 1})
+                findings.append({"type": "integrity", "detail": "Duplicate ZIP entr{} in APK: {}".format(
+                    "y" if len(duplicates) == 1 else "ies",
+                    ", ".join(duplicates[:6])), "weight": 25})
+                score += 25
             result["dex_count"] = sum(1 for n in names if re.search(r"classes\d*\.dex$", n))
             result["native_libs"] = [n for n in names if n.endswith(".so")]
             result["cert_files"] = [n for n in names if n.startswith("META-INF/") and n.rsplit(".", 1)[-1].upper() in ("RSA", "DSA", "EC", "SF")]
@@ -811,16 +874,33 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
                         break
             manifest_bytes = None
             manifest_oversized = False
-            if "AndroidManifest.xml" in names:
-                info = zf.getinfo("AndroidManifest.xml")
+            manifest_infos = [i for i in infos
+                              if i.filename == "AndroidManifest.xml"]
+            if len(manifest_infos) > 1:
+                manifest_oversized = True
+                result["manifest_source"] = "unreadable"
+                findings.append({"type": "manifest", "detail": "Duplicate AndroidManifest.xml entries; manifest was not parsed", "weight": 20})
+                score += 20
+            elif manifest_infos:
+                info = manifest_infos[0]
                 if info.file_size > MAX_MANIFEST_BYTES:
                     manifest_oversized = True
                 else:
-                    manifest_bytes = zf.read("AndroidManifest.xml")
+                    try:
+                        manifest_bytes = _read_entry_capped(
+                            zf, info, MAX_MANIFEST_BYTES)
+                    except (ValueError, zipfile.BadZipFile, zlib.error,
+                            EOFError, OSError, RuntimeError,
+                            NotImplementedError) as exc:
+                        manifest_oversized = True
+                        result["manifest_source"] = "unreadable"
+                        findings.append({"type": "manifest", "detail": "Manifest could not be read: {}".format(exc), "weight": 20})
+                        score += 20
             if manifest_oversized:
-                result["manifest_source"] = "unreadable"
-                findings.append({"type": "manifest", "detail": "AndroidManifest.xml exceeds the {}-byte parse limit and was not parsed".format(MAX_MANIFEST_BYTES), "weight": 20})
-                score += 20
+                if result["manifest_source"] != "unreadable":
+                    result["manifest_source"] = "unreadable"
+                    findings.append({"type": "manifest", "detail": "AndroidManifest.xml exceeds the {}-byte parse limit and was not parsed".format(MAX_MANIFEST_BYTES), "weight": 20})
+                    score += 20
             elif manifest_bytes is None:
                 findings.append({"type": "manifest", "detail": "AndroidManifest.xml missing from APK", "weight": 30})
                 score += 30
@@ -844,7 +924,8 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
                     result["manifest_source"] = "unreadable"
                     findings.append({"type": "manifest", "detail": "Manifest could not be parsed: {}".format(exc), "weight": 20})
                     score += 20
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError,
+            NotImplementedError) as exc:
         raise ValueError("Not a valid APK/ZIP file: {}".format(exc)) from exc
 
     manifest = result["manifest"]
@@ -907,6 +988,13 @@ def analyze_apk(apk_path: str | Path) -> dict[str, Any]:
         findings.append({"type": "certificate", "detail": "APK signature VERIFIED ({}); signer SHA-256: {}".format(
             scheme_text,
             ", ".join(c["fingerprint_sha256"] for c in signature["signers"])), "weight": 0})
+    elif signature["status"] == "WEAK":
+        score += 15
+        reasons = "; ".join(
+            "{}: {}".format(name.upper().replace("_", "."), scheme["reason"])
+            for name, scheme in signature["schemes"].items()
+            if scheme["present"] and scheme["status"] == "WEAK")
+        findings.append({"type": "certificate", "detail": "APK signature WEAK ({}): {}".format(scheme_text, reasons), "weight": 15})
     elif signature["status"] == "FAILED":
         score += 25
         reasons = "; ".join(

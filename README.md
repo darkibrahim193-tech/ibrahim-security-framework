@@ -44,7 +44,7 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, the connection is pinned to the validated IP address (Host header, TLS SNI and certificate check keep the original hostname), redirects are re-validated and re-pinned hop by hop, and responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 1185 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 1530 automated tests (pytest) + GitHub Actions CI
 - **Quality Assurance (Phase 6)** — offline device self-check (`isf --self-check`: Python, dependencies, terminal, core modules, 60 tools, report rendering, SSRF/scope guards; one command on NetHunter/ARM64, no network), DNS-layer scope enforcement (subdomain/DNS names outside the declared scope are refused before the resolver is touched), full framework security audit fixes, CI matrix Python 3.9-3.13 with lint and tag ZIP packaging. See `docs/quality-assurance.md`.
 - **Framework Engine (Phase 5)** — scan profiles (`--profile quick|standard|deep`, custom `--profile-file` JSON), scope manager enforced at the fetch layer (`--scope-host`/`--scope-path`/`--scope-exclude-path`/`--scope-file`, request budget + rate limit; out-of-scope and redirect-leaving-scope refused before any network contact), local automation API (`--api`, 127.0.0.1 by default, token required on every endpoint), and local plugin management (`--plugin-list/info/enable/disable/run`, manifest + SHA-256, disabled plugins never imported, example plugin included disabled). See `docs/framework-engine.md`.
 - **Professional Reporting (Phase 4)** — one scan exports JSON/HTML/TXT/PDF/SARIF + evidence bundle from the same finding list; curated CVSS v3.1 + CWE per finding type, SARIF rules/results for CI, stdlib-only PDF with executive summary, redacted SHA-256 evidence index. See `docs/professional-reporting.md`.
@@ -54,7 +54,7 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What's new in v8.0.0
 
-**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1185 automated tests. ISF stays completely free (MIT) through v8.0.8.
+**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1530 automated tests. ISF stays completely free (MIT) through v8.0.8.
 
 - **Advanced Information Gathering (tools 52-60)** — SpiderFoot Integration, Subdomain Discovery, DNS Enumeration, WHOIS / IP / Email Intelligence, SSL Certificate Discovery, OSINT Report Generator and JSON/HTML Export.
 - **Advanced Web Security pack v2.0.2 (tools 42-51)** — SQLi, XSS, CSRF, IDOR/BOLA, SSRF, SSTI, Path Traversal, Smuggling Config, Misconfig and API Security analyzers. Detection only, authorization-gated.
@@ -71,7 +71,7 @@ Six new ethical power tools (38 total, Exit is now 39) plus three network tools 
 - **Google Dorking Query Builder** (`dorking`): builds Google dork queries (`site:`, `filetype:`, `inurl:`, `intitle:`) and search links for a domain + optional keyword. It never scrapes Google.
 - **Image EXIF Analyzer** (`exif-analyze`): reads EXIF/GPS metadata from a local image file with the standard library only (no upload, no Pillow needed) and scores the privacy risk. Warns that GPS data is sensitive.
 - **Instagram & Username OSINT** (`username-osint`): checks a username on public profiles (GitHub, GitLab, X, Instagram, Reddit, YouTube, TikTok) with no login and no private data. A platform that blocks the check is reported as blocked, never guessed.
-- **SQLi / XSS Checker** (`sqli-xss`, menu 24): professional upgrade — Web Input Discovery and SQL Injection Assessment Engine. Discovers GET query parameters (duplicates preserved), HTML forms (GET + POST, same host only) and JSON inputs; assesses with DB-error patterns, baseline comparison, boolean differential analysis and measured response-time anomalies (no SLEEP()/BENCHMARK() payload is ever sent). Same-host scope enforcement, explicit authorization, 0.3s rate limiting, max 60 requests per scan, coverage reporting (discovered / assessed / skipped / failed, coverage %), and JSON/HTML/TXT reports with confidence (0-100) and Medium severity at most. Findings are reported as POTENTIAL CANDIDATE with confidence scoring. See `docs/sqli-xss.md` and the report examples in `docs/sqli-xss-examples/`.
+- **SQLi / XSS Checker** (`sqli-xss`, menu 24): professional upgrade — Web Input Discovery and SQL Injection Assessment Engine. Discovers GET query parameters (duplicates preserved), HTML forms (GET + POST, same host only) and JSON inputs; probing is GET / query-parameter only by default, with POST forms and JSON inputs behind the explicit `--probe-post-forms` opt-in (state-changing and hidden-field-heavy forms are always skipped and reported); assesses with DB-error patterns, baseline comparison, boolean differential analysis and measured response-time anomalies (no SLEEP()/BENCHMARK() payload is ever sent). Same-host scope enforcement, explicit authorization, 0.3s rate limiting, max 60 requests per scan, coverage reporting (discovered / assessed / skipped / failed, coverage %), and JSON/HTML/TXT reports with confidence (0-100) and Medium severity at most. Findings are reported as POTENTIAL CANDIDATE with confidence scoring. See `docs/sqli-xss.md` and the report examples in `docs/sqli-xss-examples/`.
 - **Password Strength & Hash Audit** (`pass-audit`): fully offline entropy/strength estimate and a dictionary check of your own hash against the built-in common-password list. Your password is never printed in full and nothing leaves the machine.
 
 Tools are numbered 01-60 in menu order, sequentially by category: Network Scanner 01-07, OSINT 08-15, Web Utilities 16-24, Security Utilities 25-32, System Info 33-34, Android Security 35-41, Advanced Web Security 42-51, Advanced Information Gathering 52-60 (Exit is 61).
@@ -106,7 +106,7 @@ Tools are numbered 01-60 in menu order, sequentially by category: Network Scanne
 ## What's new in v5.0.2
 
 - **SSRF protection** on all six URL-fetching tools (Header Analyzer, URL Scanner, Admin Finder, Technology Detector, CORS Checker, Open Redirect Checker) — centralized `safe_fetch()` with DNS validation, connection pinning to the validated IP, redirect re-validation, hop and body-size limits.
-- **DNS Lookup works on Termux / Kali NetHunter rootless** — when the system resolver cannot be configured (no `/etc/resolv.conf`), ISF falls back to public resolvers (8.8.8.8, 1.1.1.1) and tells you it did.
+- **DNS Lookup works on Termux / Kali NetHunter rootless** — a shared DNS engine tries the system resolver first, then public resolvers (8.8.8.8, 1.1.1.1) with per-resolver timeouts, limited retry and a TCP 53 fallback; every query reports its resolver, status (SUCCESS / PARTIAL / TIMEOUT / NXDOMAIN / SERVFAIL / REFUSED), response time and retry count, and a timed-out check is reported as not checked. WHOIS server names resolve through the same engine, an IANA bootstrap failure falls back to the known TLD WHOIS server, and WHOIS failures are classified (DNS failure, connect timeout, connection refused, empty response).
 - **JWT Decoder** no longer crashes on oversized `exp`/`iat`/`nbf` values; malformed tokens fail cleanly. The decoder presents the header, payload and expiry details in a clean, readable report.
 - **Bangladesh operator fix** — the 014 prefix is now correctly identified as Banglalink.
 - **Kali install fixed (PEP 668)** — the recommended install now uses a virtual environment; bare `pip install` is refused on modern Kali/Debian.
@@ -119,7 +119,7 @@ Tools are numbered 01-60 in menu order, sequentially by category: Network Scanne
 |-----|------|----------|--------------|
 | 01 | IP Pinger | Network Scanner | Ping a host (ICMP + TCP fallback), input validated against injection |
 | 02 | Port Scanner | Network Scanner | Custom ranges, top-100/top-1000, banner grabbing, progress bar |
-| 03 | DNS Lookup | Network Scanner | A/AAAA/MX/NS/TXT/CNAME/SOA + SPF & DMARC check |
+| 03 | DNS Lookup | Network Scanner | A/AAAA/MX/NS/TXT/CNAME/SOA/CAA/PTR + SPF & DMARC check, resolver fallback with classified statuses |
 | 04 | Security Header Analyzer | Network Scanner | Grade security headers (HSTS, CSP, XFO...) A-F |
 | 05 | DNS Resolution Time | Network Scanner | Real DNS resolution time in ms (per-query + average) |
 | 06 | IPv4 / IPv6 Detection | Network Scanner | IPv4/IPv6 addresses, dual-stack status and reachability |
@@ -135,9 +135,9 @@ Tools are numbered 01-60 in menu order, sequentially by category: Network Scanne
 | 16 | URL Scanner | Web Utilities | Up/down, status code, response time, server header |
 | 17 | Admin Panel Finder | Web Utilities | Common admin paths with soft-404 filtering |
 | 18 | Subdomain Finder | Web Utilities | crt.sh + wordlist (+ custom wordlist), wildcard detection |
-| 19 | SSL Certificate Info | Web Utilities | Subject, issuer, expiry date, days left, SANs |
-| 20 | Technology Detector | Web Utilities | CMS, frameworks and servers from headers + HTML |
-| 21 | CORS Misconfiguration Checker | Web Utilities | Reflected-origin / wildcard CORS verdict |
+| 19 | SSL Certificate Info | Web Utilities | Professional TLS & SSL analyzer: certificate validation, per-protocol handshake testing (SSLv2-TLS 1.3), cipher and chain analysis |
+| 20 | Technology Detector | Web Utilities | Evidence-based detection: category, CONFIRMED/POSSIBLE status, confidence, version and exact evidence per technology |
+| 21 | CORS Misconfiguration Checker | Web Utilities | Professional CORS analysis: controlled origins, preflight, credentials and Vary checks, evidence-based verdicts |
 | 22 | Open Redirect Checker | Web Utilities | Tests common redirect parameters for open redirects |
 | 23 | Website Vulnerability Scanner | Web Utilities | Tech detection + real NVD CVE lookup, score 0-100 + grade |
 | 24 | SQLi / XSS Checker | Web Utilities | Input discovery (GET/forms/JSON) + SQLi/XSS assessment, coverage + confidence scoring |
@@ -170,7 +170,7 @@ Tools are numbered 01-60 in menu order, sequentially by category: Network Scanne
 | 51 | API Security | Advanced Web Security | OpenAPI, auth gaps, data exposure, GraphQL introspection, rate limiting |
 | 52 | SpiderFoot Integration | Advanced Information Gathering | Import a SpiderFoot JSON/CSV export, or run an installed SpiderFoot on an authorized target |
 | 53 | Subdomain Discovery | Advanced Information Gathering | crt.sh + extended wordlist, A/AAAA/CNAME validation, wildcard detection, takeover candidates |
-| 54 | DNS Enumeration | Advanced Information Gathering | A/AAAA/MX/NS/TXT/SOA/CAA/SRV, SPF/DMARC/DKIM, AXFR check on the zone's own NS |
+| 54 | DNS Enumeration | Advanced Information Gathering | A/AAAA/MX/NS/TXT/CNAME/SOA/CAA/SRV/PTR, SPF/DMARC/DKIM, AXFR check on the zone's own NS, classified query statuses |
 | 55 | WHOIS Intelligence | Advanced Information Gathering | Registrar, status, nameservers, domain age, expiry countdown, recent-registration signal |
 | 56 | IP Intelligence | Advanced Information Gathering | Resolution, reverse DNS, ASN/geo/hosting per address |
 | 57 | Email Intelligence | Advanced Information Gathering | MX/SPF/DMARC posture, disposable and role signals, Gravatar existence |
@@ -179,6 +179,178 @@ Tools are numbered 01-60 in menu order, sequentially by category: Network Scanne
 | 60 | JSON / HTML Export | Advanced Information Gathering | Export a saved report JSON to JSON/HTML, escaped and redacted |
 
 **System command:** `61` — Exit Toolkit (quit ISF). This is a menu command, not a security tool.
+
+
+### Technology Detector (tool 20)
+
+Evidence-based detection of the technologies behind a website you own or are authorized to test. It checks 37 technologies — web servers (Nginx, Apache, LiteSpeed, IIS, Caddy), CDN/WAF (Cloudflare, CloudFront, Fastly, Akamai, BunnyCDN, Sucuri), frontend frameworks (Next.js, React, Vue.js, Angular, Nuxt, Svelte, Astro), backend stacks (Node.js, PHP, Django, Flask, Laravel, Express, ASP.NET), CMS/commerce (WordPress, Drupal, Joomla, Ghost, Shopify), analytics (Google Tag Manager, Google Analytics, Matomo, Plausible, Microsoft Clarity) and common libraries (jQuery, Bootstrap).
+
+Every technology is judged only from evidence in the fetched response — headers, HTML, JavaScript resources, cookies and the final URL — and reported with its category, a `CONFIRMED` / `POSSIBLE` / `NOT DETECTED` / `ERROR` status, a confidence score (0–100, with High/Medium/Low band) and the exact evidence with its source and resource path. A single weak signal (for example a technology name mentioned in page text) stays `POSSIBLE` with "insufficient evidence" recorded; independent signals combine. A version is shown only when reliable metadata carries one (a versioned header, a generator meta tag, a versioned asset filename); an asset `?ver=` value is labelled estimated. Google Tag Manager and Google Analytics are detected independently — one never proves the other. Version disclosure, missing security headers and debug metadata are listed separately as passive configuration observations.
+
+```bash
+isf --tool tech-detect -t https://example.com --authorize
+isf --tool tech-detect -t https://example.com --authorize --json
+```
+
+Example output table:
+
+| Technology | Category | Status | Version | Confidence | Evidence |
+|---|---|---|---|---|---|
+| Nginx | Web Server | CONFIRMED | 1.24.0 | 85/100 (High) | Server: nginx/1.24.0 [header: Server] |
+| WordPress | CMS | CONFIRMED | 6.4.2 | 98/100 (High) | content="WordPress 6.4.2" [HTML: /] |
+| Laravel | Backend | POSSIBLE | - | 45/100 (Low) | laravel [HTML: /] |
+
+The JSON report carries the full structured result under `extra` — one entry per checked technology (including `NOT DETECTED` ones), summary counts, unknown header/generator values and the passive observations — and the same data flows into the HTML, TXT, PDF, SARIF and evidence exports:
+
+```json
+{
+  "extra": {
+    "status": "SUCCESS",
+    "final_url": "https://example.com/",
+    "counts": {"confirmed": 2, "possible": 1, "not_detected": 34, "error": 0, "total_checked": 37},
+    "technologies": [
+      {
+        "technology": "Nginx",
+        "category": "Web Server",
+        "status": "CONFIRMED",
+        "confidence": 85,
+        "confidence_band": "High",
+        "version": "1.24.0",
+        "version_type": "exact",
+        "evidence": [
+          {"source": "header", "evidence": "Server: nginx/1.24.0",
+           "resource": "Server", "signal": "Server header signature",
+           "weight": 85, "version": "1.24.0", "version_type": "exact"}
+        ],
+        "conflicts": []
+      }
+    ]
+  }
+}
+```
+
+Fetch failures are classified (`DNS_FAILURE`, `TLS_FAILURE`, `TIMEOUT`, `REDIRECT_BLOCKED`, `INVALID_URL`, `BLOCKED`) and reported as an `ERROR` result in which no technology could be checked. The fetch runs through the shared SSRF guard with IP pinning and redirect re-validation, behind the authorization gate.
+
+Tests for this tool (fully offline, mocked network):
+
+```bash
+python3 -m pytest tests/test_tech_detect.py -v
+```
+
+
+### CORS Security Analyzer (tool 21)
+
+Professional CORS configuration analysis for a site you own or are authorized to test. The analyzer sends controlled `Origin` values — an unrelated origin, the serialized `null` origin, the target's own origin and, when you supply one, an expected/trusted origin — on plain GET requests, plus one safe `OPTIONS` preflight for the unrelated origin. No credentials, cookies or Authorization headers are ever sent, and every request runs behind the authorization gate through the shared SSRF guard with IP pinning and TLS verification on. Redirects are followed hop by hop with each hop re-validated, and the CORS headers of every hop are recorded.
+
+Each response is parsed in full: `Access-Control-Allow-Origin` (missing, wildcard, exact, reflected, `null`, or multiple/malformed values), `Access-Control-Allow-Credentials` (`true` / `false` / missing / invalid), `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` (including wildcard and invalid entries), `Access-Control-Max-Age`, `Access-Control-Expose-Headers` and `Vary: Origin`. Reflection is distinguished from a fixed allowlist by comparing how the answer changes across the controlled origins, and the preflight answer is compared with the actual GET response — a preflight on its own never proves a browser can read the actual response. Fetch failures are classified (`DNS_FAILURE`, `TLS_FAILURE`, `TIMEOUT`, `REDIRECT_BLOCKED`, `INVALID_URL`, `BLOCKED`) with one limited retry on a transient timeout or connection failure, and one failed probe never stops the rest.
+
+```bash
+isf --tool cors-check -t https://example.com/api --authorize
+isf --tool cors-check -t https://example.com/api --authorize --expected-origin https://app.example.com --json
+```
+
+Verdicts are evidence-based configuration statements about the responses actually observed:
+
+| Verdict | Meaning |
+|---|---|
+| `POTENTIAL MISCONFIGURATION` | Malformed/conflicting CORS headers, invalid method/header entries, or a `null` allow-origin without credentials |
+| `REFLECTED ORIGIN DETECTED` | The controlled unrelated origin was reflected in `Access-Control-Allow-Origin` without credentials |
+| `WILDCARD ORIGIN DETECTED` | `Access-Control-Allow-Origin: *` without credentials — any site may read the response without credentials; a wildcard alone is a configuration observation |
+| `CREDENTIALS CONFIGURATION RISK` | Credentials are allowed together with a reflected, `null` or wildcard origin |
+| `NO CORS PERMISSION OBSERVED` | No `Access-Control-Allow-Origin` permission was returned for the controlled origins on the responses checked |
+| `CONFIGURATION APPEARS RESTRICTIVE` | A fixed allowlist origin answered, or only the expected/same origin is allowed |
+| `INCONCLUSIVE` | Error/blocking responses (for example HTTP 403 or 5xx without CORS headers) masked the application configuration |
+| `ERROR` | No probe could be completed (DNS, TLS, timeout, invalid URL or a blocked fetch) |
+
+Example output (Field | Value table, one block per probe):
+
+| Field | Value |
+|---|---|
+| Target | https://example.com/api |
+| Overall Verdict | CREDENTIALS CONFIGURATION RISK |
+| Overall Confidence | 90/100 |
+| [GET unrelated] Test Origin | https://evil.example.com |
+| [GET unrelated] Method | GET |
+| [GET unrelated] Status | HTTP 200 |
+| [GET unrelated] Allow-Origin | https://evil.example.com |
+| [GET unrelated] Allow-Credentials | true |
+| [GET unrelated] Vary | Origin |
+| [GET unrelated] Verdict | CREDENTIALS CONFIGURATION RISK |
+| [GET unrelated] Evidence | GET with Origin https://evil.example.com -> HTTP 200; Access-Control-Allow-Origin: https://evil.example.com; Access-Control-Allow-Credentials: true; ... |
+
+The JSON report carries the full per-probe structure under `extra` — parsed headers, verdict, confidence, evidence, reason, observations, redirect hops and error classification for every probe — and the same data flows into the HTML, TXT, PDF, SARIF and evidence exports. Findings are configuration or potential-candidate observations with exact evidence.
+
+Tests for this tool (fully offline, mocked network):
+
+```bash
+python3 -m pytest tests/test_cors_analyzer.py -v
+```
+
+### TLS & SSL Security Analyzer (tool 19)
+
+Professional TLS analysis for a host you own or are authorized to test. The target may be a domain, a URL or `host:port` (IPv4 and IPv6 included); `--port` overrides any port in the target text. Every handshake runs behind the authorization gate, resolves and validates the host exactly once, and pins each connection to a validated address with the original hostname kept for SNI. Tool 58 (`ssl-discovery`) shares this same TLS engine.
+
+The primary handshake verifies the certificate chain against the system trust store. Protocol probes, the weak-cipher offer, the no-SNI comparison and any certificate-inspection retry after a verification failure use unverified handshakes only to observe negotiation and read the presented certificate; they are labelled as inspection and never change the trust verdict.
+
+Each protocol from SSLv2 to TLS 1.3 gets one real handshake pinned to exactly that protocol. A protocol is `SUPPORTED` only when that handshake negotiated it, `REJECTED` only when the server's alert refused it, `INCONCLUSIVE` for timeouts, resets and ambiguous failures, and `NOT TESTABLE` when the local OpenSSL build cannot offer the protocol at all — a local inability is never reported as a server rejection or as the protocol being disabled. Legacy protocols (SSLv2, SSLv3, TLS 1.0, TLS 1.1) that complete a handshake are flagged, as are weak cipher suites (RC4, DES, 3DES, NULL, EXPORT, MD5/SHA1 MAC, anonymous or RSA key exchange without forward secrecy) — including a dedicated TLS 1.2 handshake offering only weak suites, so a weak suite the server accepts is found even when the primary handshake negotiated a strong one. Cipher analysis is reported per protocol version: key exchange, authentication, encryption and mode (AES-GCM/CBC, ChaCha20-Poly1305), hash with its role (MAC, PRF or HKDF), key size when the suite name or handshake states it, and forward secrecy. The certificate signature algorithm, the handshake signature algorithm and the cipher-suite hash are reported as three separate fields.
+
+Certificate validation covers subject, issuer, serial, validity and days remaining (warnings at 30/15/7 days and expired), SANs with exact vs wildcard hostname matching (a wildcard never covers the apex), signature algorithm, public-key algorithm and size, self-signed detection and trust. The chain section lists leaf/intermediate/root certificates where the TLS API enumerates them, issuer relationships, completeness, expired intermediates and missing-intermediate suspicion; a server-supplied chain is never treated as trusted — trust comes only from verification against the system trust store. Extras report ALPN, compression, secure renegotiation, session resumption, OCSP stapling, Certificate Transparency (embedded SCT) and SNI behavior; anything the local TLS API cannot observe is `NOT TESTED`, and a missing optional feature is an observation, never a vulnerability finding.
+
+```bash
+isf --tool ssl-info -t example.com --authorize
+isf --tool ssl-info -t https://example.com:8443 --authorize --json
+isf --tool ssl-info -t example.com --port 8443 --authorize
+```
+
+Certificate validity and protocol security are judged independently — a valid certificate does not make a legacy configuration secure, and TLS 1.3 support does not prove legacy protocols are disabled:
+
+| Verdict | Meaning |
+|---|---|
+| `SECURE CONFIGURATION OBSERVED` | Valid, trusted, hostname-matching certificate; TLS 1.2/1.3 supported; TLS 1.0/1.1 tested and rejected; no weak cipher observed (SSLv2/SSLv3 may be `NOT TESTABLE` locally and are listed as such) |
+| `LEGACY TLS ENABLED` | A legacy protocol (SSLv2/SSLv3/TLS 1.0/TLS 1.1) completed a real handshake |
+| `WEAK CIPHER DETECTED` | A weak cipher suite was negotiated or accepted from the weak-only offer |
+| `CERTIFICATE EXPIRED` | The certificate validity period has ended |
+| `CERTIFICATE EXPIRING` | The certificate expires within 30 days |
+| `CERTIFICATE VALID` | Dates, hostname and trust chain all pass |
+| `HOSTNAME MISMATCH` | No SAN in the certificate matches the target hostname |
+| `TRUST VERIFICATION FAILED` | The chain did not verify against the system trust store |
+| `INCONCLUSIVE` | A check could not be completed or a protocol result was ambiguous; nothing untested is reported as disabled |
+| `ERROR` | DNS, connection or TLS failure prevented the analysis |
+
+Example output (sections; the protocol table is Protocol \| Status \| Cipher \| Assessment):
+
+| Field | Value |
+|---|---|
+| [Certificate Validation] | |
+| Subject | example.com |
+| Issuer | Example CA |
+| Validity | Valid for 74 more day(s). |
+| Signature algorithm | sha256WithRSAEncryption |
+| Public key | RSA 2048 bits |
+| Hostname check | PASS - matches SAN example.com (exact match) |
+| Trust chain | PASS - verified against the system trust store |
+| Certificate verdict | CERTIFICATE VALID |
+| Protocol verdict | SECURE CONFIGURATION OBSERVED |
+| [TLS Protocol Analysis] | |
+| TLS 1.0 | REJECTED \| - \| legacy protocol rejected by the server |
+| TLS 1.2 | SUPPORTED \| ECDHE-RSA-AES128-GCM-SHA256 \| modern protocol supported |
+| TLS 1.3 | SUPPORTED \| TLS_AES_256_GCM_SHA384 \| modern protocol supported |
+| [Cipher Analysis] | |
+| TLS 1.3 cipher | TLS_AES_256_GCM_SHA384 - STRONG; key exchange ephemeral Diffie-Hellman (TLS 1.3); encryption AES-256 GCM; hash SHA384 (HKDF); forward secrecy True; flags: none |
+| [Certificate Chain] | |
+| Chain status | VERIFIED |
+| [Security Findings] | |
+| Findings | none observed in the checks performed |
+
+The JSON report carries the full structured result under `extra` — target, DNS addresses (IPv4/IPv6), local OpenSSL capabilities, certificate record, chain record, one entry per protocol (attempted, status, negotiated version, cipher, failure reason, evidence, assessment), per-version cipher analyses, the weak-cipher probe, extras and all verdicts — and the same data flows into the HTML, TXT, PDF, SARIF and evidence exports.
+
+OpenSSL compatibility: what can be tested depends on the local OpenSSL build. Modern builds (OpenSSL 3.x) no longer offer SSLv2/SSLv3, so those protocols report `NOT TESTABLE` with the local OpenSSL version named; TLS 1.0/1.1 probing lowers the security level for that probe handshake only so legacy negotiation is tested for real. Chain enumeration uses the TLS API where it exposes the presented chain; where it does not, intermediate detail is `NOT TESTED` and completeness is judged from the verification outcome.
+
+Tests for this tool (real loopback TLS fixtures with in-test generated certificates, plus mocked classification cases):
+
+```bash
+python3 -m pytest tests/test_tls_analyzer.py -v
+```
 
 ## Installation
 
@@ -319,10 +491,10 @@ Python 3.9 or newer is required.
 
 ### Optional dependencies
 
-`PyYAML` and `phonenumbers` are optional. If they are missing, ISF still runs: the config file is read with the built-in parser, and Phone Info uses built-in country and operator detection for Bangladeshi numbers. Install them for the full experience:
+`PyYAML` and `phonenumbers` are optional extras — a core `pip install .` never fails because they are unavailable. If they are missing, ISF still runs: the config file is read with the built-in parser, and Phone Info uses built-in country and operator detection for Bangladeshi numbers. For the full experience, install the extras inside your virtual environment:
 
 ```bash
-pip install PyYAML phonenumbers
+pip install ".[full]"
 ```
 
 ## Usage
@@ -428,7 +600,7 @@ ISF-v8.0.0/
 │   │   ├── web_security_tools.py # Advanced Web Security tools 42-51
 │   │   └── info_gathering.py # Advanced Information Gathering tools 52-60
 │   └── web_security/       # Advanced Web Security pack engine + lab
-├── tests/                  # pytest test suite (1185 tests)
+├── tests/                  # pytest test suite (1530 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -448,15 +620,17 @@ ISF-v8.0.0/
 
 ## Running the tests
 
+Inside your virtual environment (PEP 668 — see Installation):
+
 ```bash
-pip install -r requirements-dev.txt
+pip install -r requirements.txt -r requirements-dev.txt
 ```
 
 ```bash
 python3 -m pytest tests/ -v
 ```
 
-1185 automated tests — the suite runs fully offline, no network access needed.
+1530 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 

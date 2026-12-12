@@ -5,7 +5,6 @@ port with a mocked job runner, plugins are written to tmp dirs.
 """
 
 import json
-import os
 import stat
 import threading
 import time
@@ -16,8 +15,7 @@ import pytest
 
 from conftest import FakeResponse, make_ctx
 from isf.core import api_mode, external_plugins as ext
-from isf.core.engine import (BUILTIN_PROFILES, EngineError, Scope,
-                             effective_scope, profile_from_dict,
+from isf.core.engine import (BUILTIN_PROFILES, EngineError, effective_scope, profile_from_dict,
                              resolve_profile, resolve_scope,
                              scope_from_dict)
 from isf.core.report import ToolResult
