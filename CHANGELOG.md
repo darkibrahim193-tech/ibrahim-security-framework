@@ -2,7 +2,7 @@
 
 ## [Unreleased] - Stabilization batches 1-9 (v8.0.0, no version change)
 
-60 tools, menu 01-60 + Exit 61 unchanged. Tests: **1530 passed**.
+60 tools, menu 01-60 + Exit 61 unchanged. Tests: **1591 passed**.
 
 - **License (12 December 2026)**: ISF remains completely free to use,
   now under the DARK IBRAHIM Free Use License v1.0 (see LICENSE and
@@ -12,6 +12,20 @@
   rebranding it as another author's work is prohibited. Copies
   obtained before 12 December 2026 under the MIT License remain
   under MIT for those copies only.
+
+- **Option 17 professional upgrade**: the existing Admin Panel
+  Finder (menu 17, slug `admin-finder`) now integrates a Website
+  Availability & Connectivity Analyzer with DNS IPv4/IPv6, TCP,
+  verified TLS/certificate, HTTP status/header/content-type,
+  redirect-chain, alternate-scheme and detailed error diagnostics.
+  Admin discovery is passive-first (homepage links/forms, robots.txt,
+  sitemap.xml, referenced JavaScript), identifies WordPress, Joomla,
+  Drupal, Magento, Laravel, Django, cPanel and Plesk, preserves the
+  original 20-path standard profile, adds an explicit deep profile,
+  custom paths, request budgets, bounded concurrency/delay, HTTP 429
+  and confirmed HTTP 403 stop behaviour, professional classifications
+  with confidence, and JSON/TXT/HTML report data. No new dependency.
+  See `docs/option17-availability-admin-discovery.md`.
 
 - **Batch 1**: web-security pack HTTP client opens http/https URLs
   only, on entry and every redirect hop, with no file/ftp/data

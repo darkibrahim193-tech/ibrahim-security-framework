@@ -520,6 +520,50 @@ def build_parser() -> argparse.ArgumentParser:
                              "verify, e.g. https://app.example.com")
     parser.add_argument("--http-check", action="store_true",
                         help="Subdomain finder: probe HTTP/HTTPS reachability (active check)")
+    parser.add_argument("--option17-mode", metavar="MODE", default="both",
+                        choices=("both", "availability", "admin"),
+                        help="Option 17: both (default), availability only, "
+                             "or admin discovery only")
+    parser.add_argument("--dns-timeout", metavar="SECONDS", type=float,
+                        default=None,
+                        help="Option 17: DNS timeout in seconds")
+    parser.add_argument("--tcp-timeout", metavar="SECONDS", type=float,
+                        default=None,
+                        help="Option 17: TCP connect timeout in seconds")
+    parser.add_argument("--tls-timeout", metavar="SECONDS", type=float,
+                        default=None,
+                        help="Option 17: TLS handshake timeout in seconds")
+    parser.add_argument("--http-timeout", metavar="SECONDS", type=float,
+                        default=None,
+                        help="Option 17: HTTP response timeout in seconds")
+    parser.add_argument("--availability-retries", metavar="N", type=int,
+                        default=None,
+                        help="Option 17: safe HTTP retries for transient "
+                             "network errors (0-2, default 1)")
+    parser.add_argument("--admin-profile", metavar="PROFILE", default=None,
+                        choices=("standard", "deep"),
+                        help="Option 17 admin discovery profile")
+    parser.add_argument("--admin-path", metavar="PATH", action="append",
+                        default=None,
+                        help="Option 17: extra relative admin path "
+                             "(repeatable, e.g. /staff/login)")
+    parser.add_argument("--admin-base-path", metavar="PATH", default=None,
+                        help="Option 17: application base path for common "
+                             "admin paths, e.g. /app")
+    parser.add_argument("--admin-threads", metavar="N", type=int,
+                        default=None,
+                        help="Option 17: admin path concurrency (1-8, "
+                             "default 2)")
+    parser.add_argument("--admin-delay", metavar="SECONDS", type=float,
+                        default=None,
+                        help="Option 17: delay between admin request batches")
+    parser.add_argument("--admin-max-paths", metavar="N", type=int,
+                        default=None,
+                        help="Option 17: maximum active admin paths")
+    parser.add_argument("--admin-max-total-requests", metavar="N", type=int,
+                        default=None,
+                        help="Option 17: passive + baseline + active "
+                             "request budget")
     parser.add_argument("--file", metavar="FILE",
                         help="File path for file-based tools (APK, log, JSON report, sample, observables)")
     parser.add_argument("--ioc-file", metavar="FILE",
@@ -766,6 +810,23 @@ def run_tool_cli(plugin: Plugin, args: argparse.Namespace, cfg: dict) -> int:
         "banner": args.banner,
         "wordlist": args.wordlist,
         "http_check": args.http_check,
+        "option17_mode": getattr(args, "option17_mode", "both"),
+        "dns_timeout": getattr(args, "dns_timeout", None),
+        "tcp_timeout": getattr(args, "tcp_timeout", None),
+        "tls_timeout": getattr(args, "tls_timeout", None),
+        "http_timeout": getattr(args, "http_timeout", None),
+        "availability_retries": getattr(
+            args, "availability_retries", None
+        ),
+        "admin_profile": getattr(args, "admin_profile", None),
+        "admin_path": getattr(args, "admin_path", None),
+        "admin_base_path": getattr(args, "admin_base_path", None),
+        "admin_threads": getattr(args, "admin_threads", None),
+        "admin_delay": getattr(args, "admin_delay", None),
+        "admin_max_paths": getattr(args, "admin_max_paths", None),
+        "admin_max_total_requests": getattr(
+            args, "admin_max_total_requests", None
+        ),
         "expected_origin": getattr(args, "expected_origin", None),
         "hash": args.hash_value,
         "token": args.token,

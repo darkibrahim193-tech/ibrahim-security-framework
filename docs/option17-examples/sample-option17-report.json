@@ -1,0 +1,1613 @@
+{
+  "tool": "admin-finder",
+  "title": "Website Availability + Admin Panel Discovery",
+  "version": "8.0.0",
+  "timestamp": "2026-12-13 11:05:05 UTC",
+  "target": "http://127.0.0.1:8765",
+  "summary": "Availability: AVAILABLE. Admin panel discovery: 3 confirmed candidate(s), 0 login page(s), 0 access restricted, 0 unverified, 0 catch-all, 0 redirect(s), 0 soft-404, 21 not found, 0 rate limited, 0 server error(s), 0 inconclusive (24 paths checked, 0 skipped, 2 unique login destination(s)). A redirect is never a confirmed panel; UNVERIFIED is not confirmed.",
+  "results": [
+    {
+      "label": "Availability target",
+      "value": "http://127.0.0.1:8765/"
+    },
+    {
+      "label": "Scan timestamp",
+      "value": "2026-12-13 11:05:05 UTC"
+    },
+    {
+      "label": "DNS status",
+      "value": "success (0.03 ms)"
+    },
+    {
+      "label": "Resolved IPv4",
+      "value": "127.0.0.1"
+    },
+    {
+      "label": "Resolved IPv6",
+      "value": "None"
+    },
+    {
+      "label": "TCP status",
+      "value": "success; IPv4=success, IPv6=not_available"
+    },
+    {
+      "label": "SSL/TLS status",
+      "value": "not_applicable"
+    },
+    {
+      "label": "Certificate expiry",
+      "value": "Not available"
+    },
+    {
+      "label": "HTTP status",
+      "value": "200 OK"
+    },
+    {
+      "label": "HTTP response time",
+      "value": "2.72 ms"
+    },
+    {
+      "label": "Final URL",
+      "value": "http://127.0.0.1:8765/"
+    },
+    {
+      "label": "Redirect chain",
+      "value": "http://127.0.0.1:8765/ (HTTP 200)"
+    },
+    {
+      "label": "Content-Type",
+      "value": "text/html"
+    },
+    {
+      "label": "Server",
+      "value": "SimpleHTTP/0.6 Python/3.12.3"
+    },
+    {
+      "label": "Availability verdict",
+      "value": "AVAILABLE"
+    },
+    {
+      "label": "Availability assessment",
+      "value": "DNS, TCP and HTTP succeeded. The website returned HTTP 200 in 2.72 ms."
+    },
+    {
+      "label": "Authorization",
+      "value": "Confirmed by the user"
+    },
+    {
+      "label": "CMS identification",
+      "value": "WordPress (80%)"
+    },
+    {
+      "label": "Passive discovery",
+      "value": "4 request(s), 4 candidate(s), sources: homepage_html, public_javascript, robots_txt, sitemap_xml"
+    },
+    {
+      "label": "Baselines",
+      "value": "4 random path(s): /zx9q-1f96ca07 HTTP 404 title='Error response'; /zx9q-b0510c87 HTTP 404 title='Error response'; /zx9q-96dfd538 HTTP 404 title='Error response'; /zx9q-026c763a HTTP 404 title='Error response'"
+    },
+    {
+      "label": "/staff/login/",
+      "value": "HTTP 200 - Confirmed Login Interface / CONFIRMED CANDIDATE: admin login form (password field) at /staff/login/ | confidence: 90% | method: homepage_html | title: Staff Admin Login | final URL: http://127.0.0.1:8765/staff/login/ | chain: http://127.0.0.1:8765/staff/login/ (HTTP 200)"
+    },
+    {
+      "label": "/private-admin/",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: robots_txt | title: Error response | final URL: http://127.0.0.1:8765/private-admin/ | chain: http://127.0.0.1:8765/private-admin/ (HTTP 404)"
+    },
+    {
+      "label": "/portal/login",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: sitemap_xml | title: Error response | final URL: http://127.0.0.1:8765/portal/login | chain: http://127.0.0.1:8765/portal/login (HTTP 404)"
+    },
+    {
+      "label": "/console/login",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: public_javascript | title: Error response | final URL: http://127.0.0.1:8765/console/login | chain: http://127.0.0.1:8765/console/login (HTTP 404)"
+    },
+    {
+      "label": "/wp-admin/",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: cms_profile, common_path | title: Error response | final URL: http://127.0.0.1:8765/wp-admin/ | chain: http://127.0.0.1:8765/wp-admin/ (HTTP 404)"
+    },
+    {
+      "label": "/wp-login.php",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: cms_profile, common_path | title: Error response | final URL: http://127.0.0.1:8765/wp-login.php | chain: http://127.0.0.1:8765/wp-login.php (HTTP 404)"
+    },
+    {
+      "label": "/admin",
+      "value": "HTTP 200 - Redirected Login Interface / CONFIRMED CANDIDATE: known panel fingerprint: WordPress login with a password form (after 1 redirect(s)) | confidence: 90% | method: common_path | title: Admin Login | final URL: http://127.0.0.1:8765/admin/ | chain: http://127.0.0.1:8765/admin (HTTP 301) -> http://127.0.0.1:8765/admin/ (HTTP 200)"
+    },
+    {
+      "label": "/admin.php",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/admin.php | chain: http://127.0.0.1:8765/admin.php (HTTP 404)"
+    },
+    {
+      "label": "/admin/",
+      "value": "HTTP 200 - Confirmed Login Interface / CONFIRMED CANDIDATE: known panel fingerprint: WordPress login with a password form | confidence: 90% | method: common_path | title: Admin Login | final URL: http://127.0.0.1:8765/admin/ | chain: http://127.0.0.1:8765/admin/ (HTTP 200)"
+    },
+    {
+      "label": "/administrator",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/administrator | chain: http://127.0.0.1:8765/administrator (HTTP 404)"
+    },
+    {
+      "label": "/administrator/",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/administrator/ | chain: http://127.0.0.1:8765/administrator/ (HTTP 404)"
+    },
+    {
+      "label": "/login",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/login | chain: http://127.0.0.1:8765/login (HTTP 404)"
+    },
+    {
+      "label": "/login.php",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/login.php | chain: http://127.0.0.1:8765/login.php (HTTP 404)"
+    },
+    {
+      "label": "/wp-admin",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/wp-admin | chain: http://127.0.0.1:8765/wp-admin (HTTP 404)"
+    },
+    {
+      "label": "/cpanel",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/cpanel | chain: http://127.0.0.1:8765/cpanel (HTTP 404)"
+    },
+    {
+      "label": "/dashboard",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/dashboard | chain: http://127.0.0.1:8765/dashboard (HTTP 404)"
+    },
+    {
+      "label": "/admin/login.php",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/admin/login.php | chain: http://127.0.0.1:8765/admin/login.php (HTTP 404)"
+    },
+    {
+      "label": "/manager",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/manager | chain: http://127.0.0.1:8765/manager (HTTP 404)"
+    },
+    {
+      "label": "/controlpanel",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/controlpanel | chain: http://127.0.0.1:8765/controlpanel (HTTP 404)"
+    },
+    {
+      "label": "/backend",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/backend | chain: http://127.0.0.1:8765/backend (HTTP 404)"
+    },
+    {
+      "label": "/user/login",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/user/login | chain: http://127.0.0.1:8765/user/login (HTTP 404)"
+    },
+    {
+      "label": "/signin",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/signin | chain: http://127.0.0.1:8765/signin (HTTP 404)"
+    },
+    {
+      "label": "/admin/index.php",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/admin/index.php | chain: http://127.0.0.1:8765/admin/index.php (HTTP 404)"
+    },
+    {
+      "label": "/panel",
+      "value": "HTTP 404 - Not Found / NOT FOUND: HTTP 404 | confidence: 85% | method: common_path | title: Error response | final URL: http://127.0.0.1:8765/panel | chain: http://127.0.0.1:8765/panel (HTTP 404)"
+    }
+  ],
+  "findings": [
+    {
+      "title": "Admin panel candidate at /staff/login/",
+      "severity": "medium",
+      "confidence": 90,
+      "evidence": "admin login form (password field) at /staff/login/",
+      "remediation": "Confirm the panel is intended to be reachable and protected by strong authentication.",
+      "cwe": "CWE-862",
+      "status": "potential_candidate",
+      "finding_type": "admin-panel-candidate",
+      "path": "/staff/login/",
+      "classification": "CONFIRMED CANDIDATE",
+      "professional_classification": "Confirmed Login Interface",
+      "cwe_name": "Missing Authorization",
+      "cwe_url": "https://cwe.mitre.org/data/definitions/862.html",
+      "cvss": {
+        "version": "3.1",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+        "base_score": 5.3,
+        "severity_band": "medium"
+      },
+      "cvss_rationale": "Reachable admin surface; authentication strength not tested (no login attempted).",
+      "evidence_sha256": "ed1ee539962ff192e5aa33af85a246ce3477a42d776b26ed181ce86732b73475"
+    },
+    {
+      "title": "Admin panel candidate at /admin",
+      "severity": "medium",
+      "confidence": 90,
+      "evidence": "known panel fingerprint: WordPress login with a password form (after 1 redirect(s))",
+      "remediation": "Confirm the panel is intended to be reachable and protected by strong authentication.",
+      "cwe": "CWE-862",
+      "status": "potential_candidate",
+      "finding_type": "admin-panel-candidate",
+      "path": "/admin",
+      "classification": "CONFIRMED CANDIDATE",
+      "professional_classification": "Redirected Login Interface",
+      "cwe_name": "Missing Authorization",
+      "cwe_url": "https://cwe.mitre.org/data/definitions/862.html",
+      "cvss": {
+        "version": "3.1",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+        "base_score": 5.3,
+        "severity_band": "medium"
+      },
+      "cvss_rationale": "Reachable admin surface; authentication strength not tested (no login attempted).",
+      "evidence_sha256": "2719893b182a73630292bc08a490eec893b7db33af488de2c9c0add4853655a2"
+    },
+    {
+      "title": "Admin panel candidate at /admin/",
+      "severity": "medium",
+      "confidence": 90,
+      "evidence": "known panel fingerprint: WordPress login with a password form",
+      "remediation": "Confirm the panel is intended to be reachable and protected by strong authentication.",
+      "cwe": "CWE-862",
+      "status": "potential_candidate",
+      "finding_type": "admin-panel-candidate",
+      "path": "/admin/",
+      "classification": "CONFIRMED CANDIDATE",
+      "professional_classification": "Confirmed Login Interface",
+      "cwe_name": "Missing Authorization",
+      "cwe_url": "https://cwe.mitre.org/data/definitions/862.html",
+      "cvss": {
+        "version": "3.1",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+        "base_score": 5.3,
+        "severity_band": "medium"
+      },
+      "cvss_rationale": "Reachable admin surface; authentication strength not tested (no login attempted).",
+      "evidence_sha256": "9b6cf674f8bf9cbfac6550170927fbaebfd29d72f21cfbcf4d4a94513fb5e75d"
+    }
+  ],
+  "extra": {
+    "found": 3,
+    "checked": 24,
+    "confirmed": 3,
+    "login": 0,
+    "restricted": 0,
+    "unverified": 0,
+    "catch_all": 0,
+    "catch_all_detected": false,
+    "waf_blocked": false,
+    "inconclusive_scan": false,
+    "redirects": 0,
+    "soft_404": 0,
+    "not_found": 21,
+    "rate_limited": 0,
+    "server_error": 0,
+    "inconclusive": 0,
+    "failed": 0,
+    "skipped": 0,
+    "unique_login_destinations": 2,
+    "login_destination_groups": {
+      "http://127.0.0.1:8765/staff/login/": [
+        "/staff/login/"
+      ],
+      "http://127.0.0.1:8765/admin/": [
+        "/admin",
+        "/admin/"
+      ]
+    },
+    "professional_counts": {
+      "Confirmed Login Interface": 2,
+      "Not Found": 21,
+      "Redirected Login Interface": 1
+    },
+    "cms": [
+      {
+        "platform": "WordPress",
+        "confidence": 80,
+        "evidence": [
+          "wp-content/",
+          "wordpress",
+          "id=\"loginform\""
+        ]
+      }
+    ],
+    "baselines": [
+      {
+        "path": "/zx9q-1f96ca07",
+        "status": 404,
+        "title": "Error response",
+        "hash": "7b8d821fca80",
+        "body_hash": "a2ae3eaedf7f",
+        "length": 335,
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 1.88
+      },
+      {
+        "path": "/zx9q-b0510c87",
+        "status": 404,
+        "title": "Error response",
+        "hash": "7b8d821fca80",
+        "body_hash": "a2ae3eaedf7f",
+        "length": 335,
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 1.99
+      },
+      {
+        "path": "/zx9q-96dfd538",
+        "status": 404,
+        "title": "Error response",
+        "hash": "7b8d821fca80",
+        "body_hash": "a2ae3eaedf7f",
+        "length": 335,
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 2.05
+      },
+      {
+        "path": "/zx9q-026c763a",
+        "status": 404,
+        "title": "Error response",
+        "hash": "7b8d821fca80",
+        "body_hash": "a2ae3eaedf7f",
+        "length": 335,
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 1.93
+      }
+    ],
+    "baseline_failures": 0,
+    "baseline_errors": [],
+    "findings": [
+      {
+        "path": "/staff/login/",
+        "original_url": "http://127.0.0.1:8765/staff/login/",
+        "final_url": "http://127.0.0.1:8765/staff/login/",
+        "status": "200",
+        "status_code": 200,
+        "classification": "CONFIRMED CANDIDATE",
+        "professional_classification": "Confirmed Login Interface",
+        "confidence": 90,
+        "evidence": "admin login form (password field) at /staff/login/",
+        "title": "Staff Admin Login",
+        "content_type": "",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.46,
+        "discovery_methods": [
+          "homepage_html"
+        ],
+        "discovery_evidence": [
+          "Public homepage link"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/staff/login/",
+            "status": 200,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/private-admin/",
+        "original_url": "http://127.0.0.1:8765/private-admin/",
+        "final_url": "http://127.0.0.1:8765/private-admin/",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.51,
+        "discovery_methods": [
+          "robots_txt"
+        ],
+        "discovery_evidence": [
+          "Public robots.txt disallow rule"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/private-admin/",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/portal/login",
+        "original_url": "http://127.0.0.1:8765/portal/login",
+        "final_url": "http://127.0.0.1:8765/portal/login",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.45,
+        "discovery_methods": [
+          "sitemap_xml"
+        ],
+        "discovery_evidence": [
+          "Public sitemap URL"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/portal/login",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/console/login",
+        "original_url": "http://127.0.0.1:8765/console/login",
+        "final_url": "http://127.0.0.1:8765/console/login",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.21,
+        "discovery_methods": [
+          "public_javascript"
+        ],
+        "discovery_evidence": [
+          "Path referenced by a public JavaScript file"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/console/login",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/wp-admin/",
+        "original_url": "http://127.0.0.1:8765/wp-admin/",
+        "final_url": "http://127.0.0.1:8765/wp-admin/",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 2.72,
+        "discovery_methods": [
+          "cms_profile",
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Common WordPress admin path",
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/wp-admin/",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/wp-login.php",
+        "original_url": "http://127.0.0.1:8765/wp-login.php",
+        "final_url": "http://127.0.0.1:8765/wp-login.php",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 2.95,
+        "discovery_methods": [
+          "cms_profile",
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Common WordPress admin path",
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/wp-login.php",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/admin",
+        "original_url": "http://127.0.0.1:8765/admin",
+        "final_url": "http://127.0.0.1:8765/admin/",
+        "status": "200",
+        "status_code": 200,
+        "classification": "CONFIRMED CANDIDATE",
+        "professional_classification": "Redirected Login Interface",
+        "confidence": 90,
+        "evidence": "known panel fingerprint: WordPress login with a password form (after 1 redirect(s))",
+        "title": "Admin Login",
+        "content_type": "",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 5.83,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [
+          {
+            "platform": "WordPress",
+            "confidence": 80,
+            "evidence": [
+              "wp-content/",
+              "id=\"loginform\"",
+              "wordpress"
+            ]
+          }
+        ],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/admin",
+            "status": 301,
+            "location": "/admin/"
+          },
+          {
+            "url": "http://127.0.0.1:8765/admin/",
+            "status": 200,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/admin.php",
+        "original_url": "http://127.0.0.1:8765/admin.php",
+        "final_url": "http://127.0.0.1:8765/admin.php",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.58,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/admin.php",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/admin/",
+        "original_url": "http://127.0.0.1:8765/admin/",
+        "final_url": "http://127.0.0.1:8765/admin/",
+        "status": "200",
+        "status_code": 200,
+        "classification": "CONFIRMED CANDIDATE",
+        "professional_classification": "Confirmed Login Interface",
+        "confidence": 90,
+        "evidence": "known panel fingerprint: WordPress login with a password form",
+        "title": "Admin Login",
+        "content_type": "",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 4.38,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [
+          {
+            "platform": "WordPress",
+            "confidence": 80,
+            "evidence": [
+              "wp-content/",
+              "id=\"loginform\"",
+              "wordpress"
+            ]
+          }
+        ],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/admin/",
+            "status": 200,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/administrator",
+        "original_url": "http://127.0.0.1:8765/administrator",
+        "final_url": "http://127.0.0.1:8765/administrator",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 2.89,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/administrator",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/administrator/",
+        "original_url": "http://127.0.0.1:8765/administrator/",
+        "final_url": "http://127.0.0.1:8765/administrator/",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.77,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/administrator/",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/login",
+        "original_url": "http://127.0.0.1:8765/login",
+        "final_url": "http://127.0.0.1:8765/login",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.52,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/login",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/login.php",
+        "original_url": "http://127.0.0.1:8765/login.php",
+        "final_url": "http://127.0.0.1:8765/login.php",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.48,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/login.php",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/wp-admin",
+        "original_url": "http://127.0.0.1:8765/wp-admin",
+        "final_url": "http://127.0.0.1:8765/wp-admin",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.13,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/wp-admin",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/cpanel",
+        "original_url": "http://127.0.0.1:8765/cpanel",
+        "final_url": "http://127.0.0.1:8765/cpanel",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 4.06,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/cpanel",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/dashboard",
+        "original_url": "http://127.0.0.1:8765/dashboard",
+        "final_url": "http://127.0.0.1:8765/dashboard",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 2.48,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/dashboard",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/admin/login.php",
+        "original_url": "http://127.0.0.1:8765/admin/login.php",
+        "final_url": "http://127.0.0.1:8765/admin/login.php",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.75,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/admin/login.php",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/manager",
+        "original_url": "http://127.0.0.1:8765/manager",
+        "final_url": "http://127.0.0.1:8765/manager",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.62,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/manager",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/controlpanel",
+        "original_url": "http://127.0.0.1:8765/controlpanel",
+        "final_url": "http://127.0.0.1:8765/controlpanel",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.29,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/controlpanel",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/backend",
+        "original_url": "http://127.0.0.1:8765/backend",
+        "final_url": "http://127.0.0.1:8765/backend",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.32,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/backend",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/user/login",
+        "original_url": "http://127.0.0.1:8765/user/login",
+        "final_url": "http://127.0.0.1:8765/user/login",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.22,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/user/login",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/signin",
+        "original_url": "http://127.0.0.1:8765/signin",
+        "final_url": "http://127.0.0.1:8765/signin",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 2.93,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/signin",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/admin/index.php",
+        "original_url": "http://127.0.0.1:8765/admin/index.php",
+        "final_url": "http://127.0.0.1:8765/admin/index.php",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 3.31,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/admin/index.php",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      },
+      {
+        "path": "/panel",
+        "original_url": "http://127.0.0.1:8765/panel",
+        "final_url": "http://127.0.0.1:8765/panel",
+        "status": "404",
+        "status_code": 404,
+        "classification": "NOT FOUND",
+        "professional_classification": "Not Found",
+        "confidence": 85,
+        "evidence": "HTTP 404",
+        "title": "Error response",
+        "content_type": "text/html;charset=utf-8",
+        "server": "SimpleHTTP/0.6 Python/3.12.3",
+        "response_time_ms": 2.96,
+        "discovery_methods": [
+          "common_path"
+        ],
+        "discovery_evidence": [
+          "Conservative common admin path"
+        ],
+        "cms": [],
+        "redirect_chain": [
+          {
+            "url": "http://127.0.0.1:8765/panel",
+            "status": 404,
+            "location": ""
+          }
+        ],
+        "failed": false,
+        "error": null
+      }
+    ],
+    "admin_discovery": {
+      "status": "completed",
+      "profile": "standard",
+      "cms": [
+        {
+          "platform": "WordPress",
+          "confidence": 80,
+          "evidence": [
+            "wp-content/",
+            "wordpress",
+            "id=\"loginform\""
+          ]
+        }
+      ],
+      "passive": {
+        "candidates": [
+          {
+            "path": "/staff/login/",
+            "url": "http://127.0.0.1:8765/staff/login/",
+            "methods": [
+              "homepage_html"
+            ],
+            "evidence": [
+              "Public homepage link"
+            ]
+          },
+          {
+            "path": "/private-admin/",
+            "url": "http://127.0.0.1:8765/private-admin/",
+            "methods": [
+              "robots_txt"
+            ],
+            "evidence": [
+              "Public robots.txt disallow rule"
+            ]
+          },
+          {
+            "path": "/portal/login",
+            "url": "http://127.0.0.1:8765/portal/login",
+            "methods": [
+              "sitemap_xml"
+            ],
+            "evidence": [
+              "Public sitemap URL"
+            ]
+          },
+          {
+            "path": "/console/login",
+            "url": "http://127.0.0.1:8765/console/login",
+            "methods": [
+              "public_javascript"
+            ],
+            "evidence": [
+              "Path referenced by a public JavaScript file"
+            ]
+          }
+        ],
+        "cms": [
+          {
+            "platform": "WordPress",
+            "confidence": 50,
+            "evidence": [
+              "wp-content/",
+              "wordpress"
+            ]
+          }
+        ],
+        "sources": [
+          {
+            "source": "homepage_html",
+            "url": "http://127.0.0.1:8765/",
+            "status_code": 200,
+            "response_time_ms": 2.1,
+            "error": null
+          },
+          {
+            "source": "robots_txt",
+            "url": "http://127.0.0.1:8765/robots.txt",
+            "status_code": 200,
+            "response_time_ms": 2.03,
+            "error": null
+          },
+          {
+            "source": "sitemap_xml",
+            "url": "http://127.0.0.1:8765/sitemap.xml",
+            "status_code": 200,
+            "response_time_ms": 1.86,
+            "error": null
+          },
+          {
+            "source": "public_javascript",
+            "url": "http://127.0.0.1:8765/app.js",
+            "status_code": 200,
+            "response_time_ms": 1.76,
+            "error": null
+          }
+        ],
+        "errors": [],
+        "warnings": [],
+        "requests_made": 4,
+        "stop_reason": "",
+        "homepage": {
+          "url": "http://127.0.0.1:8765/",
+          "status_code": 200,
+          "title": "Sample",
+          "content_type": ""
+        }
+      },
+      "planned_paths": [
+        {
+          "path": "/staff/login/",
+          "url": "http://127.0.0.1:8765/staff/login/",
+          "methods": [
+            "homepage_html"
+          ],
+          "evidence": [
+            "Public homepage link"
+          ]
+        },
+        {
+          "path": "/private-admin/",
+          "url": "http://127.0.0.1:8765/private-admin/",
+          "methods": [
+            "robots_txt"
+          ],
+          "evidence": [
+            "Public robots.txt disallow rule"
+          ]
+        },
+        {
+          "path": "/portal/login",
+          "url": "http://127.0.0.1:8765/portal/login",
+          "methods": [
+            "sitemap_xml"
+          ],
+          "evidence": [
+            "Public sitemap URL"
+          ]
+        },
+        {
+          "path": "/console/login",
+          "url": "http://127.0.0.1:8765/console/login",
+          "methods": [
+            "public_javascript"
+          ],
+          "evidence": [
+            "Path referenced by a public JavaScript file"
+          ]
+        },
+        {
+          "path": "/wp-admin/",
+          "url": "",
+          "methods": [
+            "cms_profile",
+            "common_path"
+          ],
+          "evidence": [
+            "Common WordPress admin path",
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/wp-login.php",
+          "url": "",
+          "methods": [
+            "cms_profile",
+            "common_path"
+          ],
+          "evidence": [
+            "Common WordPress admin path",
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/admin",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/admin.php",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/admin/",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/administrator",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/administrator/",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/login",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/login.php",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/wp-admin",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/cpanel",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/dashboard",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/admin/login.php",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/manager",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/controlpanel",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/backend",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/user/login",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/signin",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/admin/index.php",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        },
+        {
+          "path": "/panel",
+          "url": "",
+          "methods": [
+            "common_path"
+          ],
+          "evidence": [
+            "Conservative common admin path"
+          ]
+        }
+      ],
+      "planned": 24,
+      "checked": 24,
+      "skipped": 0,
+      "budget_skipped": 0,
+      "stop_reason": "",
+      "concurrency": 2,
+      "delay_seconds": 0.0,
+      "max_total_requests": 60,
+      "passive_requests": 4,
+      "baseline_requests": 4
+    },
+    "coverage_notes": "Passive public-source discovery plus conservative common-path GET checks with soft-404 baseline comparison. JavaScript-rendered panels are reported INCONCLUSIVE. Login forms are identified and reported; no login was attempted and no discovered path is claimed to be vulnerable.",
+    "mode": "both",
+    "authorization_confirmed": true,
+    "availability": {
+      "timestamp": "2026-12-13 11:05:05 UTC",
+      "target_input": "http://127.0.0.1:8765/",
+      "target_url": "http://127.0.0.1:8765/",
+      "normalized_url": "http://127.0.0.1:8765/",
+      "scheme": "http",
+      "host": "127.0.0.1",
+      "port": 8765,
+      "authorization_confirmed": true,
+      "timeouts": {
+        "dns_seconds": 5.0,
+        "tcp_seconds": 5.0,
+        "tls_seconds": 5.0,
+        "http_seconds": 10.0,
+        "retries": 1,
+        "max_redirects": 5
+      },
+      "dns": {
+        "status": "success",
+        "response_time_ms": 0.03,
+        "records": {
+          "A": [
+            "127.0.0.1"
+          ],
+          "AAAA": []
+        },
+        "addresses": [
+          "127.0.0.1"
+        ],
+        "ipv4": [
+          "127.0.0.1"
+        ],
+        "ipv6": [],
+        "error": null,
+        "method": "IP literal"
+      },
+      "connections": [
+        {
+          "address": "127.0.0.1",
+          "family": "IPv4",
+          "port": 8765,
+          "tcp": {
+            "status": "success",
+            "response_time_ms": 0.34,
+            "error": null
+          },
+          "tls": {
+            "status": "not_applicable",
+            "response_time_ms": null,
+            "version": "",
+            "cipher": "",
+            "certificate": {},
+            "error": null
+          }
+        }
+      ],
+      "tcp": {
+        "status": "success",
+        "tested_addresses": [
+          "127.0.0.1"
+        ],
+        "successful_addresses": [
+          "127.0.0.1"
+        ],
+        "ipv4_status": "success",
+        "ipv6_status": "not_available",
+        "error": null
+      },
+      "tls": {
+        "status": "not_applicable",
+        "version": "",
+        "cipher": "",
+        "certificate": {},
+        "error": null
+      },
+      "http": {
+        "status": "success",
+        "status_code": 200,
+        "reason": "OK",
+        "final_url": "http://127.0.0.1:8765/",
+        "response_time_ms": 2.72,
+        "attempts": 1,
+        "redirects": [
+          {
+            "url": "http://127.0.0.1:8765/",
+            "status_code": 200,
+            "response_time_ms": 2.7,
+            "location": ""
+          }
+        ],
+        "headers": {
+          "Server": "SimpleHTTP/0.6 Python/3.12.3",
+          "Content-Type": "text/html",
+          "Content-Length": "153"
+        },
+        "content_type": "text/html",
+        "content_length": 153,
+        "body_bytes_received": 153,
+        "body_truncated": false,
+        "title": "Sample",
+        "classification": {
+          "code": "HTTP_AVAILABLE",
+          "category": "http",
+          "message": "The website returned a successful HTTP response.",
+          "availability": "available",
+          "retryable": false
+        },
+        "error": null
+      },
+      "alternate_scheme": {
+        "status": "not_tested"
+      },
+      "errors": [],
+      "warnings": [],
+      "verdict": "AVAILABLE",
+      "availability": "available",
+      "assessment": "DNS, TCP and HTTP succeeded. The website returned HTTP 200 in 2.72 ms.",
+      "total_time_ms": 3.88
+    }
+  }
+}

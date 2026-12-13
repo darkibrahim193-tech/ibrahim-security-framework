@@ -39,12 +39,13 @@ Website   : https://darkibrahim193-tech.github.io/
 - **Report export** — save any result as JSON, HTML (dark theme), TXT, PDF, SARIF 2.1.0 or an evidence bundle in `~/.isf/reports/` with a timestamped filename; findings carry curated CVSS v3.1 scores and CWE mappings, evidence is redacted and SHA-256 indexed (see `docs/professional-reporting.md`)
 - **Plugin auto-discovery** — drop a module into `isf/plugins/` and it appears in the menu automatically
 - **Upgraded tools** — security header grading (A–F), full DNS + SPF/DMARC, crt.sh subdomains with wildcard detection, port scan with banner grabbing and progress bar, soft-404 filtering for the admin finder, `phonenumbers`-based phone info
+- **Option 17 professional upgrade** — Website Availability & Connectivity Analyzer (DNS IPv4/IPv6, TCP, verified TLS/certificate, HTTP status/headers/content type, redirect chain, alternate HTTP/HTTPS scheme and detailed error classification) integrated with passive-first Admin Panel Discovery (homepage links/forms, robots.txt, sitemap.xml, referenced JavaScript, CMS detection for WordPress/Joomla/Drupal/Magento/Laravel/Django/cPanel/Plesk, conservative common paths, confidence and professional classifications). See `docs/option17-availability-admin-discovery.md`.
 - **New tools** — Hash Identifier, JWT Decoder, WHOIS, Technology Detector, CORS Checker, Open Redirect Checker
 - **Android Security & Malware Intelligence (v7.8.0)** — 7 new defensive tools: RAT Detection, APK Analysis, Network Threat Monitor, C2 IOC Intelligence, Device Security Audit, Forensic Log Analysis and Malware Sample Quarantine (see below)
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, the connection is pinned to the validated IP address (Host header, TLS SNI and certificate check keep the original hostname), redirects are re-validated and re-pinned hop by hop, and responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 1530 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 1591 automated tests (pytest) + GitHub Actions CI
 - **Quality Assurance (Phase 6)** — offline device self-check (`isf --self-check`: Python, dependencies, terminal, core modules, 60 tools, report rendering, SSRF/scope guards; one command on NetHunter/ARM64, no network), DNS-layer scope enforcement (subdomain/DNS names outside the declared scope are refused before the resolver is touched), full framework security audit fixes, CI matrix Python 3.9-3.13 with lint and tag ZIP packaging. See `docs/quality-assurance.md`.
 - **Framework Engine (Phase 5)** — scan profiles (`--profile quick|standard|deep`, custom `--profile-file` JSON), scope manager enforced at the fetch layer (`--scope-host`/`--scope-path`/`--scope-exclude-path`/`--scope-file`, request budget + rate limit; out-of-scope and redirect-leaving-scope refused before any network contact), local automation API (`--api`, 127.0.0.1 by default, token required on every endpoint), and local plugin management (`--plugin-list/info/enable/disable/run`, manifest + SHA-256, disabled plugins never imported, example plugin included disabled). See `docs/framework-engine.md`.
 - **Professional Reporting (Phase 4)** — one scan exports JSON/HTML/TXT/PDF/SARIF + evidence bundle from the same finding list; curated CVSS v3.1 + CWE per finding type, SARIF rules/results for CI, stdlib-only PDF with executive summary, redacted SHA-256 evidence index. See `docs/professional-reporting.md`.
@@ -54,7 +55,7 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What's new in v8.0.0
 
-**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1530 automated tests. ISF stays completely free through v8.0.8 under the DARK IBRAHIM Free Use License.
+**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1591 automated tests. ISF stays completely free through v8.0.8 under the DARK IBRAHIM Free Use License.
 
 - **Advanced Information Gathering (tools 52-60)** — SpiderFoot Integration, Subdomain Discovery, DNS Enumeration, WHOIS / IP / Email Intelligence, SSL Certificate Discovery, OSINT Report Generator and JSON/HTML Export.
 - **Advanced Web Security pack v2.0.2 (tools 42-51)** — SQLi, XSS, CSRF, IDOR/BOLA, SSRF, SSTI, Path Traversal, Smuggling Config, Misconfig and API Security analyzers. Detection only, authorization-gated.
@@ -133,7 +134,7 @@ Tools are numbered 01-60 in menu order, sequentially by category: Network Scanne
 | 14 | Image EXIF Analyzer | OSINT | EXIF/GPS metadata from a local image, privacy risk score (no upload) |
 | 15 | Instagram & Username OSINT | OSINT | Username check on public profiles, no login (blocked = reported) |
 | 16 | URL Scanner | Web Utilities | Up/down, status code, response time, server header |
-| 17 | Admin Panel Finder | Web Utilities | Common admin paths with soft-404 filtering |
+| 17 | Availability + Admin Finder | Web Utilities | DNS/TCP/TLS/HTTP availability diagnosis plus passive-first admin panel discovery, CMS detection and soft-404 filtering |
 | 18 | Subdomain Finder | Web Utilities | crt.sh + wordlist (+ custom wordlist), wildcard detection |
 | 19 | SSL Certificate Info | Web Utilities | Professional TLS & SSL analyzer: certificate validation, per-protocol handshake testing (SSLv2-TLS 1.3), cipher and chain analysis |
 | 20 | Technology Detector | Web Utilities | Evidence-based detection: category, CONFIRMED/POSSIBLE status, confidence, version and exact evidence per technology |
@@ -640,7 +641,7 @@ ISF-v8.0.0/
 │   │   ├── web_security_tools.py # Advanced Web Security tools 42-51
 │   │   └── info_gathering.py # Advanced Information Gathering tools 52-60
 │   └── web_security/       # Advanced Web Security pack engine + lab
-├── tests/                  # pytest test suite (1530 tests)
+├── tests/                  # pytest test suite (1591 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -670,7 +671,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-1530 automated tests — the suite runs fully offline, no network access needed.
+1591 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 

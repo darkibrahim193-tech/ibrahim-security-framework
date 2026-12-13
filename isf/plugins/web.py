@@ -1,4 +1,5 @@
-"""ISF web plugins: URL scanner, admin finder, subdomain finder, SSL info.
+"""ISF web plugins: URL scanner, Option 17 availability/admin discovery,
+subdomain finder and SSL info.
 
 Pure helpers: ``is_soft_404`` (soft-404 comparison for the admin
 finder), ``is_wildcard_ip`` (wildcard-DNS check for the subdomain
@@ -36,8 +37,24 @@ try:
 except ImportError:  # dnspython is optional at runtime
     dns = None
 
+from isf.core.admin_discovery import (
+    STANDARD_ADMIN_PATHS,
+    AdminDiscoveryOptions,
+    build_candidate_paths,
+    detect_cms,
+    merge_cms,
+    passive_discovery,
+    professional_classification,
+)
 from isf.core.dns_engine import query_dns as _query_dns
 from isf.core.report import ToolResult, make_finding
+from isf.core.website_availability import (
+    AvailabilityOptions,
+    analyze_website_availability,
+    availability_rows,
+    classify_network_error,
+    normalize_availability_target,
+)
 from isf.core.utils import (
     escape_markup,
     MAX_REDIRECTS,
@@ -57,12 +74,7 @@ from isf.plugins import Plugin, ToolContext
 #: Maximum words accepted from a custom subdomain wordlist.
 MAX_WORDLIST_WORDS = 10_000
 
-ADMIN_PATHS = [
-    "/admin", "/admin.php", "/admin/", "/administrator", "/administrator/",
-    "/login", "/login.php", "/wp-admin", "/wp-admin/", "/wp-login.php",
-    "/cpanel", "/dashboard", "/admin/login.php", "/manager", "/controlpanel",
-    "/backend", "/user/login", "/signin", "/admin/index.php", "/panel",
-]
+ADMIN_PATHS = list(STANDARD_ADMIN_PATHS)
 
 SUBDOMAIN_WORDS = [
     "www", "mail", "ftp", "api", "blog", "dev", "test", "admin", "shop",
@@ -186,25 +198,33 @@ _LOGIN_PATH_MARKERS = ("login", "signin", "sign-in", "sign_in", "logon", "auth",
 #: Path/title words that mark an administrative (not generic) login.
 _ADMIN_CONTEXT_MARKERS = (
     "admin", "administrator", "wp-admin", "cpanel", "dashboard",
-    "backend", "manager", "controlpanel", "control-panel", "phpmyadmin",
-    "plesk", "webmin", "adminer",
+    "backend", "manager", "management", "controlpanel", "control-panel",
+    "phpmyadmin", "plesk", "webmin", "adminer", "console", "portal",
+    "django administration", "filament",
 )
 
 #: Known panel fingerprints: (name, markers searched in title + body).
 #: A marker must appear in the page itself — the probed path alone is
 #: never evidence.
 _PANEL_FINGERPRINTS = (
-    ("WordPress login", ("wp-login.php", "wordpress")),
-    ("cPanel", ("cpanel",)),
+    ("WordPress login", ("wp-login.php", "wordpress", "wp-content/")),
+    ("Joomla administrator", ("joomla", "com_users", "form-login")),
+    ("Drupal login", ("drupal", "user-login-form", "/sites/default/")),
+    ("Magento admin", ("magento", "customer/account/login", "form_key")),
+    ("Laravel/Filament login", ("filament", "livewire", "laravel")),
+    ("Django admin", ("django administration", "/static/admin/",
+                      "csrfmiddlewaretoken")),
+    ("cPanel", ("cpanel", "/cpsess")),
+    ("Plesk", ("plesk", "login_up.php")),
     ("phpMyAdmin", ("phpmyadmin",)),
-    ("Plesk", ("plesk",)),
     ("Webmin", ("webmin",)),
     ("Adminer", ("adminer",)),
-    ("Joomla administrator", ("joomla",)),
 )
 
 _PASSWORD_INPUT_RE = re.compile(
-    r"<input[^>]*\btype\s*=\s*[\"']?password\b", re.IGNORECASE)
+    r"<input[^>]*(?:\btype\s*=\s*[\"']?password\b|"
+    r"\bautocomplete\s*=\s*[\"']?(?:current-password|new-password)\b)",
+    re.IGNORECASE)
 _FORM_RE = re.compile(r"<form\b[^>]*>", re.IGNORECASE)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _SCRIPT_STYLE_RE = re.compile(
@@ -463,6 +483,24 @@ def _classify_final_response(
         return "ACCESS RESTRICTED", evidence
     if status in (404, 410):
         return "NOT FOUND", "HTTP {}".format(status)
+    if status in (405, 406, 409, 411, 413, 414, 415, 422):
+        return (
+            "INCONCLUSIVE",
+            "HTTP {} - the server responded, but this status does not "
+            "identify an admin interface".format(status),
+        )
+    if 300 <= status <= 399:
+        return (
+            "REDIRECT",
+            "HTTP {} redirect response without a followed login "
+            "destination".format(status),
+        )
+    if 200 <= status <= 299 and status != 200:
+        return (
+            "UNVERIFIED",
+            "HTTP {} differs from the baseline but is not evidence of "
+            "an admin login interface".format(status),
+        )
     if status == 200:
         if match_kind == "ratio":
             return "SOFT-404", match_evidence
@@ -490,347 +528,1225 @@ def _classify_final_response(
     return "INCONCLUSIVE", "HTTP {} - unexpected status".format(status)
 
 
-def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
-    """[17] Find admin panels with evidence-based classification.
+def _option_value(ctx: ToolContext, *keys, default=None):
+    for key in keys:
+        if key in ctx.options and ctx.options.get(key) is not None:
+            return ctx.options.get(key)
+        if key in ctx.config and ctx.config.get(key) is not None:
+            return ctx.config.get(key)
+    return default
 
-    Baselines come from several random impossible paths; every probe
-    is compared with them by content similarity and title. A redirect
-    is never a confirmed panel: the chain is tracked hop by hop on the
-    authorized host only, the final URL is reported, and CONFIRMED
-    requires evidence (login form / panel fingerprint). If most paths
-    return identical content the site is catch-all and the result is
-    reported as unreliable instead of confirmed.
+
+def _option_float(ctx: ToolContext, keys, default: float) -> float:
+    value = _option_value(ctx, *keys, default=default)
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _option_int(ctx: ToolContext, keys, default: int) -> int:
+    value = _option_value(ctx, *keys, default=default)
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _option_bool(ctx: ToolContext, keys, default: bool) -> bool:
+    value = _option_value(ctx, *keys, default=default)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y", "on")
+    return bool(value)
+
+
+def _option17_mode(ctx: ToolContext) -> tuple[str, bool]:
+    """Return ``(mode, explicit)`` for Option 17.
+
+    Menu and CLI runs default to the combined analyzer.  A direct
+    non-interactive call to the historical ``run_admin_finder`` API
+    with no mode option keeps the old admin-only behaviour, preserving
+    backward compatibility for existing callers and tests.
+    """
+    raw = _option_value(ctx, "option17_mode", "availability_mode")
+    if raw is None:
+        mode_value = _option_value(ctx, "mode")
+        if str(mode_value or "").strip().lower() in (
+            "both", "availability", "admin", "combined",
+            "availability-only", "admin-only",
+        ):
+            raw = mode_value
+    if raw is not None:
+        normalized = str(raw).strip().lower().replace("_", "-")
+        aliases = {
+            "1": "both",
+            "both": "both",
+            "combined": "both",
+            "availability+admin": "both",
+            "2": "availability",
+            "availability": "availability",
+            "availability-only": "availability",
+            "3": "admin",
+            "admin": "admin",
+            "admin-only": "admin",
+            "admin-finder": "admin",
+        }
+        return aliases.get(normalized, "both"), True
+    if ctx.interactive:
+        answer = ctx.ask(
+            "\n[?] Option 17 mode:\n"
+            "    1 = Website Availability + Admin Panel Discovery (default)\n"
+            "    2 = Website Availability only\n"
+            "    3 = Admin Panel Discovery only\n"
+            "[?] Choose 1/2/3: ",
+            key="option17_mode",
+            default="1",
+        )
+        return {"1": "both", "2": "availability", "3": "admin"}.get(
+            str(answer).strip(), "both"
+        ), True
+    return "admin", False
+
+
+def _availability_options(ctx: ToolContext) -> AvailabilityOptions:
+    return AvailabilityOptions(
+        dns_timeout=_option_float(
+            ctx, ("dns_timeout",), min(5.0, float(ctx.timeout))
+        ),
+        tcp_timeout=_option_float(
+            ctx, ("tcp_timeout", "connect_timeout"), min(5.0, float(ctx.timeout))
+        ),
+        tls_timeout=_option_float(
+            ctx, ("tls_timeout",), min(5.0, float(ctx.timeout))
+        ),
+        http_timeout=_option_float(
+            ctx, ("http_timeout", "read_timeout"), float(ctx.timeout)
+        ),
+        retries=_option_int(ctx, ("availability_retries",), 1),
+        max_redirects=_option_int(
+            ctx, ("availability_max_redirects", "max_redirects"), MAX_REDIRECTS
+        ),
+        allow_private=bool(ctx.options.get("allow_private", False)),
+        check_alternate_scheme=_option_bool(
+            ctx, ("check_alternate_scheme",), True
+        ),
+    )
+
+
+def _admin_discovery_options(
+    ctx: ToolContext, explicit_mode: bool
+) -> AdminDiscoveryOptions:
+    raw_custom = _option_value(ctx, "admin_paths", "admin_path", default=())
+    if isinstance(raw_custom, str):
+        custom_paths = tuple(
+            part.strip() for part in raw_custom.split(",") if part.strip()
+        )
+    elif isinstance(raw_custom, (list, tuple)):
+        custom_paths = tuple(str(part) for part in raw_custom)
+    else:
+        custom_paths = ()
+    default_delay = 0.05 if explicit_mode or ctx.interactive else 0.0
+    return AdminDiscoveryOptions(
+        profile=str(_option_value(ctx, "admin_profile", default="standard")),
+        max_passive_requests=_option_int(
+            ctx, ("admin_max_passive_requests",), 12
+        ),
+        max_active_paths=_option_int(ctx, ("admin_max_paths",), 40),
+        max_total_requests=_option_int(
+            ctx, ("admin_max_total_requests", "max_requests"), 60
+        ),
+        max_js_files=_option_int(ctx, ("admin_max_js_files",), 5),
+        max_sitemaps=_option_int(ctx, ("admin_max_sitemaps",), 3),
+        concurrency=_option_int(ctx, ("admin_threads",), 2),
+        delay_seconds=_option_float(
+            ctx, ("admin_delay", "delay"), default_delay
+        ),
+        base_path=str(_option_value(ctx, "admin_base_path", default="") or ""),
+        custom_paths=custom_paths,
+    ).normalized()
+
+
+def _print_availability(ctx: ToolContext, report: dict) -> None:
+    dns = report.get("dns") or {}
+    tcp = report.get("tcp") or {}
+    tls = report.get("tls") or {}
+    http = report.get("http") or {}
+    certificate = tls.get("certificate") or {}
+
+    def marker(status: str) -> str:
+        if status in ("success", "available"):
+            return "[green][+] SUCCESS[/green]"
+        if status in ("responding", "not_applicable", "not_tested"):
+            return "[yellow][!] WARNING[/yellow]" if status == "responding" else "[cyan][*] INFO[/cyan]"
+        return "[red][-] FAILED[/red]"
+
+    ctx.console.print(
+        "[cyan][*] Website Availability & Connectivity Analyzer[/cyan]"
+    )
+    ctx.console.print(
+        "[cyan][*] INFO[/cyan] Target: {}".format(
+            escape_markup(report.get("target_url") or "-")
+        )
+    )
+    ctx.console.print(
+        "{} DNS: {} | IPv4: {} | IPv6: {}".format(
+            marker(str(dns.get("status"))),
+            escape_markup(dns.get("status")),
+            escape_markup(", ".join(dns.get("ipv4") or []) or "none"),
+            escape_markup(", ".join(dns.get("ipv6") or []) or "none"),
+        )
+    )
+    ctx.console.print(
+        "{} TCP: {} | IPv4: {} | IPv6: {}".format(
+            marker(str(tcp.get("status"))),
+            escape_markup(tcp.get("status")),
+            escape_markup(tcp.get("ipv4_status") or "not tested"),
+            escape_markup(tcp.get("ipv6_status") or "not tested"),
+        )
+    )
+    tls_detail = tls.get("version") or ""
+    if certificate.get("expires_at"):
+        tls_detail = "{} | certificate expires {}".format(
+            tls_detail, certificate["expires_at"]
+        ).strip(" |")
+    ctx.console.print(
+        "{} SSL/TLS: {}{}".format(
+            marker(str(tls.get("status"))),
+            escape_markup(tls.get("status")),
+            " | " + escape_markup(tls_detail) if tls_detail else "",
+        )
+    )
+    ctx.console.print(
+        "{} HTTP: {} | {} ms | {}".format(
+            marker(str(http.get("status"))),
+            escape_markup(http.get("status_code") or "no response"),
+            escape_markup(http.get("response_time_ms") or "-"),
+            escape_markup(http.get("content_type") or "content type not disclosed"),
+        )
+    )
+    ctx.console.print(
+        "[cyan][*] INFO[/cyan] Final verdict: {}".format(
+            escape_markup(report.get("verdict") or "INCONCLUSIVE")
+        )
+    )
+
+
+def _availability_findings(report: dict) -> list[dict]:
+    findings = []
+    for error in report.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        findings.append(
+            make_finding(
+                "Website availability: {}".format(
+                    str(error.get("code") or "diagnostic").replace("_", " ")
+                ),
+                severity="low",
+                confidence=90,
+                evidence=str(error.get("message") or ""),
+                remediation=(
+                    "Review the DNS, TCP, TLS and HTTP stage results in "
+                    "the report before treating the website as down."
+                ),
+                status="informational",
+                error_code=error.get("code"),
+                category=error.get("category"),
+            )
+        )
+    for warning in report.get("warnings") or []:
+        findings.append(
+            make_finding(
+                "Website availability warning",
+                severity="low",
+                confidence=80,
+                evidence=str(warning),
+                remediation="Review the warning and schedule maintenance if needed.",
+                status="informational",
+            )
+        )
+    return findings
+
+
+def _option17_result(
+    *,
+    mode: str,
+    base_url: str,
+    availability: Optional[dict],
+    admin_rows: list[dict],
+    admin_summary: str,
+    admin_extra: dict,
+    admin_findings: list[dict],
+) -> ToolResult:
+    rows: list[dict] = []
+    if availability:
+        rows.extend(availability_rows(availability))
+    rows.append(
+        {"label": "Authorization", "value": "Confirmed by the user"}
+    )
+    rows.extend(admin_rows)
+    if mode == "availability":
+        title = "Website Availability & Connectivity Analyzer"
+        summary = str((availability or {}).get("assessment") or admin_summary)
+    elif mode == "both":
+        title = "Website Availability + Admin Panel Discovery"
+        summary = "Availability: {}. {}".format(
+            (availability or {}).get("verdict") or "INCONCLUSIVE",
+            admin_summary,
+        )
+    else:
+        title = "Admin Panel Finder"
+        summary = admin_summary
+    extra = dict(admin_extra)
+    extra.update(
+        {
+            "mode": mode,
+            "authorization_confirmed": True,
+            "availability": availability,
+        }
+    )
+    findings = []
+    if availability:
+        findings.extend(_availability_findings(availability))
+    findings.extend(admin_findings)
+    return ToolResult(
+        "admin-finder", title, base_url, rows, summary, extra,
+        findings=findings,
+    )
+
+
+def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
+    """[17] Website availability plus evidence-based admin discovery.
+
+    Menu/CLI mode runs the DNS -> TCP -> TLS -> HTTP availability
+    analyzer first, then passive public-source discovery (homepage,
+    robots.txt, sitemap.xml and referenced JavaScript), then a
+    conservative common-path check.  A bare HTTP 200 is never treated
+    as proof of an admin panel.  Direct historical calls with no mode
+    option keep admin-only behaviour for backward compatibility.
     """
     raw = ctx.target or ctx.ask("\n[?] Enter target site URL: ", key="target")
-    base_url = _clean_base_url(raw or "")
-    if not base_url:
-        ctx.console.print("[red][!] No valid URL entered.[/red]")
+    normalized_target, target_error = normalize_availability_target(raw or "")
+    if target_error or not normalized_target:
+        message = (
+            target_error.get("message") if target_error else "No valid URL entered."
+        )
+        ctx.console.print(
+            "[red][-] FAILED[/red] {}".format(escape_markup(message))
+        )
         return None
+    base_url = _clean_base_url(normalized_target)
+    if not base_url:
+        ctx.console.print("[red][-] FAILED[/red] No valid URL entered.")
+        return None
+
+    mode, explicit_mode = _option17_mode(ctx)
     if not ctx.require_authorization(base_url):
         return None
-    session = get_session(timeout=ctx.timeout, retries=1)
+
     allow_private = bool(ctx.options.get("allow_private", False))
     probe_timeout = max(1, min(ctx.timeout, 15))
-
-    baselines: list[dict] = []
-    baseline_failures = 0
-    for _ in range(ADMIN_BASELINE_COUNT):
-        random_path = "/zx9q-" + secrets.token_hex(4)
-        try:
-            response = safe_fetch(
-                session, base_url + random_path, timeout=probe_timeout,
-                allow_private=allow_private, follow_redirects=False,
+    session = get_session(timeout=ctx.timeout, retries=0)
+    availability: Optional[dict] = None
+    try:
+        if mode in ("both", "availability"):
+            availability = analyze_website_availability(
+                normalized_target,
+                session=session,
+                options=_availability_options(ctx),
+                fetcher=safe_fetch,
             )
-        except SSRFBlockedError as exc:
-            ctx.console.print("[red][!] {}[/red]".format(escape_markup(describe_fetch_error(exc))))
-            return None
-        except requests.RequestException:
-            baseline_failures += 1
-            continue
-        baselines.append(_make_baseline(
-            random_path, response.status_code, response.content or b""))
-    if not baselines:
-        ctx.console.print("[red][!] Could not reach the target site.[/red]")
-        return None
-    baseline_info = (baselines[0]["status"], baselines[0]["length"],
-                     _fingerprint(b""))
-    ctx.console.print(
-        "[cyan][*] Baselines: {} random path(s), statuses {}. "
-        "Probing {} paths ...[/cyan]".format(
-            len(baselines),
-            ", ".join(str(b["status"]) for b in baselines),
-            len(ADMIN_PATHS))
-    )
+            _print_availability(ctx, availability)
+            if mode == "availability":
+                return _option17_result(
+                    mode=mode,
+                    base_url=base_url,
+                    availability=availability,
+                    admin_rows=[
+                        {
+                            "label": "Admin discovery",
+                            "value": "Not run (availability-only mode)",
+                        }
+                    ],
+                    admin_summary="Admin discovery was not run.",
+                    admin_extra={
+                        "found": 0,
+                        "checked": 0,
+                        "skipped": 0,
+                        "admin_discovery": {"status": "not_run"},
+                    },
+                    admin_findings=[],
+                )
 
-    def _probe(path: str) -> dict:
-        """Probe one admin path, tracking the full redirect chain."""
-        original_url = base_url + path
-        chain: list[dict] = []
-        visited = {original_url}
-        current_url = original_url
-        result = {
-            "path": path,
-            "original_url": original_url,
-            "final_url": original_url,
-            "status": "",
-            "classification": "INCONCLUSIVE",
-            "evidence": "",
-            "chain": chain,
-            "failed": False,
-            "_content_key": "",
+            http = availability.get("http") or {}
+            http_error = http.get("error") or {}
+            availability_state = str(availability.get("availability") or "")
+            skip_admin_reason = ""
+            if availability_state in (
+                "invalid", "blocked", "unreachable_dns", "unreachable_tcp",
+                "unreachable_tls",
+            ):
+                skip_admin_reason = (
+                    "Admin discovery was skipped because the availability "
+                    "diagnosis stopped at the {} stage.".format(
+                        availability_state.replace("unreachable_", "").upper()
+                    )
+                )
+            elif http_error.get("code") in (
+                "HTTP_429_RATE_LIMITED", "REDIRECT_LOOP",
+                "TOO_MANY_REDIRECTS", "PROXY_ERROR",
+                "DNS_RESOLUTION_FAILED", "TLS_CERTIFICATE_VERIFICATION_FAILED",
+                "TLS_HANDSHAKE_FAILED", "CONNECTION_REFUSED",
+                "CONNECTION_RESET", "NETWORK_UNREACHABLE",
+                "TCP_CONNECTION_TIMEOUT", "HTTP_TIMEOUT",
+            ):
+                skip_admin_reason = (
+                    "Admin discovery was skipped to respect the diagnosed "
+                    "condition: {}".format(http_error.get("message"))
+                )
+            if skip_admin_reason:
+                ctx.console.print(
+                    "[yellow][!] WARNING[/yellow] {}".format(
+                        escape_markup(skip_admin_reason)
+                    )
+                )
+                return _option17_result(
+                    mode=mode,
+                    base_url=base_url,
+                    availability=availability,
+                    admin_rows=[
+                        {"label": "Admin discovery", "value": skip_admin_reason}
+                    ],
+                    admin_summary=skip_admin_reason,
+                    admin_extra={
+                        "found": 0,
+                        "checked": 0,
+                        "skipped": 0,
+                        "admin_discovery": {
+                            "status": "skipped",
+                            "stop_reason": skip_admin_reason,
+                        },
+                    },
+                    admin_findings=[],
+                )
+
+        admin_options = _admin_discovery_options(ctx, explicit_mode)
+        passive = {
+            "candidates": [],
+            "cms": [],
+            "sources": [],
+            "errors": [],
+            "warnings": [],
+            "requests_made": 0,
+            "stop_reason": "",
+            "homepage": {},
         }
-        for _hop in range(MAX_REDIRECTS + 1):
+        if _option_bool(ctx, ("passive_discovery",), True):
+            passive = passive_discovery(
+                session,
+                base_url,
+                fetcher=safe_fetch,
+                timeout=probe_timeout,
+                allow_private=allow_private,
+                options=admin_options,
+            )
+        cms = merge_cms(passive.get("cms") or [])
+        candidates = build_candidate_paths(
+            passive.get("candidates") or [], cms, admin_options
+        )
+        planned_count = len(candidates)
+        budget_for_active = (
+            admin_options.max_total_requests
+            - int(passive.get("requests_made") or 0)
+            - ADMIN_BASELINE_COUNT
+        )
+        budget_skipped = 0
+        if budget_for_active < len(candidates):
+            budget_skipped = len(candidates) - max(0, budget_for_active)
+            candidates = candidates[: max(0, budget_for_active)]
+
+        cms_text = ", ".join(
+            "{} ({}%)".format(item["platform"], item["confidence"])
+            for item in cms
+        ) or "Not identified"
+        ctx.console.print(
+            "[cyan][*] INFO[/cyan] Admin discovery: CMS {}; "
+            "{} passive candidate(s); {} path(s) planned.".format(
+                escape_markup(cms_text),
+                len(passive.get("candidates") or []),
+                len(candidates),
+            )
+        )
+
+        def skipped_result(reason: str, baseline_errors=None) -> ToolResult:
+            rows = [
+                {"label": "CMS identification", "value": cms_text},
+                {
+                    "label": "Passive discovery",
+                    "value": "{} request(s), {} candidate(s)".format(
+                        passive.get("requests_made") or 0,
+                        len(passive.get("candidates") or []),
+                    ),
+                },
+                {"label": "Admin discovery", "value": reason},
+            ]
+            for error in baseline_errors or []:
+                rows.append(
+                    {
+                        "label": "Baseline error",
+                        "value": "{}: {}".format(
+                            error.get("code"), error.get("message")
+                        ),
+                    }
+                )
+            return _option17_result(
+                mode=mode,
+                base_url=base_url,
+                availability=availability,
+                admin_rows=rows,
+                admin_summary=reason,
+                admin_extra={
+                    "found": 0,
+                    "checked": 0,
+                    "confirmed": 0,
+                    "login": 0,
+                    "restricted": 0,
+                    "unverified": 0,
+                    "catch_all": 0,
+                    "catch_all_detected": False,
+                    "waf_blocked": False,
+                    "inconclusive_scan": True,
+                    "redirects": 0,
+                    "soft_404": 0,
+                    "not_found": 0,
+                    "rate_limited": 0,
+                    "server_error": 0,
+                    "inconclusive": 0,
+                    "failed": 0,
+                    "skipped": planned_count,
+                    "unique_login_destinations": 0,
+                    "login_destination_groups": {},
+                    "baselines": [],
+                    "baseline_failures": len(baseline_errors or []),
+                    "baseline_errors": baseline_errors or [],
+                    "findings": [],
+                    "admin_discovery": {
+                        "status": "skipped",
+                        "profile": admin_options.profile,
+                        "cms": cms,
+                        "passive": passive,
+                        "planned_paths": candidates,
+                        "planned": planned_count,
+                        "checked": 0,
+                        "skipped": planned_count,
+                        "budget_skipped": budget_skipped,
+                        "stop_reason": reason,
+                        "concurrency": admin_options.concurrency,
+                        "delay_seconds": admin_options.delay_seconds,
+                        "max_total_requests": admin_options.max_total_requests,
+                    },
+                },
+                admin_findings=[],
+            )
+
+        if passive.get("stop_reason"):
+            return skipped_result(str(passive["stop_reason"]))
+        if not candidates:
+            return skipped_result(
+                "Admin discovery was skipped because the configured "
+                "request budget left no active path checks."
+            )
+
+        baselines: list[dict] = []
+        baseline_errors: list[dict] = []
+        baseline_ssrf = False
+        for _ in range(ADMIN_BASELINE_COUNT):
+            random_path = "/zx9q-" + secrets.token_hex(4)
+            started = time.perf_counter()
             try:
                 response = safe_fetch(
-                    session, current_url, timeout=probe_timeout,
-                    allow_private=allow_private, follow_redirects=False,
+                    session,
+                    base_url + random_path,
+                    timeout=probe_timeout,
+                    allow_private=allow_private,
+                    follow_redirects=False,
                 )
-            except (SSRFBlockedError, requests.RequestException) as exc:
-                result["failed"] = True
-                result["evidence"] = "request failed or was blocked ({})".format(
-                    type(exc).__name__)
-                result["final_url"] = current_url
-                return result
-            status = response.status_code
+            except SSRFBlockedError as exc:
+                baseline_ssrf = True
+                baseline_errors.append(classify_network_error(exc, "http"))
+                continue
+            except requests.RequestException as exc:
+                baseline_errors.append(classify_network_error(exc, "http"))
+                continue
             body = response.content or b""
-            headers = dict(response.headers or {})
-            location = headers.get("Location") or headers.get("location")
-            chain.append({"url": current_url, "status": status,
-                          "location": location or ""})
-            result["status"] = str(status)
-            result["final_url"] = current_url
-            if status not in REDIRECT_STATUSES:
-                classification, evidence = _classify_final_response(
-                    status, len(body), _fingerprint(body), body,
-                    urlparse(current_url).path or "/", baseline_info,
-                    headers=headers, baselines=baselines)
-                if len(chain) > 1:
-                    evidence = "{} (after {} redirect(s))".format(
-                        evidence, len(chain) - 1)
-                result["classification"] = classification
-                result["evidence"] = evidence
-                if status == 200:
-                    text = _normalize_text(
-                        _extract_text(body), urlparse(current_url).path or "")
-                    result["_content_key"] = "{}|{}|{}".format(
-                        status, _extract_title(body).lower(),
-                        _fingerprint(text.encode("utf-8")))
-                return result
-            kind, resolved = _redirect_destination_kind(
-                base_url, location, current_url=current_url)
-            if kind == "missing":
-                result["evidence"] = "redirect with no usable Location header"
-                return result
-            result["final_url"] = resolved
-            if kind == "external":
-                result["classification"] = "REDIRECT"
-                result["evidence"] = (
-                    "redirects outside the target host to {} "
-                    "(not followed, unverified)".format(resolved))
-                return result
-            if kind == "homepage":
-                result["classification"] = "REDIRECT"
-                result["evidence"] = "redirects to the homepage {}".format(resolved)
-                return result
-            if resolved in visited:
-                result["evidence"] = (
-                    "redirect loop detected ({} already visited)".format(resolved))
-                return result
-            visited.add(resolved)
-            current_url = resolved
-        result["evidence"] = "redirect chain longer than {} hops".format(MAX_REDIRECTS)
-        return result
+            baseline = _make_baseline(
+                random_path, response.status_code, body
+            )
+            baseline.update(
+                {
+                    "body_hash": _fingerprint(body),
+                    "content_type": str(
+                        response.headers.get("Content-Type") or ""
+                    ),
+                    "server": str(response.headers.get("Server") or ""),
+                    "response_time_ms": round(
+                        (time.perf_counter() - started) * 1000, 2
+                    ),
+                }
+            )
+            baselines.append(baseline)
+            if response.status_code == 429:
+                return skipped_result(
+                    "HTTP 429 rate limit received while building the "
+                    "baseline; active admin path checks were stopped.",
+                    baseline_errors,
+                )
+        if not baselines:
+            if baseline_ssrf and mode == "admin" and not explicit_mode:
+                # Historical direct-call contract: an SSRF-blocked
+                # admin-only run returns None.
+                first = baseline_errors[0] if baseline_errors else {}
+                ctx.console.print(
+                    "[red][-] FAILED[/red] {}".format(
+                        escape_markup(first.get("message") or "Blocked.")
+                    )
+                )
+                return None
+            detail = "; ".join(
+                "{}: {}".format(error.get("code"), error.get("message"))
+                for error in baseline_errors
+            ) or "No baseline response was received."
+            return skipped_result(
+                "Admin discovery could not build a baseline. " + detail,
+                baseline_errors,
+            )
 
-    results: list[dict] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for item in pool.map(_probe, ADMIN_PATHS):
-            results.append(item)
-    checked = len(results)
+        baseline_info = (
+            baselines[0]["status"],
+            baselines[0]["length"],
+            baselines[0].get("body_hash") or _fingerprint(b""),
+        )
+        ctx.console.print(
+            "[cyan][*] INFO[/cyan] Baselines: {} random path(s), "
+            "statuses {}. Probing {} path(s) with concurrency {} ...".format(
+                len(baselines),
+                ", ".join(str(item["status"]) for item in baselines),
+                len(candidates),
+                admin_options.concurrency,
+            )
+        )
 
-    # Catch-all detection: most paths returning identical HTTP 200
-    # content means the site answers everything the same way, so no
-    # individual path can be trusted as a panel.
-    catch_all = False
-    content_groups: dict[str, list[dict]] = {}
-    for item in results:
-        if item["_content_key"]:
-            content_groups.setdefault(item["_content_key"], []).append(item)
-    if content_groups:
-        largest = max(content_groups.values(), key=len)
-        if checked and len(largest) / checked >= ADMIN_CATCH_ALL_RATIO:
-            catch_all = True
-            for item in largest:
-                if item["classification"] in (
+        def _probe(candidate: dict) -> dict:
+            path = str(candidate.get("path") or "/")
+            original_url = base_url + path
+            chain: list[dict] = []
+            visited = {original_url}
+            current_url = original_url
+            result = {
+                "path": path,
+                "original_url": original_url,
+                "final_url": original_url,
+                "status": "",
+                "status_code": None,
+                "classification": "INCONCLUSIVE",
+                "professional_classification": "Inconclusive",
+                "confidence": 30,
+                "evidence": "",
+                "chain": chain,
+                "redirect_chain": chain,
+                "failed": False,
+                "error": None,
+                "title": "",
+                "content_type": "",
+                "server": "",
+                "response_time_ms": None,
+                "discovery_methods": list(candidate.get("methods") or []),
+                "discovery_evidence": list(candidate.get("evidence") or []),
+                "cms": [],
+                "_content_key": "",
+            }
+            total_started = time.perf_counter()
+            for _hop in range(MAX_REDIRECTS + 1):
+                response = None
+                last_error = None
+                for attempt in range(2):
+                    try:
+                        response = safe_fetch(
+                            session,
+                            current_url,
+                            timeout=probe_timeout,
+                            allow_private=allow_private,
+                            follow_redirects=False,
+                        )
+                        break
+                    except (SSRFBlockedError, requests.RequestException) as exc:
+                        last_error = classify_network_error(exc, "http")
+                        if (
+                            attempt == 0
+                            and last_error.get("retryable")
+                            and not isinstance(exc, SSRFBlockedError)
+                        ):
+                            if admin_options.delay_seconds:
+                                time.sleep(admin_options.delay_seconds)
+                            continue
+                        break
+                if response is None:
+                    result["failed"] = True
+                    result["error"] = last_error
+                    result["evidence"] = "{}: {}".format(
+                        (last_error or {}).get("code") or "NETWORK_ERROR",
+                        (last_error or {}).get("message")
+                        or "The request failed.",
+                    )
+                    result["final_url"] = current_url
+                    result["response_time_ms"] = round(
+                        (time.perf_counter() - total_started) * 1000, 2
+                    )
+                    return result
+
+                status = int(response.status_code)
+                body = response.content or b""
+                headers = dict(response.headers or {})
+                location = headers.get("Location") or headers.get("location")
+                chain.append(
+                    {
+                        "url": current_url,
+                        "status": status,
+                        "location": str(location or ""),
+                    }
+                )
+                result["status"] = str(status)
+                result["status_code"] = status
+                result["final_url"] = current_url
+                result["title"] = _extract_title(body)
+                result["content_type"] = str(
+                    headers.get("Content-Type") or headers.get("content-type") or ""
+                )
+                result["server"] = str(
+                    headers.get("Server") or headers.get("server") or ""
+                )
+                result["cms"] = detect_cms(body, headers, current_url)
+                result["response_time_ms"] = round(
+                    (time.perf_counter() - total_started) * 1000, 2
+                )
+                if status not in REDIRECT_STATUSES:
+                    classification, evidence = _classify_final_response(
+                        status,
+                        len(body),
+                        _fingerprint(body),
+                        body,
+                        urlparse(current_url).path or "/",
+                        baseline_info,
+                        headers=headers,
+                        baselines=baselines,
+                    )
+                    if len(chain) > 1:
+                        evidence = "{} (after {} redirect(s))".format(
+                            evidence, len(chain) - 1
+                        )
+                    result["classification"] = classification
+                    result["evidence"] = evidence
+                    if status == 200:
+                        text = _normalize_text(
+                            _extract_text(body),
+                            urlparse(current_url).path or "",
+                        )
+                        result["_content_key"] = "{}|{}|{}".format(
+                            status,
+                            _extract_title(body).lower(),
+                            _fingerprint(text.encode("utf-8")),
+                        )
+                    professional, confidence = professional_classification(
+                        classification,
+                        status,
+                        evidence,
+                        current_url,
+                        redirected=len(chain) > 1,
+                    )
+                    result["professional_classification"] = professional
+                    result["confidence"] = confidence
+                    return result
+
+                kind, resolved = _redirect_destination_kind(
+                    base_url, location, current_url=current_url
+                )
+                if kind == "missing":
+                    result["evidence"] = (
+                        "redirect with no usable Location header"
+                    )
+                    result["error"] = {
+                        "code": "REDIRECT_WITHOUT_LOCATION",
+                        "category": "redirect",
+                        "message": result["evidence"],
+                        "detail": "",
+                        "retryable": False,
+                    }
+                    return result
+                result["final_url"] = resolved
+                if kind == "external":
+                    result["classification"] = "REDIRECT"
+                    result["evidence"] = (
+                        "redirects outside the target host to {} "
+                        "(not followed, unverified)".format(resolved)
+                    )
+                    professional, confidence = professional_classification(
+                        "REDIRECT", status, result["evidence"], resolved, True
+                    )
+                    result["professional_classification"] = professional
+                    result["confidence"] = confidence
+                    return result
+                if kind == "homepage":
+                    result["classification"] = "REDIRECT"
+                    result["evidence"] = (
+                        "redirects to the homepage {}".format(resolved)
+                    )
+                    professional, confidence = professional_classification(
+                        "REDIRECT", status, result["evidence"], resolved, True
+                    )
+                    result["professional_classification"] = professional
+                    result["confidence"] = confidence
+                    return result
+                if resolved in visited:
+                    result["evidence"] = (
+                        "redirect loop detected ({} already visited)".format(
+                            resolved
+                        )
+                    )
+                    result["error"] = {
+                        "code": "REDIRECT_LOOP",
+                        "category": "redirect",
+                        "message": result["evidence"],
+                        "detail": resolved,
+                        "retryable": False,
+                    }
+                    return result
+                visited.add(resolved)
+                current_url = resolved
+            result["evidence"] = (
+                "redirect chain longer than {} hops".format(MAX_REDIRECTS)
+            )
+            result["error"] = {
+                "code": "TOO_MANY_REDIRECTS",
+                "category": "redirect",
+                "message": result["evidence"],
+                "detail": "",
+                "retryable": False,
+            }
+            return result
+
+        results: list[dict] = []
+        stop_reason = ""
+        for start in range(0, len(candidates), admin_options.concurrency):
+            batch = candidates[start:start + admin_options.concurrency]
+            if results and admin_options.delay_seconds:
+                time.sleep(admin_options.delay_seconds)
+            with ThreadPoolExecutor(
+                max_workers=admin_options.concurrency
+            ) as pool:
+                batch_results = list(pool.map(_probe, batch))
+            results.extend(batch_results)
+            if any(item.get("status_code") == 429 for item in batch_results):
+                stop_reason = (
+                    "HTTP 429 rate limit received; remaining admin path "
+                    "checks were stopped."
+                )
+                break
+            if any(
+                item.get("status_code") == 503
+                and "retry" in str(item.get("evidence") or "").lower()
+                for item in batch_results
+            ):
+                stop_reason = (
+                    "HTTP 503 with a retry instruction received; remaining "
+                    "admin path checks were stopped."
+                )
+                break
+            if (
+                baselines
+                and all(item["status"] == 403 for item in baselines)
+                and batch_results
+                and all(item.get("status_code") == 403 for item in batch_results)
+            ):
+                stop_reason = (
+                    "HTTP 403 blocking was confirmed on baselines and "
+                    "admin paths; remaining checks were stopped."
+                )
+                break
+
+        checked = len(results)
+        skipped = planned_count - checked
+        cms = merge_cms(
+            list(cms)
+            + [item for result in results for item in result.get("cms") or []]
+        )
+        cms_text = ", ".join(
+            "{} ({}%)".format(item["platform"], item["confidence"])
+            for item in cms
+        ) or "Not identified"
+
+        catch_all = False
+        content_groups: dict[str, list[dict]] = {}
+        for item in results:
+            if item.get("_content_key"):
+                content_groups.setdefault(item["_content_key"], []).append(item)
+        if content_groups and checked >= 8:
+            largest = max(content_groups.values(), key=len)
+            if len(largest) / checked >= ADMIN_CATCH_ALL_RATIO:
+                catch_all = True
+                for item in largest:
+                    if item["classification"] in (
                         "CONFIRMED CANDIDATE", "LOGIN PAGE", "UNVERIFIED",
-                        "SOFT-404"):
-                    item["classification"] = "CATCH-ALL"
+                        "SOFT-404",
+                    ):
+                        item["classification"] = "CATCH-ALL"
+                        item["evidence"] = (
+                            "identical content on {}/{} paths - catch-all "
+                            "site, result unreliable (was: {})".format(
+                                len(largest), checked, item["evidence"]
+                            )
+                        )
+                        professional, confidence = professional_classification(
+                            "CATCH-ALL",
+                            item.get("status_code"),
+                            item["evidence"],
+                            item.get("final_url") or "",
+                            redirected=len(item.get("chain") or []) > 1,
+                        )
+                        item["professional_classification"] = professional
+                        item["confidence"] = confidence
+
+        completed = [item for item in results if not item["failed"]]
+        waf_blocked = bool(
+            baselines
+            and completed
+            and all(item["status"] == 403 for item in baselines)
+            and all(item.get("status_code") == 403 for item in completed)
+        )
+        if waf_blocked:
+            for item in completed:
+                if item["classification"] == "ACCESS RESTRICTED":
+                    item["classification"] = "INCONCLUSIVE"
                     item["evidence"] = (
-                        "identical content on {}/{} paths - catch-all site, "
-                        "result unreliable (was: {})".format(
-                            len(largest), checked, item["evidence"]))
+                        "HTTP 403 on every tested path including random "
+                        "baselines - a WAF/firewall is refusing requests, "
+                        "so this path is inconclusive, not an "
+                        "access-restricted panel"
+                    )
+                    item["professional_classification"] = "Inconclusive"
+                    item["confidence"] = 25
+            ctx.console.print(
+                "[yellow][!] WARNING[/yellow] HTTP 403 blocking was "
+                "detected; admin results are inconclusive."
+            )
 
-    # All-403 WAF: when every baseline (random impossible paths)
-    # and every completed probe answer 403, a WAF/firewall is
-    # refusing everything — that is inconclusive for every path,
-    # not twenty access-restricted panel candidates.
-    completed = [item for item in results if not item["failed"]]
-    waf_blocked = bool(
-        baselines and completed
-        and all(b["status"] == 403 for b in baselines)
-        and all(item["status"] == "403" for item in completed))
-    if waf_blocked:
-        for item in completed:
-            if item["classification"] == "ACCESS RESTRICTED":
-                item["classification"] = "INCONCLUSIVE"
-                item["evidence"] = (
-                    "HTTP 403 on every path including random "
-                    "baselines - a WAF/firewall is refusing all "
-                    "requests, so this path is inconclusive, "
-                    "not an access-restricted panel")
-        ctx.console.print(
-            "[yellow][!] Every path returned HTTP 403, including "
-            "random baselines - a WAF/firewall is blocking the "
-            "scan; results are inconclusive.[/yellow]")
+        counts = {name: 0 for name in ADMIN_CLASSIFICATIONS}
+        professional_counts: dict[str, int] = {}
+        for item in results:
+            counts[item["classification"]] += 1
+            professional = item["professional_classification"]
+            professional_counts[professional] = (
+                professional_counts.get(professional, 0) + 1
+            )
+        failed = sum(1 for item in results if item["failed"])
+        login_groups: dict[str, list[str]] = {}
+        for item in results:
+            if item["classification"] in (
+                "CONFIRMED CANDIDATE", "LOGIN PAGE"
+            ):
+                login_groups.setdefault(item["final_url"], []).append(
+                    item["path"]
+                )
 
-    counts = {name: 0 for name in ADMIN_CLASSIFICATIONS}
-    for item in results:
-        counts[item["classification"]] += 1
-    failed = sum(1 for item in results if item["failed"])
+        for item in results:
+            status = item["status"] or "?"
+            methods = ", ".join(item.get("discovery_methods") or [])
+            line = (
+                "{} {} (HTTP {}) - {} | confidence {}% | method: {}".format(
+                    item["professional_classification"],
+                    item["path"],
+                    status,
+                    item["evidence"],
+                    item["confidence"],
+                    methods or "common_path",
+                )
+            )
+            if item["classification"] == "CONFIRMED CANDIDATE":
+                ctx.console.print(
+                    "[green][+] SUCCESS[/green] {}".format(escape_markup(line))
+                )
+            elif item["classification"] in (
+                "LOGIN PAGE", "ACCESS RESTRICTED", "UNVERIFIED", "REDIRECT"
+            ):
+                ctx.console.print(
+                    "[yellow][!] WARNING[/yellow] {}".format(
+                        escape_markup(line)
+                    )
+                )
+            elif item["classification"] in ("NOT FOUND", "SOFT-404"):
+                ctx.console.print(
+                    "[dim][*] INFO {}[/dim]".format(escape_markup(line))
+                )
+            else:
+                ctx.console.print(
+                    "[red][-] FAILED[/red] {}".format(escape_markup(line))
+                )
+        if catch_all:
+            ctx.console.print(
+                "[yellow][!] WARNING[/yellow] Catch-all site - admin "
+                "results are unreliable."
+            )
+        if stop_reason:
+            ctx.console.print(
+                "[yellow][!] WARNING[/yellow] {}".format(
+                    escape_markup(stop_reason)
+                )
+            )
 
-    login_groups: dict[str, list[str]] = {}
-    for item in results:
-        if item["classification"] in ("CONFIRMED CANDIDATE", "LOGIN PAGE"):
-            login_groups.setdefault(item["final_url"], []).append(item["path"])
+        actionable = (
+            counts["CONFIRMED CANDIDATE"]
+            + counts["LOGIN PAGE"]
+            + counts["ACCESS RESTRICTED"]
+        )
+        summary = (
+            "Admin panel discovery: {} confirmed candidate(s), {} login "
+            "page(s), {} access restricted, {} unverified, {} catch-all, "
+            "{} redirect(s), {} soft-404, {} not found, {} rate limited, "
+            "{} server error(s), {} inconclusive ({} paths checked, {} "
+            "skipped, {} unique login destination(s)). A redirect is "
+            "never a confirmed panel; UNVERIFIED is not confirmed."
+            .format(
+                counts["CONFIRMED CANDIDATE"],
+                counts["LOGIN PAGE"],
+                counts["ACCESS RESTRICTED"],
+                counts["UNVERIFIED"],
+                counts["CATCH-ALL"],
+                counts["REDIRECT"],
+                counts["SOFT-404"],
+                counts["NOT FOUND"],
+                counts["RATE LIMITED"],
+                counts["SERVER ERROR"],
+                counts["INCONCLUSIVE"],
+                checked,
+                skipped,
+                len(login_groups),
+            )
+        )
+        if catch_all:
+            summary = "Catch-all site - results unreliable. " + summary
+        if waf_blocked:
+            summary = (
+                "WAF/firewall blocked tested paths (HTTP 403, including "
+                "random baselines) - inconclusive. " + summary
+            )
+        if stop_reason:
+            summary += " " + stop_reason
 
-    for item in results:
-        classification = item["classification"]
-        status = item["status"] or "?"
-        if classification == "CONFIRMED CANDIDATE":
-            ctx.console.print("[green][+] CONFIRMED CANDIDATE[/green] {}  (HTTP {}) - {}".format(
-                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
-        elif classification == "LOGIN PAGE":
-            ctx.console.print("[yellow][+] LOGIN PAGE[/yellow] {}  (HTTP {}) - {}".format(
-                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
-        elif classification == "ACCESS RESTRICTED":
-            ctx.console.print("[yellow][+] ACCESS RESTRICTED[/yellow] {}  (HTTP {}) - {}".format(
-                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
-        elif classification == "UNVERIFIED":
-            ctx.console.print("[yellow][?] UNVERIFIED[/yellow] {}  (HTTP {}) - {}".format(
-                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
-        elif classification == "CATCH-ALL":
-            ctx.console.print("[red][!] CATCH-ALL[/red] {}  (HTTP {})".format(
-                escape_markup(item["path"]), status))
-        elif classification == "REDIRECT":
-            ctx.console.print("[dim]      REDIRECT      {}  (HTTP {}) - {}[/dim]".format(
-                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
-        elif classification == "SOFT-404":
-            ctx.console.print("[dim]      soft-404      {}  (HTTP {}) - {}[/dim]".format(
-                escape_markup(item["path"]), status, escape_markup(item["evidence"])))
-        elif classification in ("RATE LIMITED", "SERVER ERROR", "INCONCLUSIVE"):
-            ctx.console.print("[dim]      {}  {}  (HTTP {}) - {}[/dim]".format(
-                classification.lower(), escape_markup(item["path"]), status, escape_markup(item["evidence"])))
-        else:
-            ctx.console.print("[dim]      not found     {}  (HTTP {})[/dim]".format(
-                escape_markup(item["path"]), status))
-    if catch_all:
-        ctx.console.print(
-            "[red][!] Catch-all site - results unreliable. "
-            "Most paths return identical content.[/red]")
+        def _chain_text(item: dict) -> str:
+            parts = [
+                "{} (HTTP {})".format(hop["url"], hop["status"])
+                for hop in item["chain"]
+            ]
+            if item["final_url"] and (
+                not item["chain"]
+                or item["chain"][-1]["url"] != item["final_url"]
+            ):
+                parts.append(item["final_url"])
+            return " -> ".join(parts)
 
-    actionable = counts["CONFIRMED CANDIDATE"] + counts["LOGIN PAGE"] \
-        + counts["ACCESS RESTRICTED"]
-    summary = (
-        "Admin panel scan: {} confirmed candidate(s), {} login page(s), "
-        "{} access restricted, {} unverified, {} catch-all, {} redirect(s), "
-        "{} soft-404, {} not found, {} rate limited, {} server error(s), "
-        "{} inconclusive ({} paths checked, {} unique login destination(s)). "
-        "A redirect is never a confirmed panel; UNVERIFIED is not confirmed."
-        .format(
-            counts["CONFIRMED CANDIDATE"], counts["LOGIN PAGE"],
-            counts["ACCESS RESTRICTED"], counts["UNVERIFIED"],
-            counts["CATCH-ALL"], counts["REDIRECT"], counts["SOFT-404"],
-            counts["NOT FOUND"], counts["RATE LIMITED"],
-            counts["SERVER ERROR"], counts["INCONCLUSIVE"], checked,
-            len(login_groups))
-    )
-    if catch_all:
-        summary = "Catch-all site - results unreliable. " + summary
-    if waf_blocked:
-        summary = ("WAF/firewall blocked every path (HTTP 403, "
-                   "including random baselines) - inconclusive. "
-                   + summary)
+        admin_rows = [
+            {"label": "CMS identification", "value": cms_text},
+            {
+                "label": "Passive discovery",
+                "value": "{} request(s), {} candidate(s), sources: {}".format(
+                    passive.get("requests_made") or 0,
+                    len(passive.get("candidates") or []),
+                    ", ".join(
+                        sorted(
+                            {
+                                str(source.get("source"))
+                                for source in passive.get("sources") or []
+                            }
+                        )
+                    ) or "none",
+                ),
+            },
+            {
+                "label": "Baselines",
+                "value": "{} random path(s): {}".format(
+                    len(baselines),
+                    "; ".join(
+                        "{} HTTP {} title={!r}".format(
+                            item["path"], item["status"], item["title"]
+                        )
+                        for item in baselines
+                    ),
+                ),
+            },
+        ]
+        if catch_all:
+            admin_rows.append(
+                {
+                    "label": "Warning",
+                    "value": "Catch-all site - results unreliable.",
+                }
+            )
+        if stop_reason:
+            admin_rows.append(
+                {"label": "Stop reason", "value": stop_reason}
+            )
+        for item in results:
+            admin_rows.append(
+                {
+                    "label": item["path"],
+                    "value": (
+                        "HTTP {} - {} / {}: {} | confidence: {}% | "
+                        "method: {} | title: {} | final URL: {} | chain: {}"
+                        .format(
+                            item["status"] or "?",
+                            item["professional_classification"],
+                            item["classification"],
+                            item["evidence"],
+                            item["confidence"],
+                            ", ".join(item.get("discovery_methods") or [])
+                            or "common_path",
+                            item.get("title") or "-",
+                            item["final_url"],
+                            _chain_text(item),
+                        )
+                    ),
+                }
+            )
 
-    def _chain_text(item: dict) -> str:
-        parts = ["{} (HTTP {})".format(hop["url"], hop["status"])
-                 for hop in item["chain"]]
-        if item["final_url"] and (not item["chain"]
-                                  or item["chain"][-1]["url"] != item["final_url"]):
-            parts.append(item["final_url"])
-        return " -> ".join(parts)
-
-    rows = [{
-        "label": "Baselines",
-        "value": "{} random path(s): {}".format(
-            len(baselines),
-            "; ".join("{} HTTP {} title={!r}".format(
-                b["path"], b["status"], b["title"]) for b in baselines)),
-    }]
-    if catch_all:
-        rows.append({"label": "Warning",
-                     "value": "Catch-all site - results unreliable."})
-    for item in results:
-        rows.append({
-            "label": item["path"],
-            "value": "HTTP {} - {}: {} | final URL: {} | chain: {}".format(
-                item["status"] or "?", item["classification"],
-                item["evidence"], item["final_url"], _chain_text(item)),
-        })
-
-    findings = [{
-        "path": item["path"],
-        "original_url": item["original_url"],
-        "final_url": item["final_url"],
-        "status": item["status"],
-        "classification": item["classification"],
-        "evidence": item["evidence"],
-        "redirect_chain": item["chain"],
-        "failed": item["failed"],
-    } for item in results]
-
-    try:
-        session.close()
-    except Exception:
-        pass
-    return ToolResult("admin-finder", "Admin Panel Finder", base_url, rows, summary,
-                      {"found": actionable, "checked": checked,
-                       "confirmed": counts["CONFIRMED CANDIDATE"],
-                       "login": counts["LOGIN PAGE"],
-                       "restricted": counts["ACCESS RESTRICTED"],
-                       "unverified": counts["UNVERIFIED"],
-                       "catch_all": counts["CATCH-ALL"],
-                       "catch_all_detected": catch_all,
-                       "waf_blocked": waf_blocked, "inconclusive_scan": waf_blocked,
-                       "redirects": counts["REDIRECT"],
-                       "soft_404": counts["SOFT-404"],
-                       "not_found": counts["NOT FOUND"],
-                       "rate_limited": counts["RATE LIMITED"],
-                       "server_error": counts["SERVER ERROR"],
-                       "inconclusive": counts["INCONCLUSIVE"],
-                       "failed": failed,
-                       "skipped": 0,
-                       "unique_login_destinations": len(login_groups),
-                       "login_destination_groups": login_groups,
-                       "baselines": [{
-                           "path": b["path"], "status": b["status"],
-                           "title": b["title"], "hash": b["hash"],
-                           "length": b["length"]} for b in baselines],
-                       "baseline_failures": baseline_failures,
-                       "findings": findings,
-                       "coverage_notes": (
-                           "Static HTML analysis with soft-404 baseline "
-                           "comparison; JavaScript-rendered panels are "
-                           "reported INCONCLUSIVE. Login forms are "
-                           "identified and reported; no login was "
-                           "attempted.")},
-                      findings=[make_finding(
-                          "Admin panel candidate at {}".format(item["path"]),
-                          severity="medium"
-                          if item["classification"] == "CONFIRMED CANDIDATE"
-                          else "low",
-                          confidence={"CONFIRMED CANDIDATE": 80,
-                                      "LOGIN PAGE": 70,
-                                      "ACCESS RESTRICTED": 50}.get(
-                                          item["classification"], 30),
-                          evidence=item["evidence"],
-                          remediation="Confirm the panel is intended to be "
-                                      "reachable and protected by strong "
-                                      "authentication.",
-                          cwe="CWE-862",
-                          status="potential_candidate",
-                          path=item["path"],
-                          classification=item["classification"],
-                      ) for item in results
-                      if item["classification"] in ADMIN_ACTIONABLE])
+        findings_data = [
+            {
+                "path": item["path"],
+                "original_url": item["original_url"],
+                "final_url": item["final_url"],
+                "status": item["status"],
+                "status_code": item.get("status_code"),
+                "classification": item["classification"],
+                "professional_classification": item[
+                    "professional_classification"
+                ],
+                "confidence": item["confidence"],
+                "evidence": item["evidence"],
+                "title": item.get("title") or "",
+                "content_type": item.get("content_type") or "",
+                "server": item.get("server") or "",
+                "response_time_ms": item.get("response_time_ms"),
+                "discovery_methods": item.get("discovery_methods") or [],
+                "discovery_evidence": item.get("discovery_evidence") or [],
+                "cms": item.get("cms") or [],
+                "redirect_chain": item["chain"],
+                "failed": item["failed"],
+                "error": item.get("error"),
+            }
+            for item in results
+        ]
+        admin_extra = {
+            "found": actionable,
+            "checked": checked,
+            "confirmed": counts["CONFIRMED CANDIDATE"],
+            "login": counts["LOGIN PAGE"],
+            "restricted": counts["ACCESS RESTRICTED"],
+            "unverified": counts["UNVERIFIED"],
+            "catch_all": counts["CATCH-ALL"],
+            "catch_all_detected": catch_all,
+            "waf_blocked": waf_blocked,
+            "inconclusive_scan": bool(waf_blocked or catch_all),
+            "redirects": counts["REDIRECT"],
+            "soft_404": counts["SOFT-404"],
+            "not_found": counts["NOT FOUND"],
+            "rate_limited": counts["RATE LIMITED"],
+            "server_error": counts["SERVER ERROR"],
+            "inconclusive": counts["INCONCLUSIVE"],
+            "failed": failed,
+            "skipped": skipped,
+            "unique_login_destinations": len(login_groups),
+            "login_destination_groups": login_groups,
+            "professional_counts": professional_counts,
+            "cms": cms,
+            "baselines": [
+                {
+                    "path": item["path"],
+                    "status": item["status"],
+                    "title": item["title"],
+                    "hash": item["hash"],
+                    "body_hash": item.get("body_hash"),
+                    "length": item["length"],
+                    "content_type": item.get("content_type"),
+                    "server": item.get("server"),
+                    "response_time_ms": item.get("response_time_ms"),
+                }
+                for item in baselines
+            ],
+            "baseline_failures": len(baseline_errors),
+            "baseline_errors": baseline_errors,
+            "findings": findings_data,
+            "admin_discovery": {
+                "status": "completed" if not stop_reason else "stopped",
+                "profile": admin_options.profile,
+                "cms": cms,
+                "passive": passive,
+                "planned_paths": candidates,
+                "planned": planned_count,
+                "checked": checked,
+                "skipped": skipped,
+                "budget_skipped": budget_skipped,
+                "stop_reason": stop_reason,
+                "concurrency": admin_options.concurrency,
+                "delay_seconds": admin_options.delay_seconds,
+                "max_total_requests": admin_options.max_total_requests,
+                "passive_requests": passive.get("requests_made") or 0,
+                "baseline_requests": len(baselines) + len(baseline_errors),
+            },
+            "coverage_notes": (
+                "Passive public-source discovery plus conservative "
+                "common-path GET checks with soft-404 baseline "
+                "comparison. JavaScript-rendered panels are reported "
+                "INCONCLUSIVE. Login forms are identified and reported; "
+                "no login was attempted and no discovered path is "
+                "claimed to be vulnerable."
+            ),
+        }
+        admin_findings = [
+            make_finding(
+                "Admin panel candidate at {}".format(item["path"]),
+                severity=(
+                    "medium"
+                    if item["classification"] == "CONFIRMED CANDIDATE"
+                    else "low"
+                ),
+                confidence=item["confidence"],
+                evidence=item["evidence"],
+                remediation=(
+                    "Confirm the panel is intended to be reachable and "
+                    "protected by strong authentication."
+                ),
+                cwe="CWE-862",
+                status="potential_candidate",
+                path=item["path"],
+                classification=item["classification"],
+                professional_classification=item[
+                    "professional_classification"
+                ],
+            )
+            for item in results
+            if item["classification"] in ADMIN_ACTIONABLE
+        ]
+        return _option17_result(
+            mode=mode,
+            base_url=base_url,
+            availability=availability,
+            admin_rows=admin_rows,
+            admin_summary=summary,
+            admin_extra=admin_extra,
+            admin_findings=admin_findings,
+        )
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
 
 
 #: Per-subdomain states reported by the subdomain finder. "DNS
@@ -3844,9 +4760,15 @@ PLUGINS = [
     Plugin("url-scan", "URL Scanner", "Web Utilities",
            "Check if a URL is up or down, with status and response time.",
            run_url_scan, ["-t/--target"], requires_authorization=True),
-    Plugin("admin-finder", "Admin Panel Finder", "Web Utilities",
-           "Find admin panels: multi-baseline soft-404/catch-all filtering, redirect-chain tracking and evidence-based confirmation (a bare 200 is UNVERIFIED, never confirmed).",
-           run_admin_finder, ["-t/--target"], requires_authorization=True),
+    Plugin("admin-finder", "Availability + Admin Finder", "Web Utilities",
+           "Website availability diagnosis (DNS/TCP/TLS/HTTP/redirects) plus passive-first admin panel discovery with CMS detection, soft-404 filtering and evidence-based classification.",
+           run_admin_finder,
+           ["-t/--target", "--option17-mode", "--dns-timeout",
+            "--tcp-timeout", "--tls-timeout", "--http-timeout",
+            "--availability-retries", "--admin-profile", "--admin-path",
+            "--admin-base-path", "--admin-threads", "--admin-delay",
+            "--admin-max-paths", "--admin-max-total-requests"],
+           requires_authorization=True),
     Plugin("subdomain-finder", "Subdomain Finder", "Web Utilities",
            "crt.sh + wordlist subdomains with source attribution, A/AAAA/CNAME validation and wildcard detection. --http-check adds an active HTTP/HTTPS reachability probe.",
            run_subdomain_finder, ["-t/--target", "--wordlist", "--http-check"], requires_authorization=True),

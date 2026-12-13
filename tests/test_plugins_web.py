@@ -564,7 +564,11 @@ def test_admin_finder_rate_limited_and_server_error(monkeypatch):
     monkeypatch.setattr("isf.plugins.web.safe_fetch", fake_fetch)
     result = run_admin_finder(make_ctx(target="https://example.com"))
     assert result.extra["rate_limited"] == 1
-    assert result.extra["server_error"] == 1
+    # Professional rate-limit handling stops remaining active checks,
+    # so /dashboard is intentionally not requested after HTTP 429.
+    assert result.extra["server_error"] == 0
+    assert result.extra["skipped"] > 0
+    assert "https://example.com/dashboard" not in fake_fetch.called
     assert "RATE LIMITED" in _row_value(result, "/admin")
 
 
