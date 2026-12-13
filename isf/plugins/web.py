@@ -41,10 +41,15 @@ from isf.core.admin_discovery import (
     STANDARD_ADMIN_PATHS,
     AdminDiscoveryOptions,
     build_candidate_paths,
+    dedupe_admin_results,
     detect_cms,
+    finalize_admin_result,
+    is_canonical_host_variant,
+    is_same_site_url,
     merge_cms,
+    normalize_hostname,
     passive_discovery,
-    professional_classification,
+    summarize_admin_results,
 )
 from isf.core.dns_engine import query_dns as _query_dns
 from isf.core.report import ToolResult, make_finding
@@ -392,43 +397,118 @@ def _is_js_shell(body: bytes, visible_text: str) -> bool:
     return has_script or has_mount
 
 
-def _normalize_host(netloc: str) -> str:
-    """Lowercase a netloc and drop a default port, for same-host checks."""
-    host = (netloc or "").lower()
+def _normalize_host(netloc: str, scheme: str = "") -> str:
+    """Normalize a netloc for same-host checks.
+
+    Drops userinfo, lowercases, strips one leading ``www.`` label
+    and a trailing root dot, and drops the scheme-default port.
+    Non-default ports and IPv6 literals stay distinct.
+    """
+    host = str(netloc or "").strip().lower()
     if "@" in host:  # drop any userinfo
         host = host.rsplit("@", 1)[1]
-    if host.endswith(":80") or host.endswith(":443"):
-        host = host.rsplit(":", 1)[0]
-    return host.rstrip(".")
+    port = ""
+    if host.startswith("["):  # IPv6 literal, optional :port after ]
+        closing = host.find("]")
+        if closing != -1:
+            port = host[closing + 1:]
+            host = host[:closing + 1]
+            if port.startswith(":"):
+                port = port[1:]
+            else:
+                port = ""
+    elif host.count(":") == 1:
+        host, port = host.rsplit(":", 1)
+    host = normalize_hostname(host)
+    scheme = str(scheme or "").lower()
+    if port and not (
+        (scheme == "http" and port == "80")
+        or (scheme == "https" and port == "443")
+        or (not scheme and port in ("80", "443"))
+    ):
+        return "{}:{}".format(host, port)
+    return host
+
+
+def _redirect_destination_details(
+    base_url: str,
+    location: Optional[str],
+    current_url: Optional[str] = None,
+) -> dict:
+    """Classify a redirect destination without fetching it.
+
+    Returns a metadata dict: ``kind`` is "missing" (no Location),
+    "malformed" (unusable or non-HTTP destination), "external"
+    (a different site than the authorized target - never
+    followed), "homepage", "login" or "internal" (same site,
+    safe to follow). A ``www.``/apex canonical variant and an
+    http/https scheme change are same-site, flagged via
+    ``canonical`` when only the ``www.`` label differs.
+    """
+    details = {
+        "kind": "missing",
+        "resolved": "",
+        "external": False,
+        "same_host": False,
+        "canonical": False,
+    }
+    if location is None or not str(location).strip():
+        return details
+    raw = str(location).strip()
+    if (
+        any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw)
+        or "\\" in raw
+    ):
+        details["kind"] = "malformed"
+        return details
+    try:
+        resolved = urljoin(current_url or (base_url + "/"), raw)
+        parsed = urlparse(resolved)
+        port = parsed.port  # validates the port
+    except ValueError:
+        details["kind"] = "malformed"
+        return details
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and not (0 < port <= 65535))
+    ):
+        details["kind"] = "malformed"
+        return details
+    details["resolved"] = resolved
+    details["canonical"] = is_canonical_host_variant(resolved, base_url)
+    if not is_same_site_url(resolved, base_url):
+        details["kind"] = "external"
+        details["external"] = True
+        return details
+    details["same_host"] = True
+    path = (parsed.path or "/").lower()
+    if path in ("", "/"):
+        details["kind"] = "homepage"
+        return details
+    segments = [seg for seg in path.split("/") if seg]
+    if any(_is_login_segment(seg) for seg in segments):
+        details["kind"] = "login"
+        return details
+    details["kind"] = "internal"
+    return details
 
 
 def _redirect_destination_kind(base_url: str, location: Optional[str],
                                current_url: Optional[str] = None) -> tuple[str, str]:
     """Classify a redirect destination without fetching it.
 
-    Relative locations resolve against ``current_url`` (the page that
-    issued the redirect), not the site root. Returns
-    ``(kind, resolved_url)`` where kind is "missing" (no usable
-    Location header), "external" (a different host than the authorized
-    target — must not be followed), "homepage", "login" or "internal"
-    (same host, neither homepage nor login — safe to follow).
+    Relative locations resolve against ``current_url`` (the page
+    that issued the redirect), not the site root. Returns
+    ``(kind, resolved_url)``; see
+    :func:`_redirect_destination_details` for the kinds.
     """
-    if not location or not location.strip():
-        return "missing", ""
-    resolved = urljoin(current_url or (base_url + "/"), location.strip())
-    parsed = urlparse(resolved)
-    if not parsed.scheme or not parsed.netloc:
-        return "missing", resolved
-    if _normalize_host(parsed.netloc) != _normalize_host(urlparse(base_url).netloc):
-        return "external", resolved
-    path = (parsed.path or "/").lower()
-    if path in ("", "/"):
-        return "homepage", resolved
-    segments = [seg for seg in path.split("/") if seg]
-    if any(_is_login_segment(seg) for seg in segments):
-        return "login", resolved
-    return "internal", resolved
-
+    details = _redirect_destination_details(
+        base_url, location, current_url=current_url
+    )
+    return details["kind"], details["resolved"]
 
 def _classify_final_response(
     status: int,
@@ -468,7 +548,15 @@ def _classify_final_response(
             evidence += " (Retry-After: {})".format(retry_after)
         return "RATE LIMITED", evidence
     if 500 <= status <= 599:
-        return "SERVER ERROR", "HTTP {} - server error, result unreliable".format(status)
+        evidence = "HTTP {} - server error, result unreliable".format(
+            status
+        )
+        retry_after = headers.get("Retry-After") or headers.get(
+            "retry-after"
+        )
+        if retry_after:
+            evidence += " (Retry-After: {})".format(retry_after)
+        return "SERVER ERROR", evidence
     if status == 401:
         auth = headers.get("WWW-Authenticate") or headers.get("www-authenticate")
         if auth:
@@ -797,6 +885,15 @@ def _option17_result(
         title = "Admin Panel Finder"
         summary = admin_summary
     extra = dict(admin_extra)
+    summary_obj = extra.get("summary") or {}
+    if summary_obj:
+        extra.setdefault("primary_counts", summary_obj.get("primary_counts"))
+        extra.setdefault("legacy_counts", summary_obj.get("legacy_counts"))
+        extra.setdefault(
+            "professional_counts", summary_obj.get("professional_counts")
+        )
+        extra.setdefault("consistent", summary_obj.get("consistent"))
+        extra.setdefault("consistency", summary_obj.get("consistency"))
     extra.update(
         {
             "mode": mode,
@@ -847,6 +944,13 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
     probe_timeout = max(1, min(ctx.timeout, 15))
     session = get_session(timeout=ctx.timeout, retries=0)
     availability: Optional[dict] = None
+
+    def _empty_summary(planned=0, skipped=0, stop_reason=""):
+        return summarize_admin_results(
+            [], planned=planned, skipped=skipped, target=base_url,
+            mode=mode, stop_reason=stop_reason,
+        )
+
     try:
         if mode in ("both", "availability"):
             availability = analyze_website_availability(
@@ -872,6 +976,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "found": 0,
                         "checked": 0,
                         "skipped": 0,
+                        "summary": _empty_summary(),
                         "admin_discovery": {"status": "not_run"},
                     },
                     admin_findings=[],
@@ -921,6 +1026,9 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "found": 0,
                         "checked": 0,
                         "skipped": 0,
+                        "summary": _empty_summary(
+                            stop_reason=skip_admin_reason
+                        ),
                         "admin_discovery": {
                             "status": "skipped",
                             "stop_reason": skip_admin_reason,
@@ -954,6 +1062,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             passive.get("candidates") or [], cms, admin_options
         )
         planned_count = len(candidates)
+        planned_candidates = list(candidates)
         budget_for_active = (
             admin_options.max_total_requests
             - int(passive.get("requests_made") or 0)
@@ -1025,6 +1134,15 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                     "skipped": planned_count,
                     "unique_login_destinations": 0,
                     "login_destination_groups": {},
+                    "external_redirects": 0,
+                    "same_host_redirects": 0,
+                    "canonical_redirects": 0,
+                    "connection_errors": 0,
+                    "timeouts": 0,
+                    "summary": _empty_summary(
+                        planned=planned_count, skipped=planned_count,
+                        stop_reason=reason,
+                    ),
                     "baselines": [],
                     "baseline_failures": len(baseline_errors or []),
                     "baseline_errors": baseline_errors or [],
@@ -1034,7 +1152,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "profile": admin_options.profile,
                         "cms": cms,
                         "passive": passive,
-                        "planned_paths": candidates,
+                        "planned_paths": planned_candidates,
                         "planned": planned_count,
                         "checked": 0,
                         "skipped": planned_count,
@@ -1148,8 +1266,16 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 "status": "",
                 "status_code": None,
                 "classification": "INCONCLUSIVE",
+                "primary_classification": "INCONCLUSIVE",
                 "professional_classification": "Inconclusive",
                 "confidence": 30,
+                "redirect_status": None,
+                "redirect_destination": "",
+                "redirect_destination_kind": "",
+                "redirect_external": False,
+                "redirect_same_host": False,
+                "canonical_redirect": False,
+                "remediation": "",
                 "evidence": "",
                 "chain": chain,
                 "redirect_chain": chain,
@@ -1201,7 +1327,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                     result["response_time_ms"] = round(
                         (time.perf_counter() - total_started) * 1000, 2
                     )
-                    return result
+                    return finalize_admin_result(result)
 
                 status = int(response.status_code)
                 body = response.content or b""
@@ -1212,6 +1338,11 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "url": current_url,
                         "status": status,
                         "location": str(location or ""),
+                        "destination": "",
+                        "destination_kind": "",
+                        "external": False,
+                        "same_host": False,
+                        "canonical": False,
                     }
                 )
                 result["status"] = str(status)
@@ -1255,32 +1386,60 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                             _extract_title(body).lower(),
                             _fingerprint(text.encode("utf-8")),
                         )
-                    professional, confidence = professional_classification(
-                        classification,
-                        status,
-                        evidence,
-                        current_url,
-                        redirected=len(chain) > 1,
-                    )
-                    result["professional_classification"] = professional
-                    result["confidence"] = confidence
-                    return result
+                    if len(chain) > 1:
+                        # Followed redirects are same-site by policy;
+                        # record the last hop as the destination.
+                        result["redirect_destination"] = current_url
+                        if not result["redirect_destination_kind"]:
+                            result["redirect_destination_kind"] = (
+                                "same_host"
+                            )
+                        result["redirect_same_host"] = True
+                    return finalize_admin_result(result)
 
-                kind, resolved = _redirect_destination_kind(
+                details = _redirect_destination_details(
                     base_url, location, current_url=current_url
                 )
-                if kind == "missing":
-                    result["evidence"] = (
-                        "redirect with no usable Location header"
-                    )
+                kind = details["kind"]
+                resolved = details["resolved"]
+                hop = chain[-1]
+                hop["destination"] = resolved
+                hop["destination_kind"] = kind
+                hop["external"] = details["external"]
+                hop["same_host"] = details["same_host"]
+                hop["canonical"] = details["canonical"]
+                result["redirect_status"] = status
+                result["redirect_destination"] = resolved
+                result["redirect_destination_kind"] = kind
+                result["redirect_external"] = bool(
+                    result["redirect_external"] or details["external"]
+                )
+                result["redirect_same_host"] = bool(
+                    result["redirect_same_host"] or details["same_host"]
+                )
+                result["canonical_redirect"] = bool(
+                    result["canonical_redirect"] or details["canonical"]
+                )
+                if kind in ("missing", "malformed"):
+                    if kind == "missing":
+                        result["evidence"] = (
+                            "redirect with no usable Location header"
+                        )
+                        error_code = "REDIRECT_WITHOUT_LOCATION"
+                    else:
+                        result["evidence"] = (
+                            "redirect with a malformed or non-HTTP "
+                            "Location header (not followed)"
+                        )
+                        error_code = "MALFORMED_REDIRECT_LOCATION"
                     result["error"] = {
-                        "code": "REDIRECT_WITHOUT_LOCATION",
+                        "code": error_code,
                         "category": "redirect",
                         "message": result["evidence"],
                         "detail": "",
                         "retryable": False,
                     }
-                    return result
+                    return finalize_admin_result(result)
                 result["final_url"] = resolved
                 if kind == "external":
                     result["classification"] = "REDIRECT"
@@ -1288,23 +1447,19 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "redirects outside the target host to {} "
                         "(not followed, unverified)".format(resolved)
                     )
-                    professional, confidence = professional_classification(
-                        "REDIRECT", status, result["evidence"], resolved, True
-                    )
-                    result["professional_classification"] = professional
-                    result["confidence"] = confidence
-                    return result
+                    return finalize_admin_result(result)
                 if kind == "homepage":
                     result["classification"] = "REDIRECT"
-                    result["evidence"] = (
-                        "redirects to the homepage {}".format(resolved)
-                    )
-                    professional, confidence = professional_classification(
-                        "REDIRECT", status, result["evidence"], resolved, True
-                    )
-                    result["professional_classification"] = professional
-                    result["confidence"] = confidence
-                    return result
+                    if details["canonical"]:
+                        result["evidence"] = (
+                            "redirects to the canonical homepage {} "
+                            "(same site, www/apex variant)".format(resolved)
+                        )
+                    else:
+                        result["evidence"] = (
+                            "redirects to the homepage {}".format(resolved)
+                        )
+                    return finalize_admin_result(result)
                 if resolved in visited:
                     result["evidence"] = (
                         "redirect loop detected ({} already visited)".format(
@@ -1318,7 +1473,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "detail": resolved,
                         "retryable": False,
                     }
-                    return result
+                    return finalize_admin_result(result)
                 visited.add(resolved)
                 current_url = resolved
             result["evidence"] = (
@@ -1331,7 +1486,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 "detail": "",
                 "retryable": False,
             }
-            return result
+            return finalize_admin_result(result)
 
         results: list[dict] = []
         stop_reason = ""
@@ -1372,6 +1527,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 )
                 break
 
+        results, duplicate_paths = dedupe_admin_results(results)
         checked = len(results)
         skipped = planned_count - checked
         cms = merge_cms(
@@ -1404,15 +1560,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                                 len(largest), checked, item["evidence"]
                             )
                         )
-                        professional, confidence = professional_classification(
-                            "CATCH-ALL",
-                            item.get("status_code"),
-                            item["evidence"],
-                            item.get("final_url") or "",
-                            redirected=len(item.get("chain") or []) > 1,
-                        )
-                        item["professional_classification"] = professional
-                        item["confidence"] = confidence
+                        finalize_admin_result(item)
 
         completed = [item for item in results if not item["failed"]]
         waf_blocked = bool(
@@ -1431,37 +1579,55 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "so this path is inconclusive, not an "
                         "access-restricted panel"
                     )
-                    item["professional_classification"] = "Inconclusive"
-                    item["confidence"] = 25
+                    finalize_admin_result(item, confidence=25)
             ctx.console.print(
                 "[yellow][!] WARNING[/yellow] HTTP 403 blocking was "
                 "detected; admin results are inconclusive."
             )
 
-        counts = {name: 0 for name in ADMIN_CLASSIFICATIONS}
-        professional_counts: dict[str, int] = {}
         for item in results:
-            counts[item["classification"]] += 1
-            professional = item["professional_classification"]
-            professional_counts[professional] = (
-                professional_counts.get(professional, 0) + 1
-            )
-        failed = sum(1 for item in results if item["failed"])
-        login_groups: dict[str, list[str]] = {}
-        for item in results:
-            if item["classification"] in (
-                "CONFIRMED CANDIDATE", "LOGIN PAGE"
-            ):
-                login_groups.setdefault(item["final_url"], []).append(
-                    item["path"]
+            finalize_admin_result(item)
+        classification_summary = summarize_admin_results(
+            results,
+            planned=planned_count,
+            skipped=skipped,
+            budget_skipped=budget_skipped,
+            target=base_url,
+            mode=mode,
+            stop_reason=stop_reason,
+            duplicate_paths=duplicate_paths,
+        )
+        counts = classification_summary["legacy_counts"]
+        primary_counts = classification_summary["primary_counts"]
+        professional_counts = classification_summary[
+            "professional_counts"
+        ]
+        failed = classification_summary["failed"]
+        login_groups = classification_summary[
+            "login_destination_groups"
+        ]
+        if not classification_summary["consistent"]:
+            ctx.console.print(
+                "[yellow][!] WARNING[/yellow] Classification summary "
+                "consistency check: {}".format(
+                    escape_markup(
+                        "; ".join(
+                            classification_summary["consistency"][
+                                "errors"
+                            ]
+                        )
+                    )
                 )
+            )
 
         for item in results:
             status = item["status"] or "?"
             methods = ", ".join(item.get("discovery_methods") or [])
             line = (
-                "{} {} (HTTP {}) - {} | confidence {}% | method: {}".format(
+                "{} [{}] {} (HTTP {}) - {} | confidence {}% | "
+                "method: {}".format(
                     item["professional_classification"],
+                    item["primary_classification"],
                     item["path"],
                     status,
                     item["evidence"],
@@ -1501,35 +1667,47 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 )
             )
 
-        actionable = (
-            counts["CONFIRMED CANDIDATE"]
-            + counts["LOGIN PAGE"]
-            + counts["ACCESS RESTRICTED"]
-        )
+        actionable = classification_summary["found"]
         summary = (
             "Admin panel discovery: {} confirmed candidate(s), {} login "
             "page(s), {} access restricted, {} unverified, {} catch-all, "
-            "{} redirect(s), {} soft-404, {} not found, {} rate limited, "
-            "{} server error(s), {} inconclusive ({} paths checked, {} "
-            "skipped, {} unique login destination(s)). A redirect is "
-            "never a confirmed panel; UNVERIFIED is not confirmed."
+            "{} redirect(s) ({} external redirect(s), {} same-host "
+            "redirect(s)), {} soft-404, {} not found, {} rate limited, "
+            "{} server error(s), {} connection error(s), {} timeout(s), "
+            "{} inconclusive ({} paths checked, {} skipped, {} unique "
+            "login destination(s)). A redirect is never a confirmed "
+            "panel; UNVERIFIED is not confirmed."
             .format(
                 counts["CONFIRMED CANDIDATE"],
                 counts["LOGIN PAGE"],
                 counts["ACCESS RESTRICTED"],
-                counts["UNVERIFIED"],
-                counts["CATCH-ALL"],
-                counts["REDIRECT"],
-                counts["SOFT-404"],
-                counts["NOT FOUND"],
-                counts["RATE LIMITED"],
-                counts["SERVER ERROR"],
-                counts["INCONCLUSIVE"],
+                primary_counts["UNVERIFIED"],
+                primary_counts["CATCH_ALL"],
+                primary_counts["EXTERNAL_REDIRECT"]
+                + primary_counts["SAME_HOST_REDIRECT"],
+                primary_counts["EXTERNAL_REDIRECT"],
+                primary_counts["SAME_HOST_REDIRECT"],
+                primary_counts["SOFT_404"],
+                primary_counts["NOT_FOUND"],
+                primary_counts["RATE_LIMITED"],
+                primary_counts["SERVER_ERROR"],
+                primary_counts["CONNECTION_ERROR"],
+                primary_counts["TIMEOUT"],
+                primary_counts["INCONCLUSIVE"],
                 checked,
                 skipped,
                 len(login_groups),
             )
         )
+        if not classification_summary["consistent"]:
+            summary += (
+                " Classification summary consistency check: {}."
+                .format(
+                    "; ".join(
+                        classification_summary["consistency"]["errors"]
+                    )
+                )
+            )
         if catch_all:
             summary = "Catch-all site - results unreliable. " + summary
         if waf_blocked:
@@ -1582,6 +1760,22 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 ),
             },
         ]
+        admin_rows.append(
+            {
+                "label": "Classification summary",
+                "value": (
+                    "checked={} skipped={} planned={} consistent={} "
+                    "primary={}".format(
+                        checked, skipped, planned_count,
+                        classification_summary["consistent"],
+                        ", ".join(
+                            "{}={}".format(name, primary_counts[name])
+                            for name in primary_counts
+                        ),
+                    )
+                ),
+            }
+        )
         if catch_all:
             admin_rows.append(
                 {
@@ -1598,11 +1792,13 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 {
                     "label": item["path"],
                     "value": (
-                        "HTTP {} - {} / {}: {} | confidence: {}% | "
-                        "method: {} | title: {} | final URL: {} | chain: {}"
+                        "HTTP {} - {} / {} / {}: {} | confidence: {}% | "
+                        "method: {} | title: {} | final URL: {} | "
+                        "redirect destination: {} | chain: {}"
                         .format(
                             item["status"] or "?",
                             item["professional_classification"],
+                            item["primary_classification"],
                             item["classification"],
                             item["evidence"],
                             item["confidence"],
@@ -1610,6 +1806,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                             or "common_path",
                             item.get("title") or "-",
                             item["final_url"],
+                            item.get("redirect_destination") or "-",
                             _chain_text(item),
                         )
                     ),
@@ -1624,11 +1821,31 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 "status": item["status"],
                 "status_code": item.get("status_code"),
                 "classification": item["classification"],
+                "primary_classification": item[
+                    "primary_classification"
+                ],
                 "professional_classification": item[
                     "professional_classification"
                 ],
                 "confidence": item["confidence"],
                 "evidence": item["evidence"],
+                "remediation": item.get("remediation") or "",
+                "redirect_status": item.get("redirect_status"),
+                "redirect_destination": item.get(
+                    "redirect_destination"
+                ) or "",
+                "redirect_destination_kind": item.get(
+                    "redirect_destination_kind"
+                ) or "",
+                "redirect_external": bool(
+                    item.get("redirect_external")
+                ),
+                "redirect_same_host": bool(
+                    item.get("redirect_same_host")
+                ),
+                "canonical_redirect": bool(
+                    item.get("canonical_redirect")
+                ),
                 "title": item.get("title") or "",
                 "content_type": item.get("content_type") or "",
                 "server": item.get("server") or "",
@@ -1658,7 +1875,21 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             "not_found": counts["NOT FOUND"],
             "rate_limited": counts["RATE LIMITED"],
             "server_error": counts["SERVER ERROR"],
-            "inconclusive": counts["INCONCLUSIVE"],
+            "inconclusive": primary_counts["INCONCLUSIVE"],
+            "external_redirects": primary_counts["EXTERNAL_REDIRECT"],
+            "same_host_redirects": primary_counts[
+                "SAME_HOST_REDIRECT"
+            ],
+            "canonical_redirects": classification_summary[
+                "canonical_redirect_observations"
+            ],
+            "connection_errors": primary_counts["CONNECTION_ERROR"],
+            "timeouts": primary_counts["TIMEOUT"],
+            "primary_counts": primary_counts,
+            "legacy_counts": counts,
+            "summary": classification_summary,
+            "consistent": classification_summary["consistent"],
+            "consistency": classification_summary["consistency"],
             "failed": failed,
             "skipped": skipped,
             "unique_login_destinations": len(login_groups),
@@ -1687,7 +1918,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 "profile": admin_options.profile,
                 "cms": cms,
                 "passive": passive,
-                "planned_paths": candidates,
+                "planned_paths": planned_candidates,
                 "planned": planned_count,
                 "checked": checked,
                 "skipped": skipped,
@@ -1726,9 +1957,17 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 status="potential_candidate",
                 path=item["path"],
                 classification=item["classification"],
+                primary_classification=item["primary_classification"],
                 professional_classification=item[
                     "professional_classification"
                 ],
+                status_code=item.get("status_code"),
+                redirect_destination=item.get(
+                    "redirect_destination"
+                ) or "",
+                redirect_destination_kind=item.get(
+                    "redirect_destination_kind"
+                ) or "",
             )
             for item in results
             if item["classification"] in ADMIN_ACTIONABLE

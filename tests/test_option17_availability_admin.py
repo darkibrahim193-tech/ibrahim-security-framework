@@ -480,7 +480,7 @@ def test_candidate_building_priority_custom_deep_and_cap():
         ("ACCESS RESTRICTED", 401, "Authentication Protected"),
         ("ACCESS RESTRICTED", 403, "Forbidden / Access Restricted"),
         ("NOT FOUND", 404, "Not Found"),
-        ("RATE LIMITED", 429, "Inconclusive"),
+        ("RATE LIMITED", 429, "Rate Limited"),
     ],
 )
 def test_professional_classification(legacy, status, expected):
@@ -617,7 +617,7 @@ def test_admin_http200_false_positive_is_not_confirmed(monkeypatch):
         (401, "ACCESS RESTRICTED", "Authentication Protected"),
         (403, "ACCESS RESTRICTED", "Forbidden / Access Restricted"),
         (404, "NOT FOUND", "Not Found"),
-        (503, "SERVER ERROR", "Inconclusive"),
+        (503, "SERVER ERROR", "Server Error"),
     ],
 )
 def test_admin_status_classification(

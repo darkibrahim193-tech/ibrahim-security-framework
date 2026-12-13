@@ -135,6 +135,20 @@ def build_sarif(result: Any, findings: list[dict[str, Any]]) -> dict[str, Any]:
                 "cvss": clean_cvss,
                 "evidence_sha256": finding.get("evidence_sha256"),
                 "remediation": finding.get("remediation"),
+                "classification": finding.get("classification"),
+                "primary_classification": finding.get(
+                    "primary_classification"
+                ),
+                "professional_classification": finding.get(
+                    "professional_classification"
+                ),
+                "status_code": finding.get("status_code"),
+                "redirect_destination": finding.get(
+                    "redirect_destination"
+                ),
+                "redirect_destination_kind": finding.get(
+                    "redirect_destination_kind"
+                ),
             },
         })
     return {
@@ -158,6 +172,9 @@ def build_sarif(result: Any, findings: list[dict[str, Any]]) -> dict[str, Any]:
                 "target": redact_text(result.target),
                 "author": "DARK IBRAHIM",
                 "finding_count": len(findings),
+                "classification_summary": (
+                    (getattr(result, "extra", None) or {}).get("summary")
+                ),
             },
         }],
     }

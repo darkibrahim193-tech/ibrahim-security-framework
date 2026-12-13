@@ -334,6 +334,14 @@ def render_pdf(result: Any, findings: list[dict[str, Any]],
                 "Status: {} | Confidence: {}/100".format(
                     status, finding.get("confidence")), size=9.5,
                 color=_GREY, space_after=1)
+            if finding.get("primary_classification"):
+                pdf.paragraph(
+                    "Classification: {} | {} | HTTP {}".format(
+                        finding.get("primary_classification"),
+                        finding.get("professional_classification") or "-",
+                        finding.get("status_code") or "-",
+                    ),
+                    size=9.5, color=_GREY, space_after=1)
             pdf.paragraph(_cvss_text(finding), size=9.5, space_after=1)
             if finding.get("cvss_rationale"):
                 pdf.paragraph("CVSS rationale: {}".format(
