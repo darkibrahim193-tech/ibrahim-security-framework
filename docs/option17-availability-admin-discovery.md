@@ -147,7 +147,8 @@ titles, confidence, evidence, errors/warnings, and final assessment.
 
 ## Installation
 
-No new dependency is required. Use the existing ISF virtual
+certifi is installed with the existing ISF dependencies.
+Use the existing ISF virtual
 environment installation:
 
 ```bash
@@ -182,3 +183,36 @@ python3 -m pytest -q
 
 The Option 17 unit tests mock DNS, TCP/TLS, and HTTP responses; they do
 not depend on external websites.
+
+## TLS trust store
+
+Every Option 17 stage verifies against one resolved CA bundle:
+the direct TLS probe, availability HTTP, passive discovery,
+baseline creation and active path checks share the same trust
+store, with hostname verification always on. Resolution order is
+`--cafile`, then `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` /
+`SSL_CERT_FILE`, then the platform bundle (Termux
+`$PREFIX/etc/tls/cert.pem`, Kali NetHunter Rootless and standard
+Linux `/etc/ssl/certs/ca-certificates.crt`, Arch Linux bundle
+paths), then the certifi bundle installed with ISF's Python
+dependencies. This keeps verified HTTPS working on Kali
+NetHunter Rootless, Termux, Android ARM64 and standard Linux.
+
+An explicitly configured bundle that is missing or invalid stops
+the scan as `INCOMPLETE` with `TLS_CA_BUNDLE_MISSING` /
+`TLS_CA_BUNDLE_INVALID` before any request is made. Certificate
+failures report `TLS_CERTIFICATE_VERIFICATION_FAILED` with a
+specific `tls_reason` (`certificate_expired`,
+`certificate_not_yet_valid`, `hostname_mismatch`,
+`self_signed_certificate`, `untrusted_issuer`) and remediation.
+Verification is never disabled and there is no unverified
+fallback. A baseline that cannot be created is reported as
+`INCOMPLETE` (`scan_status`, `admin_discovery.status`), never as
+a successful discovery; a partially failed baseline is reported
+as `INCOMPLETE (partial baseline)`.
+
+For an authorized private CA or local test server:
+
+```bash
+isf --tool admin-finder -t https://example.com --cafile /path/to/ca-bundle.pem --authorize
+```

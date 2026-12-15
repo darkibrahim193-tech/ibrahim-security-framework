@@ -507,8 +507,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--banner", action="store_true",
                         help="Port-scan: grab service banners")
     parser.add_argument("--cafile", metavar="FILE",
-                        help="Port-scan HTTPS: extra CA bundle for a local/self-signed test server "
-                             "(TLS verification stays ON; this only adds a trusted CA)")
+                        help="Port-scan HTTPS / Option 17: CA bundle file for a local/self-signed "
+                             "test server or private CA (TLS verification stays ON; "
+                             "this only sets the trusted CA bundle)")
     parser.add_argument("--connect-timeout", metavar="SECONDS", type=float,
                         help="Port-scan: connect timeout in seconds (default 2.0)")
     parser.add_argument("--read-timeout", metavar="SECONDS", type=float,

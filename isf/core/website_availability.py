@@ -25,6 +25,11 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
 
+from isf.core.tls_trust import (
+    CABundleError,
+    configure_session_tls,
+    create_verified_tls_context,
+)
 from isf.core.utils import (
     DNSResolutionError,
     MalformedURLError,
@@ -76,6 +81,9 @@ class AvailabilityOptions:
     max_redirects: int = 5
     allow_private: bool = False
     check_alternate_scheme: bool = True
+    #: Explicit CA bundle file (``--cafile``); None resolves the
+    #: platform bundle / certifi through ``isf.core.tls_trust``.
+    ca_bundle: Optional[str] = None
 
     def normalized(self) -> "AvailabilityOptions":
         """Return a copy with every value clamped to a safe range."""
@@ -88,6 +96,11 @@ class AvailabilityOptions:
             max_redirects=max(0, min(10, int(self.max_redirects))),
             allow_private=bool(self.allow_private),
             check_alternate_scheme=bool(self.check_alternate_scheme),
+            ca_bundle=(
+                str(self.ca_bundle).strip()
+                if self.ca_bundle and str(self.ca_bundle).strip()
+                else None
+            ),
         )
 
 
@@ -123,14 +136,17 @@ def _error(
     message: str,
     detail: Any = "",
     retryable: bool = False,
+    **extra: Any,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "code": code,
         "category": category,
         "message": message,
         "detail": _sanitize_detail(detail),
         "retryable": bool(retryable),
     }
+    result.update(extra)
+    return result
 
 
 def normalize_availability_target(raw: Any) -> tuple[Optional[str], Optional[dict]]:
@@ -212,6 +228,151 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
     return chain
 
 
+#: OpenSSL X509 verify codes -> stable Option 17 TLS reason.
+_TLS_VERIFY_CODE_REASONS = {
+    9: "certificate_not_yet_valid",
+    10: "certificate_expired",
+    18: "self_signed_certificate",
+    19: "self_signed_certificate",
+    20: "untrusted_issuer",
+    21: "untrusted_issuer",
+    62: "hostname_mismatch",
+    64: "hostname_mismatch",
+}
+
+_TLS_REASON_MESSAGES = {
+    "certificate_expired": (
+        "TLS certificate verification failed: the certificate has expired."
+    ),
+    "certificate_not_yet_valid": (
+        "TLS certificate verification failed: the certificate is not "
+        "yet valid."
+    ),
+    "hostname_mismatch": (
+        "TLS certificate verification failed: the certificate is not "
+        "valid for this hostname."
+    ),
+    "self_signed_certificate": (
+        "TLS certificate verification failed: the certificate is "
+        "self-signed and is not trusted by the configured CA bundle."
+    ),
+    "untrusted_issuer": (
+        "TLS certificate verification failed: the certificate issuer "
+        "is not trusted by the configured CA bundle."
+    ),
+    "ca_bundle_missing": (
+        "TLS verification could not run: the configured CA "
+        "certificate bundle is missing on this device."
+    ),
+    "ca_bundle_invalid": (
+        "TLS verification could not run: the configured CA "
+        "certificate bundle is empty, unreadable or invalid."
+    ),
+    "verification_failed": "TLS certificate verification failed.",
+}
+
+_TLS_REASON_REMEDIATION = {
+    "certificate_expired": (
+        "Renew the server certificate, and check that this device's "
+        "date and time are correct."
+    ),
+    "certificate_not_yet_valid": (
+        "Check that this device's date and time are correct, or wait "
+        "until the certificate becomes valid."
+    ),
+    "hostname_mismatch": (
+        "Use the hostname the certificate was issued for, or install "
+        "a certificate that covers this hostname."
+    ),
+    "self_signed_certificate": (
+        "Install a certificate from a trusted CA, or pass the "
+        "issuing CA bundle with --cafile for an authorized test "
+        "server. Verification stays on."
+    ),
+    "untrusted_issuer": (
+        "Update the device CA bundle (ca-certificates / certifi), or "
+        "pass the issuing CA bundle with --cafile for an authorized "
+        "private CA. Verification stays on."
+    ),
+    "ca_bundle_missing": (
+        "Install ca-certificates (Termux: pkg install "
+        "ca-certificates) or reinstall ISF's Python dependencies so "
+        "certifi is available, and fix REQUESTS_CA_BUNDLE / "
+        "SSL_CERT_FILE if they point at a missing file."
+    ),
+    "ca_bundle_invalid": (
+        "Replace the configured CA bundle with a valid PEM bundle, "
+        "or fix REQUESTS_CA_BUNDLE / SSL_CERT_FILE."
+    ),
+    "verification_failed": (
+        "Review the certificate chain and the device CA bundle; "
+        "verification stays on."
+    ),
+}
+
+
+def _tls_certificate_reason(
+    chain: list[BaseException], text: str
+) -> Optional[str]:
+    """Specific TLS verification reason, or None if not a cert failure."""
+    for item in chain:
+        code = getattr(item, "verify_code", None)
+        if isinstance(code, int) and code in _TLS_VERIFY_CODE_REASONS:
+            return _TLS_VERIFY_CODE_REASONS[code]
+    if any(
+        marker in text
+        for marker in (
+            "could not find a suitable tls ca certificate bundle",
+            "ca certificate bundle",
+            "ca bundle",
+        )
+    ):
+        return "ca_bundle_missing"
+    if "certificate has expired" in text or "cert has expired" in text:
+        return "certificate_expired"
+    if (
+        "certificate is not yet valid" in text
+        or "not yet valid" in text
+    ):
+        return "certificate_not_yet_valid"
+    if any(
+        marker in text
+        for marker in (
+            "hostname mismatch",
+            "certificate is not valid for",
+            "doesn't match",
+            "does not match",
+            "no appropriate subjectaltname",
+            "ip address mismatch",
+            "mismatch, certificate",
+        )
+    ):
+        return "hostname_mismatch"
+    if "self-signed" in text or "self signed" in text:
+        return "self_signed_certificate"
+    if any(
+        marker in text
+        for marker in (
+            "unable to get local issuer",
+            "unable to verify the first certificate",
+            "unknown issuer",
+            "unable to get issuer",
+        )
+    ):
+        return "untrusted_issuer"
+    if any(
+        marker in text
+        for marker in (
+            "certificate verify failed",
+            "certificate_verify_failed",
+            "verify failed",
+            "verification failed",
+        )
+    ):
+        return "verification_failed"
+    return None
+
+
 def classify_network_error(exc: BaseException, stage: str = "http") -> dict:
     """Classify a network/TLS/proxy exception into a stable diagnostic."""
     chain = _exception_chain(exc)
@@ -263,6 +424,64 @@ def classify_network_error(exc: BaseException, stage: str = "http") -> dict:
     # requests/urllib3 exception classes are checked by name as well as
     # type so wrapped causes keep their precise category.
     names = {item.__name__ for item in types}
+
+    # A missing/invalid CA bundle is a local trust-configuration
+    # failure, not a server certificate failure and not a generic
+    # handshake failure.  requests raises a plain OSError for it, so
+    # it must be recognised before the generic OSError handling.
+    bundle_errors = [
+        item for item in chain if isinstance(item, CABundleError)
+    ]
+    if bundle_errors:
+        bundle_error = bundle_errors[0]
+        reason = bundle_error.reason or "ca_bundle_missing"
+        return _error(
+            bundle_error.code,
+            "tls",
+            _TLS_REASON_MESSAGES.get(
+                reason, _TLS_REASON_MESSAGES["ca_bundle_missing"]
+            ),
+            exc,
+            retryable=False,
+            tls_reason=reason,
+            remediation=_TLS_REASON_REMEDIATION.get(reason, ""),
+            ca_bundle_path=bundle_error.path,
+            ca_bundle_source=bundle_error.source,
+        )
+
+    # Certificate verification failures are classified before the
+    # proxy check: an SSLError that merely mentions a proxy in its
+    # wrapped text is still a certificate failure, and it is never
+    # retryable and never falls back to unverified requests.
+    tls_reason = _tls_certificate_reason(chain, text)
+    is_ssl_error = (
+        "SSLError" in names
+        or "SSLCertVerificationError" in names
+        or "CertificateError" in names
+        or any(isinstance(item, ssl.SSLError) for item in chain)
+    )
+    if tls_reason in ("ca_bundle_missing", "ca_bundle_invalid"):
+        return _error(
+            "TLS_CA_BUNDLE_MISSING"
+            if tls_reason == "ca_bundle_missing"
+            else "TLS_CA_BUNDLE_INVALID",
+            "tls",
+            _TLS_REASON_MESSAGES[tls_reason],
+            exc,
+            retryable=False,
+            tls_reason=tls_reason,
+            remediation=_TLS_REASON_REMEDIATION[tls_reason],
+        )
+    if tls_reason and (is_ssl_error or stage in ("tls", "http")):
+        return _error(
+            "TLS_CERTIFICATE_VERIFICATION_FAILED",
+            "tls",
+            _TLS_REASON_MESSAGES[tls_reason],
+            exc,
+            retryable=False,
+            tls_reason=tls_reason,
+            remediation=_TLS_REASON_REMEDIATION[tls_reason],
+        )
     if "ProxyError" in names or "InvalidProxyURL" in names or "proxy" in text:
         return _error(
             "PROXY_ERROR",
@@ -270,25 +489,11 @@ def classify_network_error(exc: BaseException, stage: str = "http") -> dict:
             "The configured proxy could not be used or reached.",
             exc,
         )
-    if "SSLError" in names or isinstance(exc, ssl.SSLError) or stage == "tls":
-        if any(
-            marker in text
-            for marker in (
-                "certificate verify failed",
-                "self signed",
-                "self-signed",
-                "unable to get local issuer",
-                "hostname mismatch",
-                "certificate has expired",
-                "certificate is not yet valid",
-            )
-        ):
-            return _error(
-                "TLS_CERTIFICATE_VERIFICATION_FAILED",
-                "tls",
-                "TLS certificate verification failed.",
-                exc,
-            )
+    if (is_ssl_error or stage == "tls") and not (
+        isinstance(exc, (TimeoutError, socket.timeout))
+        or "timed out" in text
+        or "Timeout" in names
+    ):
         if stage == "tls" or "ssl" in text or "tls" in text:
             return _error(
                 "TLS_HANDSHAKE_FAILED",
@@ -598,9 +803,16 @@ def _probe_tcp_tls(
         if scheme != "https":
             return result
         raw_socket.settimeout(options.tls_timeout)
-        context = ssl.create_default_context()
-        context.check_hostname = True
-        context.verify_mode = ssl.CERT_REQUIRED
+        # Same resolved CA bundle as the HTTP session (passive,
+        # baseline and active checks): one trust store for every
+        # Option 17 stage, with hostname verification on.  A
+        # missing bundle raises CABundleError, classified below as
+        # TLS_CA_BUNDLE_MISSING -- never an unverified fallback.
+        context, bundle_info = create_verified_tls_context(
+            options.ca_bundle
+        )
+        result["tls"]["ca_bundle_source"] = bundle_info.source
+        result["tls"]["ca_bundle_path"] = bundle_info.path
         try:
             context.set_alpn_protocols(["http/1.1"])
         except (NotImplementedError, ssl.SSLError):
@@ -618,6 +830,8 @@ def _probe_tcp_tls(
             "cipher": str(cipher[0]) if cipher else "",
             "certificate": _certificate_summary(tls_socket.getpeercert()),
             "error": None,
+            "ca_bundle_source": result["tls"].get("ca_bundle_source", ""),
+            "ca_bundle_path": result["tls"].get("ca_bundle_path", ""),
         }
         return result
     except Exception as exc:
@@ -637,6 +851,10 @@ def _probe_tcp_tls(
                 "cipher": "",
                 "certificate": {},
                 "error": classify_network_error(exc, "tls"),
+                "ca_bundle_source": result["tls"].get(
+                    "ca_bundle_source", ""
+                ),
+                "ca_bundle_path": result["tls"].get("ca_bundle_path", ""),
             }
         logger.info(
             "Availability %s probe failed for %s:%s (%s)",
@@ -1072,6 +1290,28 @@ def analyze_website_availability(
             "error": None
             if tls_success
             else (tls_errors[0] if tls_errors else None),
+            "ca_bundle_source": (
+                chosen_tls.get("ca_bundle_source", "")
+                or next(
+                    (
+                        item["tls"].get("ca_bundle_source", "")
+                        for item in connections
+                        if item["tls"].get("ca_bundle_source")
+                    ),
+                    "",
+                )
+            ),
+            "ca_bundle_path": (
+                chosen_tls.get("ca_bundle_path", "")
+                or next(
+                    (
+                        item["tls"].get("ca_bundle_path", "")
+                        for item in connections
+                        if item["tls"].get("ca_bundle_path")
+                    ),
+                    "",
+                )
+            ),
         }
         certificate = report["tls"].get("certificate") or {}
         if certificate.get("expiry_warning"):
@@ -1123,6 +1363,53 @@ def analyze_website_availability(
 
     own_session = session is None
     active_session = session or get_session(timeout=opts.http_timeout, retries=0)
+    # Pin the HTTP session to the same CA bundle as the direct TLS
+    # probe.  A real requests session with verify=False is
+    # re-secured here; test doubles keep their own transport.
+    tls_config_error = None
+    if isinstance(active_session, requests.Session):
+        try:
+            bundle_info = configure_session_tls(
+                active_session, opts.ca_bundle
+            )
+            report["tls"]["ca_bundle_source"] = bundle_info.source
+            report["tls"]["ca_bundle_path"] = bundle_info.path
+        except CABundleError as exc:
+            tls_config_error = classify_network_error(exc, "tls")
+    if tls_config_error is not None and scheme == "https":
+        report["errors"].append(tls_config_error)
+        report["tls"]["status"] = "failed"
+        report["tls"]["error"] = tls_config_error
+        report["verdict"] = "TLS FAILURE"
+        report["availability"] = "unreachable_tls"
+        report["assessment"] = (
+            "A verified TLS session could not be established. {}"
+            .format(tls_config_error["message"])
+        )
+        report["total_time_ms"] = round(
+            (time.perf_counter() - started) * 1000, 2
+        )
+        if own_session:
+            try:
+                active_session.close()
+            except Exception:
+                pass
+        return report
+    if tls_config_error is not None:
+        # Plain HTTP can still be diagnosed, but the HTTPS alternate
+        # check must not run without a verified trust store.
+        report["warnings"].append(tls_config_error["message"])
+        opts = AvailabilityOptions(
+            dns_timeout=opts.dns_timeout,
+            tcp_timeout=opts.tcp_timeout,
+            tls_timeout=opts.tls_timeout,
+            http_timeout=opts.http_timeout,
+            retries=opts.retries,
+            max_redirects=opts.max_redirects,
+            allow_private=opts.allow_private,
+            check_alternate_scheme=False,
+            ca_bundle=opts.ca_bundle,
+        )
     try:
         http_result = _http_probe(
             active_session, url, opts, fetcher or safe_fetch
@@ -1266,6 +1553,16 @@ def availability_rows(report: dict[str, Any]) -> list[dict[str, str]]:
         {
             "label": "Certificate expiry",
             "value": str(certificate.get("expires_at") or "Not available"),
+        },
+        {
+            "label": "TLS CA bundle",
+            "value": (
+                "{} ({})".format(
+                    tls.get("ca_bundle_path"), tls.get("ca_bundle_source")
+                )
+                if tls.get("ca_bundle_path")
+                else "Not available"
+            ),
         },
         {
             "label": "HTTP status",

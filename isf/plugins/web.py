@@ -52,6 +52,7 @@ from isf.core.admin_discovery import (
     summarize_admin_results,
 )
 from isf.core.dns_engine import query_dns as _query_dns
+from isf.core.tls_trust import CABundleError, configure_session_tls
 from isf.core.report import ToolResult, make_finding
 from isf.core.website_availability import (
     AvailabilityOptions,
@@ -718,6 +719,12 @@ def _availability_options(ctx: ToolContext) -> AvailabilityOptions:
         check_alternate_scheme=_option_bool(
             ctx, ("check_alternate_scheme",), True
         ),
+        ca_bundle=(
+            str(
+                _option_value(ctx, "cafile", "ca_bundle", default="") or ""
+            ).strip()
+            or None
+        ),
     )
 
 
@@ -952,6 +959,85 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
         )
 
     try:
+        # One verified trust store for availability, passive
+        # discovery, baseline creation and active checks.  A
+        # missing/invalid CA bundle fails closed here as INCOMPLETE
+        # before any request, instead of crashing mid-baseline with
+        # a raw OSError or silently using an unverified connection.
+        try:
+            configure_session_tls(
+                session, _availability_options(ctx).ca_bundle
+            )
+        except CABundleError as exc:
+            tls_error = classify_network_error(exc, "tls")
+            reason = (
+                "INCOMPLETE: {} Admin discovery was not run and no "
+                "baseline was created.".format(tls_error["message"])
+            )
+            ctx.console.print(
+                "[red][-] FAILED[/red] {}".format(escape_markup(reason))
+            )
+            if mode in ("both", "availability"):
+                availability = {
+                    "target_url": normalized_target,
+                    "verdict": "TLS FAILURE",
+                    "availability": "unreachable_tls",
+                    "assessment": tls_error["message"],
+                    "dns": {"status": "not_tested", "ipv4": [], "ipv6": []},
+                    "tcp": {"status": "not_tested"},
+                    "tls": {
+                        "status": "failed",
+                        "version": "",
+                        "certificate": {},
+                        "error": tls_error,
+                        "ca_bundle_path": tls_error.get(
+                            "ca_bundle_path", ""
+                        ),
+                        "ca_bundle_source": tls_error.get(
+                            "ca_bundle_source", ""
+                        ),
+                    },
+                    "http": {"status": "not_tested", "status_code": None},
+                    "errors": [tls_error],
+                    "warnings": [],
+                }
+            return _option17_result(
+                mode=mode,
+                base_url=base_url,
+                availability=availability,
+                admin_rows=[
+                    {"label": "Admin discovery status", "value": "INCOMPLETE"},
+                    {"label": "Admin discovery", "value": reason},
+                    {
+                        "label": "Baseline error",
+                        "value": "{}: {}".format(
+                            tls_error.get("code"), tls_error.get("message")
+                        ),
+                    },
+                ],
+                admin_summary=reason,
+                admin_extra={
+                    "found": 0,
+                    "checked": 0,
+                    "skipped": 0,
+                    "scan_status": "INCOMPLETE",
+                    "incomplete": True,
+                    "inconclusive_scan": True,
+                    "baseline_status": "failed",
+                    "baseline_failures": 1,
+                    "baseline_errors": [tls_error],
+                    "summary": _empty_summary(stop_reason=reason),
+                    "admin_discovery": {
+                        "status": "incomplete",
+                        "baseline_status": "failed",
+                        "planned": 0,
+                        "checked": 0,
+                        "skipped": 0,
+                        "stop_reason": reason,
+                    },
+                },
+                admin_findings=[],
+            )
         if mode in ("both", "availability"):
             availability = analyze_website_availability(
                 normalized_target,
@@ -1000,6 +1086,7 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 "HTTP_429_RATE_LIMITED", "REDIRECT_LOOP",
                 "TOO_MANY_REDIRECTS", "PROXY_ERROR",
                 "DNS_RESOLUTION_FAILED", "TLS_CERTIFICATE_VERIFICATION_FAILED",
+                "TLS_CA_BUNDLE_MISSING", "TLS_CA_BUNDLE_INVALID",
                 "TLS_HANDSHAKE_FAILED", "CONNECTION_REFUSED",
                 "CONNECTION_RESET", "NETWORK_UNREACHABLE",
                 "TCP_CONNECTION_TIMEOUT", "HTTP_TIMEOUT",
@@ -1026,11 +1113,15 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         "found": 0,
                         "checked": 0,
                         "skipped": 0,
+                        "scan_status": "INCOMPLETE",
+                        "incomplete": True,
+                        "inconclusive_scan": True,
                         "summary": _empty_summary(
                             stop_reason=skip_admin_reason
                         ),
                         "admin_discovery": {
                             "status": "skipped",
+                            "scan_status": "INCOMPLETE",
                             "stop_reason": skip_admin_reason,
                         },
                     },
@@ -1086,7 +1177,14 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             )
         )
 
-        def skipped_result(reason: str, baseline_errors=None) -> ToolResult:
+        def skipped_result(
+            reason: str,
+            baseline_errors=None,
+            incomplete: bool = False,
+            baseline_failed: bool = False,
+        ) -> ToolResult:
+            if incomplete and not reason.startswith("INCOMPLETE"):
+                reason = "INCOMPLETE: " + reason
             rows = [
                 {"label": "CMS identification", "value": cms_text},
                 {
@@ -1095,6 +1193,10 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                         passive.get("requests_made") or 0,
                         len(passive.get("candidates") or []),
                     ),
+                },
+                {
+                    "label": "Admin discovery status",
+                    "value": "INCOMPLETE" if incomplete else "SKIPPED",
                 },
                 {"label": "Admin discovery", "value": reason},
             ]
@@ -1124,6 +1226,11 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                     "catch_all_detected": False,
                     "waf_blocked": False,
                     "inconclusive_scan": True,
+                    "scan_status": "INCOMPLETE" if incomplete else "SKIPPED",
+                    "incomplete": bool(incomplete),
+                    "baseline_status": (
+                        "failed" if baseline_failed else "not_created"
+                    ),
                     "redirects": 0,
                     "soft_404": 0,
                     "not_found": 0,
@@ -1148,7 +1255,13 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                     "baseline_errors": baseline_errors or [],
                     "findings": [],
                     "admin_discovery": {
-                        "status": "skipped",
+                        "status": "incomplete" if incomplete else "skipped",
+                        "scan_status": (
+                            "INCOMPLETE" if incomplete else "SKIPPED"
+                        ),
+                        "baseline_status": (
+                            "failed" if baseline_failed else "not_created"
+                        ),
                         "profile": admin_options.profile,
                         "cms": cms,
                         "passive": passive,
@@ -1167,11 +1280,14 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             )
 
         if passive.get("stop_reason"):
-            return skipped_result(str(passive["stop_reason"]))
+            return skipped_result(
+                str(passive["stop_reason"]), incomplete=True
+            )
         if not candidates:
             return skipped_result(
                 "Admin discovery was skipped because the configured "
-                "request budget left no active path checks."
+                "request budget left no active path checks.",
+                incomplete=True,
             )
 
         baselines: list[dict] = []
@@ -1192,7 +1308,12 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                 baseline_ssrf = True
                 baseline_errors.append(classify_network_error(exc, "http"))
                 continue
-            except requests.RequestException as exc:
+            except (requests.RequestException, OSError) as exc:
+                # OSError covers a missing CA bundle: requests raises
+                # a plain IOError ("Could not find a suitable TLS CA
+                # certificate bundle"), not a RequestException, and
+                # it must be reported as an INCOMPLETE baseline
+                # instead of crashing the scan.
                 baseline_errors.append(classify_network_error(exc, "http"))
                 continue
             body = response.content or b""
@@ -1217,6 +1338,8 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                     "HTTP 429 rate limit received while building the "
                     "baseline; active admin path checks were stopped.",
                     baseline_errors,
+                    incomplete=True,
+                    baseline_failed=True,
                 )
         if not baselines:
             if baseline_ssrf and mode == "admin" and not explicit_mode:
@@ -1236,6 +1359,8 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             return skipped_result(
                 "Admin discovery could not build a baseline. " + detail,
                 baseline_errors,
+                incomplete=True,
+                baseline_failed=True,
             )
 
         baseline_info = (
@@ -1304,7 +1429,14 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
                             follow_redirects=False,
                         )
                         break
-                    except (SSRFBlockedError, requests.RequestException) as exc:
+                    except (
+                        SSRFBlockedError,
+                        requests.RequestException,
+                        OSError,
+                    ) as exc:
+                        # OSError: missing CA bundle (plain IOError
+                        # from requests), reported per path instead
+                        # of crashing the probe thread.
                         last_error = classify_network_error(exc, "http")
                         if (
                             attempt == 0
@@ -1859,6 +1991,12 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             }
             for item in results
         ]
+        incomplete_scan = bool(stop_reason or skipped or baseline_errors)
+        if baseline_errors and not summary.startswith("INCOMPLETE"):
+            summary = (
+                "INCOMPLETE (partial baseline: {} baseline request(s) "
+                "failed): {}".format(len(baseline_errors), summary)
+            )
         admin_extra = {
             "found": actionable,
             "checked": checked,
@@ -1870,6 +2008,9 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             "catch_all_detected": catch_all,
             "waf_blocked": waf_blocked,
             "inconclusive_scan": bool(waf_blocked or catch_all),
+            "scan_status": "INCOMPLETE" if incomplete_scan else "COMPLETE",
+            "incomplete": incomplete_scan,
+            "baseline_status": "partial" if baseline_errors else "created",
             "redirects": counts["REDIRECT"],
             "soft_404": counts["SOFT-404"],
             "not_found": counts["NOT FOUND"],
@@ -1914,7 +2055,19 @@ def run_admin_finder(ctx: ToolContext) -> Optional[ToolResult]:
             "baseline_errors": baseline_errors,
             "findings": findings_data,
             "admin_discovery": {
-                "status": "completed" if not stop_reason else "stopped",
+                "status": (
+                    "incomplete"
+                    if baseline_errors
+                    else "completed"
+                    if not stop_reason
+                    else "stopped"
+                ),
+                "scan_status": (
+                    "INCOMPLETE" if incomplete_scan else "COMPLETE"
+                ),
+                "baseline_status": (
+                    "partial" if baseline_errors else "created"
+                ),
                 "profile": admin_options.profile,
                 "cms": cms,
                 "passive": passive,
@@ -5006,7 +5159,8 @@ PLUGINS = [
             "--tcp-timeout", "--tls-timeout", "--http-timeout",
             "--availability-retries", "--admin-profile", "--admin-path",
             "--admin-base-path", "--admin-threads", "--admin-delay",
-            "--admin-max-paths", "--admin-max-total-requests"],
+            "--admin-max-paths", "--admin-max-total-requests",
+            "--cafile"],
            requires_authorization=True),
     Plugin("subdomain-finder", "Subdomain Finder", "Web Utilities",
            "crt.sh + wordlist subdomains with source attribution, A/AAAA/CNAME validation and wildcard detection. --http-check adds an active HTTP/HTTPS reachability probe.",

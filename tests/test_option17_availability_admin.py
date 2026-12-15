@@ -383,8 +383,18 @@ def test_tcp_tls_probe_extracts_certificate(monkeypatch):
         "create_connection",
         lambda address, timeout: FakeSocket(),
     )
+    def fake_verified_context(ca_bundle=None):
+        context = FakeContext()
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        from isf.core.tls_trust import CABundleInfo
+
+        return context, CABundleInfo(
+            path="/test/ca-bundle.pem", source="test"
+        )
+
     monkeypatch.setattr(
-        availability.ssl, "create_default_context", lambda: FakeContext()
+        availability, "create_verified_tls_context", fake_verified_context
     )
     result = availability._probe_tcp_tls(
         "example.com",

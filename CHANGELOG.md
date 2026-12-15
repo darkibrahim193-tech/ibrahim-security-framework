@@ -13,6 +13,16 @@
   obtained before 12 December 2026 under the MIT License remain
   under MIT for those copies only.
 
+- **Option 17 TLS trust-store fix**: availability, passive
+  discovery, baseline creation and active checks now verify
+  against one resolved CA bundle (`--cafile`, then
+  `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`/`SSL_CERT_FILE`, then the
+  Termux/NetHunter/Linux/Arch platform bundle, then certifi),
+  with hostname verification always on and no unverified
+  fallback. Missing/invalid bundles and certificate failures
+  report specific TLS reasons, and a failed baseline is reported
+  as INCOMPLETE. certifi is now a direct dependency.
+
 - **Option 17 professional upgrade**: the existing Admin Panel
   Finder (menu 17, slug `admin-finder`) now integrates a Website
   Availability & Connectivity Analyzer with DNS IPv4/IPv6, TCP,
