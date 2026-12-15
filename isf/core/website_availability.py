@@ -230,13 +230,20 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
 
 #: OpenSSL X509 verify codes -> stable Option 17 TLS reason.
 _TLS_VERIFY_CODE_REASONS = {
+    2: "untrusted_issuer",
     9: "certificate_not_yet_valid",
     10: "certificate_expired",
+    14: "untrusted_issuer",
     18: "self_signed_certificate",
     19: "self_signed_certificate",
     20: "untrusted_issuer",
     21: "untrusted_issuer",
+    24: "untrusted_issuer",
+    27: "untrusted_issuer",
+    29: "untrusted_issuer",
+    30: "untrusted_issuer",
     62: "hostname_mismatch",
+    63: "hostname_mismatch",
     64: "hostname_mismatch",
 }
 
@@ -328,7 +335,7 @@ def _tls_certificate_reason(
         )
     ):
         return "ca_bundle_missing"
-    if "certificate has expired" in text or "cert has expired" in text:
+    if "expired" in text and "certificate" in text:
         return "certificate_expired"
     if (
         "certificate is not yet valid" in text
@@ -345,6 +352,9 @@ def _tls_certificate_reason(
             "no appropriate subjectaltname",
             "ip address mismatch",
             "mismatch, certificate",
+            "hostname mismatch",
+            "not valid for",
+            "name mismatch",
         )
     ):
         return "hostname_mismatch"
@@ -357,6 +367,10 @@ def _tls_certificate_reason(
             "unable to verify the first certificate",
             "unknown issuer",
             "unable to get issuer",
+            "unknown ca",
+            "certificate chain",
+            "issuer certificate",
+            "not trusted",
         )
     ):
         return "untrusted_issuer"
@@ -376,7 +390,10 @@ def _tls_certificate_reason(
 def classify_network_error(exc: BaseException, stage: str = "http") -> dict:
     """Classify a network/TLS/proxy exception into a stable diagnostic."""
     chain = _exception_chain(exc)
-    text = " ".join(str(item) for item in chain).lower()
+    text = " ".join(
+        "{} {}".format(item, getattr(item, "verify_message", "") or "")
+        for item in chain
+    ).lower()
     types = tuple(type(item) for item in chain)
 
     if any(isinstance(item, ScopeBlockedError) for item in chain):

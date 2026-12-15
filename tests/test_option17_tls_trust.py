@@ -83,8 +83,9 @@ def test_termux_prefix_bundle_is_used(tmp_path):
     assert info.source == "termux-prefix"
 
 
-def test_missing_system_bundle_falls_back_to_certifi(monkeypatch):
-    real = _real_bundle_path()
+def test_missing_system_bundle_falls_back_to_certifi(monkeypatch, tmp_path):
+    real = str(tmp_path / "certifi-cacert.pem")
+    shutil.copyfile(_real_bundle_path(), real)
     monkeypatch.setattr(
         tls_trust,
         "_candidate_bundles",
@@ -241,6 +242,8 @@ def _make_ca_and_server(tmp_path, *, san="DNS:localhost",
             "-keyout", str(ca_key), "-out", str(ca), "-days", "3650",
             "-subj", "/CN=ISF Test CA",
             "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
         )
         _openssl(
             "req", "-newkey", "rsa:2048", "-nodes",
@@ -255,7 +258,12 @@ def _make_ca_and_server(tmp_path, *, san="DNS:localhost",
             "new_certs_dir={0}\ncertificate={1}\nprivate_key={2}\n"
             "default_md=sha256\npolicy=policy_any\n"
             "[policy_any]\ncommonName=supplied\n"
-            "[ext]\nsubjectAltName={3}\n".format(
+            "[ext]\nsubjectAltName={3}\n"
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid\n".format(
                 tmp_path, ca, ca_key, san
             ),
             encoding="utf-8",
@@ -334,7 +342,7 @@ def test_expired_certificate_is_reported_expired(tmp_path):
     assert result["tls"]["error"]["code"] == (
         "TLS_CERTIFICATE_VERIFICATION_FAILED"
     )
-    assert result["tls"]["error"]["tls_reason"] == "certificate_expired"
+    assert result["tls"]["error"]["tls_reason"] == "certificate_expired", result["tls"]["error"]
 
 
 def test_hostname_mismatch_is_reported(tmp_path):
@@ -345,7 +353,7 @@ def test_hostname_mismatch_is_reported(tmp_path):
     assert result["tls"]["error"]["code"] == (
         "TLS_CERTIFICATE_VERIFICATION_FAILED"
     )
-    assert result["tls"]["error"]["tls_reason"] == "hostname_mismatch"
+    assert result["tls"]["error"]["tls_reason"] == "hostname_mismatch", result["tls"]["error"]
 
 
 def test_untrusted_certificate_is_reported(tmp_path):
