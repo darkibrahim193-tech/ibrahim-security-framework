@@ -2,7 +2,7 @@
 
 ## [Unreleased] - Stabilization batches 1-9 (v8.0.0, no version change)
 
-60 tools, menu 01-60 + Exit 61 unchanged. Tests: **1591 passed**.
+60 tools, menu 01-60 + Exit 61 unchanged. Tests: **1662 passed**.
 
 - **License (12 December 2026)**: ISF remains completely free to use,
   now under the DARK IBRAHIM Free Use License v1.0 (see LICENSE and

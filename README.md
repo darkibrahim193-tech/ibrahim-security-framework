@@ -45,7 +45,7 @@ Website   : https://darkibrahim193-tech.github.io/
 - **First-run consent screen** and an optional update checker (fails silently when offline)
 - **Small-screen friendly** — clean 2-column menu that fits an 80-column terminal
 - **SSRF protection** — every URL-fetching tool validates the target before requesting: loopback, private, link-local and cloud-metadata addresses are blocked, the connection is pinned to the validated IP address (Host header, TLS SNI and certificate check keep the original hostname), redirects are re-validated and re-pinned hop by hop, and responses are capped at 1 MB. Use `--allow-private` only for testing your own local services.
-- **Tested** — 1591 automated tests (pytest) + GitHub Actions CI
+- **Tested** — 1662 automated tests (pytest) + GitHub Actions CI
 - **Quality Assurance (Phase 6)** — offline device self-check (`isf --self-check`: Python, dependencies, terminal, core modules, 60 tools, report rendering, SSRF/scope guards; one command on NetHunter/ARM64, no network), DNS-layer scope enforcement (subdomain/DNS names outside the declared scope are refused before the resolver is touched), full framework security audit fixes, CI matrix Python 3.9-3.13 with lint and tag ZIP packaging. See `docs/quality-assurance.md`.
 - **Framework Engine (Phase 5)** — scan profiles (`--profile quick|standard|deep`, custom `--profile-file` JSON), scope manager enforced at the fetch layer (`--scope-host`/`--scope-path`/`--scope-exclude-path`/`--scope-file`, request budget + rate limit; out-of-scope and redirect-leaving-scope refused before any network contact), local automation API (`--api`, 127.0.0.1 by default, token required on every endpoint), and local plugin management (`--plugin-list/info/enable/disable/run`, manifest + SHA-256, disabled plugins never imported, example plugin included disabled). See `docs/framework-engine.md`.
 - **Professional Reporting (Phase 4)** — one scan exports JSON/HTML/TXT/PDF/SARIF + evidence bundle from the same finding list; curated CVSS v3.1 + CWE per finding type, SARIF rules/results for CI, stdlib-only PDF with executive summary, redacted SHA-256 evidence index. See `docs/professional-reporting.md`.
@@ -55,7 +55,7 @@ Website   : https://darkibrahim193-tech.github.io/
 
 ## What's new in v8.0.0
 
-**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1591 automated tests. ISF stays completely free through v8.0.8 under the DARK IBRAHIM Free Use License.
+**NEXT GENERATION SECURITY FRAMEWORK** — 60 tools, menu 01-60 + Exit 61, 1662 automated tests. ISF stays completely free through v8.0.8 under the DARK IBRAHIM Free Use License.
 
 - **Advanced Information Gathering (tools 52-60)** — SpiderFoot Integration, Subdomain Discovery, DNS Enumeration, WHOIS / IP / Email Intelligence, SSL Certificate Discovery, OSINT Report Generator and JSON/HTML Export.
 - **Advanced Web Security pack v2.0.2 (tools 42-51)** — SQLi, XSS, CSRF, IDOR/BOLA, SSRF, SSTI, Path Traversal, Smuggling Config, Misconfig and API Security analyzers. Detection only, authorization-gated.
@@ -641,7 +641,7 @@ ISF-v8.0.0/
 │   │   ├── web_security_tools.py # Advanced Web Security tools 42-51
 │   │   └── info_gathering.py # Advanced Information Gathering tools 52-60
 │   └── web_security/       # Advanced Web Security pack engine + lab
-├── tests/                  # pytest test suite (1591 tests)
+├── tests/                  # pytest test suite (1662 tests)
 ├── .github/workflows/ci.yml
 ├── LICENSE
 ├── CHANGELOG.md
@@ -671,7 +671,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-1591 automated tests — the suite runs fully offline, no network access needed.
+1662 automated tests — the suite runs fully offline, no network access needed.
 
 ## License and disclaimer
 
